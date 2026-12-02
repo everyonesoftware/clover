@@ -99,7 +99,7 @@ function Rename-VersionedInstaller([string]$Directory, [string]$ReleaseVersion) 
 }
 function Assert-StandalonePayload([string]$Directory, [string]$ReleaseVersion, [string]$Commit) {
     foreach ($name in @('Storage.Browser.exe','Storage.Browser.dll','Storage.Browser.deps.json','Storage.Browser.runtimeconfig.json',
-        'resources.pri','Assets/Storage.ico','Assets/Storage.png','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','coreclr.dll','hostfxr.dll',
+        'EveryoneSoftware.WindowsCommon.dll','resources.pri','Assets/Storage.ico','Assets/Storage.png','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','coreclr.dll','hostfxr.dll',
         'Service/Storage.Service.exe','Service/Storage.Service.dll','Service/Storage.Service.deps.json','Service/Storage.Service.runtimeconfig.json',
         'Service/Assets/Storage.ico','Service/coreclr.dll','Service/hostfxr.dll','Service/storage_core.dll',
         'Service/zxing.dll','Service/Licenses/ZXing.Net.txt')) {

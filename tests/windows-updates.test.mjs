@@ -5,10 +5,16 @@ const root = new URL('../apps/windows/Storage.Browser/', import.meta.url);
 const read = path => fs.readFileSync(new URL(path, root), 'utf8');
 test('Settings uses the published shared package and one native update host without duplicate commands', () => {
   const xaml = read('Shell.xaml');
-  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="0\.1\.6"/);
+  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.12\]"/);
   assert.match(xaml, /<ContentControl[^>]*x:Name="UpdatesHost"[^>]*\/>/);
   assert.doesNotMatch(xaml, /x:Name="(?:CheckUpdates|DownloadUpdate|RestartUpdate|UpdateProgress|ApplicationVersion|UpdateStatus)"/);
   assert.doesNotMatch(xaml, /0\.1\.0|not connected to the release feed/);
+});
+test('Windows deployments require the shared update panel assembly', () => {
+  const installer = read('../../../scripts/build-windows-installer.ps1');
+  const standalone = installer.match(/function Assert-StandalonePayload[^]*?(?=\nfunction |\nif |\n\$)/)?.[0];
+  assert.match(standalone ?? '', /'EveryoneSoftware\.WindowsCommon\.dll'/);
+  assert.match(read('../build.ps1'), /"EveryoneSoftware\.WindowsCommon\.dll"/);
 });
 test('Panel is attached after XAML load, disposed with window and routes user actions through controller', () => {
   const main = read('MainWindow.cs'), panel = read('WindowsUpdateSettings.cs');

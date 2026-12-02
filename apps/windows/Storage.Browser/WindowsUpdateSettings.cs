@@ -92,7 +92,7 @@ internal sealed class WindowsUpdateSettings : IDisposable
             WindowsUpdatePhase.Checking => UpdatePhase.Checking,
             WindowsUpdatePhase.Current => UpdatePhase.Current,
             WindowsUpdatePhase.Available => UpdatePhase.Available,
-            // 0.1.6 has no distinct verification phase. Keep Check and Restart disabled,
+            // The shared panel has no distinct verification phase. Keep Check and Restart disabled,
             // and keep the backend's verification message visible until it reports Ready.
             WindowsUpdatePhase.Downloading or WindowsUpdatePhase.Verifying => UpdatePhase.Downloading,
             WindowsUpdatePhase.Ready => UpdatePhase.Ready,
