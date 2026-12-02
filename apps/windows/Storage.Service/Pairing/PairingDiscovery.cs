@@ -11,6 +11,7 @@ internal static class PairingDiscovery
 {
     internal const int TcpPort = 48553;
     internal const int UdpPort = 48554;
+    private const string TailscaleAddressRequired = "Enter a Tailscale device IPv4 address. Windows Tailscale connections do not resolve hostnames.";
     private const int MaxProbes = 16;
     private const int MaxResults = 32;
     private const int MaxConnectAttempts = 8;
@@ -22,6 +23,18 @@ internal static class PairingDiscovery
         PairingLanScope.Current().Select(scope => scope.Address).Distinct().ToArray();
 
     internal static bool IsLocalPeer(IPAddress address) => FindScope(address, PairingLanScope.Current()) is not null;
+
+    internal static TcpListener ListenManual(PairingEndpoint? endpoint, int port)
+    {
+        var listener = new TcpListener(endpoint?.Scope.Address ?? IPAddress.Any, port) { ExclusiveAddressUse = true };
+        try
+        {
+            if (endpoint is not null) SetOutgoingInterface(listener.Server, endpoint.Scope.InterfaceIndex);
+            listener.Start(backlog: 2);
+            return listener;
+        }
+        catch { listener.Dispose(); throw; }
+    }
 
     private static bool IsLocalPeerOnAddress(IPAddress peer, IPAddress local, IReadOnlyList<PairingLanScope> scopes) =>
         !scopes.Any(scope => scope.Address.Equals(peer)) &&
@@ -45,10 +58,28 @@ internal static class PairingDiscovery
         }
     }
 
-    internal static async Task AdvertiseAsync(string name, CancellationToken ct)
+    internal static async Task<TcpClient> AcceptSelectedAsync(TcpListener listener, PairingEndpoint bound,
+        Func<IReadOnlyList<PairingEndpoint>> current, CancellationToken ct)
+    {
+        while (true)
+        {
+            var connection = await listener.AcceptTcpClientAsync(ct).ConfigureAwait(false);
+            bool admitted = false;
+            try
+            {
+                admitted = connection.Client.LocalEndPoint is IPEndPoint target && bound.Scope.Address.Equals(target.Address) &&
+                    connection.Client.RemoteEndPoint is IPEndPoint source &&
+                    PairingNetwork.AllowsPeer(bound, target.Address, source.Address, current());
+                if (admitted) return connection;
+            }
+            finally { if (!admitted) connection.Dispose(); }
+        }
+    }
+
+    internal static async Task AdvertiseAsync(string name, CancellationToken ct, PairingEndpoint? endpoint = null)
     {
         ct.ThrowIfCancellationRequested();
-        var scopes = PairingLanScope.Current();
+        var scopes = endpoint is null ? PairingLanScope.Current() : [endpoint.Scope];
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         if (OperatingSystem.IsWindows()) socket.ExclusiveAddressUse = true;
         socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
@@ -152,28 +183,50 @@ internal static class PairingDiscovery
     }
 
     internal static Task<TcpClient> ConnectAsync(string hostOrAddress, CancellationToken ct) =>
-        ConnectAsync(hostOrAddress, PairingLanScope.Current,
-            static (host, token) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, token),
-            TcpPort, ConnectTimeout, ct);
+        ConnectAsync(hostOrAddress, PairingLanScope.Current, TcpPort, ConnectTimeout, ct, PairingMode.Lan);
+
+    internal static Task<TcpClient> ConnectAsync(string hostOrAddress, PairingMode mode, int port,
+        PairingEndpoint? selected, CancellationToken ct) => ConnectAsync(hostOrAddress, () =>
+        {
+            var current = PairingNetwork.Current(mode);
+            if (selected is not null)
+            {
+                if (!current.Any(e => PairingNetwork.SameEndpoint(e, selected)))
+                    throw new PairingEndpointException("The selected adapter or address is no longer available.");
+                return [selected.Scope];
+            }
+            if (mode != PairingMode.Lan) throw new PairingEndpointException("Select the local Tailscale adapter first.");
+            return current.Select(e => e.Scope).ToArray();
+        }, port, ConnectTimeout, ct, mode);
+
+    internal static Task<TcpClient> ConnectAsync(string hostOrAddress, Func<IReadOnlyList<PairingLanScope>> scopes,
+        int port, TimeSpan timeout, CancellationToken ct, PairingMode mode) => ConnectAsync(hostOrAddress, scopes,
+        static (host, token) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, token), port, timeout, ct, mode);
 
     internal static async Task<TcpClient> ConnectAsync(string hostOrAddress, Func<IReadOnlyList<PairingLanScope>> scopes,
-        Func<string, CancellationToken, Task<IPAddress[]>> resolve, int port, TimeSpan timeout, CancellationToken ct)
+        Func<string, CancellationToken, Task<IPAddress[]>> resolve, int port, TimeSpan timeout, CancellationToken ct,
+        PairingMode mode = PairingMode.Lan)
     {
         ct.ThrowIfCancellationRequested();
-        var (host, literal) = ParseManualAddress(hostOrAddress);
+        var (host, literal, actualPort) = ParseManualAddress(hostOrAddress, port, mode);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(timeout);
         try
         {
-            var candidates = literal is not null ? [literal] :
-                await resolve(host, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
+            var candidates = literal is not null ? [literal] : mode == PairingMode.Lan
+                ? await resolve(host, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false)
+                : throw new PairingEndpointException(TailscaleAddressRequired);
             deadline.Token.ThrowIfCancellationRequested();
             var local = scopes();
-            var eligible = candidates.Distinct().Select(address => (Address: address, Scope: FindScope(address, local)))
+            var eligible = candidates.Distinct().Select(address => (Address: address, Scope: mode == PairingMode.Lan
+                    ? FindScope(address, local) : local.Count == 1 && PairingNetwork.IsTailscaleDevice(local[0].Address) &&
+                        PairingNetwork.IsTailscaleDevice(address) && !address.Equals(local[0].Address) ? local[0] : (PairingLanScope?)null))
                 .Where(pair => pair.Scope.HasValue).Take(MaxConnectAttempts).ToArray();
             deadline.Token.ThrowIfCancellationRequested();
             if (eligible.Length == 0)
-                throw new ArgumentException("Enter an IPv4 address or host on the same local network.", nameof(hostOrAddress));
+                throw new NoScopedPairingRouteException(mode == PairingMode.Tailscale
+                    ? "Enter a different Tailscale device IPv4 address and check the selected adapter."
+                    : "Enter an IPv4 address or hostname on the selected local subnet.");
 
             Exception? lastFailure = null;
             foreach (var (address, scope) in eligible)
@@ -185,8 +238,8 @@ internal static class PairingDiscovery
                 try
                 {
                     deadline.Token.ThrowIfCancellationRequested();
-                    BindOutgoing(client.Client, scope!.Value);
-                    await client.ConnectAsync(address, port, attempt.Token).ConfigureAwait(false);
+                    BindOutgoing(client.Client, scope!.Value, mode);
+                    await client.ConnectAsync(address, actualPort, attempt.Token).ConfigureAwait(false);
                     deadline.Token.ThrowIfCancellationRequested();
                     handedOff = true;
                     return client;
@@ -208,21 +261,44 @@ internal static class PairingDiscovery
         }
     }
 
-    private static (string Host, IPAddress? Literal) ParseManualAddress(string hostOrAddress)
+    internal static int ParsePort(string text) =>
+        text.Length is >= 1 and <= 5 && text.All(char.IsAsciiDigit) && int.TryParse(text, out int port) && port is >= 1 and <= 65535
+            ? port : throw new ArgumentException("Enter a TCP port from 1 to 65535.");
+
+    internal static (string Host, IPAddress? Literal, int Port) ParseManualAddress(string hostOrAddress, int port,
+        PairingMode mode = PairingMode.Lan)
     {
         ArgumentNullException.ThrowIfNull(hostOrAddress);
+        if (!Enum.IsDefined(mode)) throw new PairingEndpointException("Choose LAN or Tailscale.");
         var host = hostOrAddress.Trim();
+        const string scheme = "storage://";
+        if (host.StartsWith(scheme, StringComparison.OrdinalIgnoreCase)) host = host[scheme.Length..];
+        int separator = host.IndexOf(':');
+        if (separator >= 0)
+        {
+            port = ParsePort(host[(separator + 1)..]);
+            host = host[..separator];
+        }
+        if (port is < 1 or > 65535) throw new ArgumentOutOfRangeException(nameof(port));
         if (host.Length is >= 1 and <= 253)
         {
             if (IPAddress.TryParse(host, out var address) && address.AddressFamily == AddressFamily.InterNetwork &&
-                host == address.ToString()) return (host, address);
+                host == address.ToString())
+            {
+                if (mode == PairingMode.Tailscale && !PairingNetwork.IsTailscaleDevice(address))
+                    throw new PairingEndpointException(TailscaleAddressRequired);
+                return (host, address, port);
+            }
+            // A Windows system lookup is not scoped to the selected Tailscale adapter.
+            if (mode == PairingMode.Tailscale) throw new PairingEndpointException(TailscaleAddressRequired);
             var labels = (host.EndsWith('.') ? host[..^1] : host).Split('.');
             if (address is null && !host.All(c => char.IsAsciiDigit(c) || c == '.') &&
                 labels.All(label => label.Length is >= 1 and <= 63 && char.IsAsciiLetterOrDigit(label[0]) &&
                     char.IsAsciiLetterOrDigit(label[^1]) && label.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')))
-                return (host, null);
+                return (host, null, port);
         }
-        throw new ArgumentException("Enter a dotted IPv4 address or hostname without a port.", nameof(hostOrAddress));
+        if (mode == PairingMode.Tailscale) throw new PairingEndpointException(TailscaleAddressRequired);
+        throw new ArgumentException("Enter a hostname or dotted IPv4 address, optionally with a port or storage:// prefix.");
     }
 
     private static PairingLanScope? FindScope(IPAddress address, IReadOnlyList<PairingLanScope> scopes)
@@ -252,18 +328,23 @@ internal static class PairingDiscovery
         catch { socket.Dispose(); throw; }
     }
 
-    private static void BindOutgoing(Socket socket, PairingLanScope scope)
+    private static void BindOutgoing(Socket socket, PairingLanScope scope, PairingMode mode = PairingMode.Lan)
     {
-        socket.Ttl = 1; // Do not send discovery or pairing traffic through a router.
+        if (mode == PairingMode.Lan) socket.Ttl = 1; // Do not send LAN traffic through a router.
+        SetOutgoingInterface(socket, scope.InterfaceIndex);
+        socket.Bind(new IPEndPoint(scope.Address, 0));
+    }
+
+    internal static void SetOutgoingInterface(Socket socket, int interfaceIndex)
+    {
         if (OperatingSystem.IsWindows())
         {
             // Winsock IP_UNICAST_IF uses an interface index in network byte order.
             const int IpUnicastIf = 31;
             Span<byte> option = stackalloc byte[4];
-            BinaryPrimitives.WriteInt32BigEndian(option, scope.InterfaceIndex);
+            BinaryPrimitives.WriteInt32BigEndian(option, interfaceIndex);
             socket.SetRawSocketOption((int)SocketOptionLevel.IP, IpUnicastIf, option);
         }
-        socket.Bind(new IPEndPoint(scope.Address, 0));
     }
 
     private static async ValueTask<SocketReceiveMessageFromResult?> ReceiveAsync(Socket socket, byte[] packet,

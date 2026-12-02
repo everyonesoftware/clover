@@ -119,6 +119,8 @@ The service is bound while clients are active, persists durable jobs, and uses a
 
 The native enrollment slice uses [the service-private device pairing contract](../contracts/device-pairing.md) for LAN discovery, manual addressing and Android QR interoperability. Its device records do not implement the replication or authority roadmap below.
 
+[Trusted device connections](../contracts/device-connections.md) define saved routes and a mutually authenticated connectivity check for an already paired coordinator. This is separate from initial enrollment and from the replication and authority roadmap.
+
 1. Windows service creates a short-lived single-use offer, shown by its trusted UI as a QR code.
 2. QR includes protocol/network identity, connection hints, a pinned service public-key fingerprint, expiry and a high-entropy bootstrap secret. Connection hints are not exposed in the application Storage API.
 3. Android service generates its own device key and connects to the pinned Windows endpoint.

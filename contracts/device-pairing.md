@@ -4,9 +4,17 @@ Scope: Windows coordinator, Windows or Android 10+ joiner. This contract enrolls
 
 ## Entry paths
 
-- **Windows → Windows**: the host chooses **Add device**. A joiner can select a nearby host or type its local address. UDP discovery is a hint. Use the original `storage-pairing/1` TLS ALPN and fixed TCP port 48553.
+- **Windows → Windows, LAN**: the host chooses **Add device**. A joiner can select a nearby host or type its local endpoint. UDP discovery is a hint and is available only with the default TCP port 48553. Use the original `storage-pairing/1` TLS ALPN.
 - **Windows → Android, scan**: the host chooses **Add Android phone**. The phone scans in Storage Service. A QR-only offer is not advertised over UDP, and it never accepts the manual-pairing ALPN.
-- **Windows → Android, manual**: the host chooses **Add device**. The phone types an address. Use the original manual ALPN and the same comparison/approval screens. Unsuccessful QR parsing, authentication, or negotiation must not retry via the manual mode.
+- **Windows → Android, manual LAN**: the host chooses **Add device**. The phone types the local endpoint. Use the original manual ALPN and the same comparison/approval screens. Unsuccessful QR parsing, authentication, or negotiation must not retry via the manual mode.
+- **Windows → Windows or Android, Tailscale**: both sides explicitly select **Tailscale** for manual enrollment. The host listens on the selected Tailscale interface address, not all interfaces. The joiner enters the host's Tailscale IPv4 address. No LAN discovery, QR offer, or fallback to a LAN connection applies. Tailscale must already be connected and permit the joiner to reach the selected TCP port.
+
+### Manual endpoints and network scope
+
+- Manual entry accepts a hostname or canonical IPv4 address, with an optional port (`host:48553`), or a Storage endpoint URL (`storage://host:48553`). A port can also be supplied separately and must agree if given in both places. Use TCP 48553 if omitted; explicit ports are decimal 1–65535. An endpoint is not a website: no HTTP(S), user info, paths, query, or fragment. IPv6 and arbitrary public Internet endpoints are outside this slice.
+- LAN requires a directly attached private or link-local IPv4 subnet on the selected connection. Tailscale requires a suitable local Tailscale connection and device IPv4 addresses in `100.64.0.0/10` excluding Tailscale's reserved services and ranges. An address in that block alone does not establish the route or authorize a device. Neither a hostname match, VPN reachability, nor a transport choice replaces the authenticated exchange and both user approvals.
+- Windows checks the selected Tailscale adapter. Android checks the active VPN source and tunnel route, not the VPN app's identity. Both accept only eligible canonical IPv4 literals in Tailscale mode, including in Storage endpoint URLs. Neither platform calls the system resolver for Tailscale pairing or trusted connection checks. LAN hostname entry is unchanged.
+- The manual endpoint and transport choice do not change framing or ALPN and do not add paths for catalog sync, file transfer, or application IPC.
 
 ## QR offer
 
@@ -32,3 +40,4 @@ Both service UIs identify the peer and require an explicit positive decision aft
 
 - Run old Windows/manual cases unchanged, plus valid and wrong/expired QR proof tests and Android pin/network mismatch tests. Verify no trust is saved merely on scanning or on one approval.
 - Open the actual service screens. Exercise the QR path and manual fallback, deny camera permission, cancel/mismatch, and verify the paired-device record survives restart. Keep a C# loopback-host/Android emulator result distinct from an installed Windows host and physical-camera acceptance.
+- With a Windows coordinator and a Windows or Android joiner on different physical networks, exercise Tailscale IPv4 with default and custom ports, disconnected VPN, denied reachability, and the wrong network selection. Verify both reject MagicDNS without a lookup. Check both device lists after restart; keep simulated network evidence distinct from installed two-device tailnet acceptance.

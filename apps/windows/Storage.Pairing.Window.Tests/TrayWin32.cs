@@ -16,7 +16,7 @@ internal static class TrayWin32
     }
     internal struct Message { public nint Hwnd; public uint Id; public nuint WParam; }
     internal delegate nint WindowProc(nint window, uint message, nuint wParam, nint lParam);
-    private sealed record Control(string Kind, string Text, bool Enabled = true);
+    private sealed record Control(string Kind, string Text, int Id, bool Enabled = true, int SelectedIndex = -1);
     private static readonly Dictionary<nint, Control> Controls = [];
     private static int next;
     private static WindowProc? dispatch;
@@ -30,6 +30,8 @@ internal static class TrayWin32
     internal static void Close() => dispatch!(Window, 0x0010, 0, 0);
     internal static bool HasText(string text) => Controls.Values.Any(c => c.Text.Contains(text, StringComparison.Ordinal));
     internal static bool Disabled(string text) => !Controls.Values.Single(c => c.Text == text).Enabled;
+    internal static void EnterText(int id, string text) => SetWindowText(Controls.Single(c => c.Value.Id == id).Key, text);
+    internal static void Select(int id, int index) => SendMessage(Controls.Single(c => c.Value.Id == id).Key, 0x0186, (nuint)index, 0);
     internal static nint GetModuleHandle(string? name) => 1;
     internal static nint LoadCursor(nint module, nint id) => 1;
     internal static int RegisterClassEx(ref WindowClass windowClass)
@@ -49,7 +51,7 @@ internal static class TrayWin32
     {
         nint handle = ++next;
         if (parent == 0) Window = handle;
-        else Controls[handle] = new Control(kind, text);
+        else Controls[handle] = new Control(kind, text, (int)id);
         return handle;
     }
     internal static void DestroyWindow(nint handle)
@@ -81,7 +83,12 @@ internal static class TrayWin32
     internal static nint CreateFont(int height, int width, int esc, int orientation, int weight, uint italic,
         uint underline, uint strike, uint charset, uint output, uint clip, uint quality, uint family, string face) => 1;
     internal static void DeleteObject(nint handle) { }
-    internal static nint SendMessage(nint handle, uint message, nuint wParam, nint lParam) => 0;
+    internal static nint SendMessage(nint handle, uint message, nuint wParam, nint lParam)
+    {
+        if (message == 0x0188) return Controls[handle].SelectedIndex;
+        if (message == 0x0186) Controls[handle] = Controls[handle] with { SelectedIndex = (int)wParam };
+        return 0;
+    }
     internal static nint SendText(nint handle, uint message, nuint wParam, string text) => 0;
     internal static nint BeginPaint(nint handle, out int paint) { paint = 0; return 0; }
     internal static void EndPaint(nint handle, ref int paint) { }

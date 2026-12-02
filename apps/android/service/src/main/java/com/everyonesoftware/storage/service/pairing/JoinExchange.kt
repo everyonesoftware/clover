@@ -119,14 +119,34 @@ internal class PairingWork<T>(name: String, executor: Executor? = null, action: 
 // Single-use capability. Close the raw socket (not SSLSocket) to interrupt even a blocked handshake.
 internal class PairingCancellation {
     private val socket = AtomicReference<Socket?>()
+    private val activeChild = AtomicReference<PairingCancellation?>()
     private val started = AtomicBoolean()
     private val stopped = CompletableFuture<Throwable>()
+    private val publicationGate = Any()
+    private var publicationStarted = false
 
     fun cancel() = stop(CancellationException("Pairing was cancelled."))
+    fun networkLost(reason: IOException? = null) = stop(reason ?: IOException("The selected pairing VPN path changed or was lost."))
     private fun stop(reason: Throwable) {
-        if (stopped.complete(reason)) socket.get()?.let { runCatching { it.close() } }
+        val accepted = synchronized(publicationGate) { !publicationStarted && stopped.complete(reason) }
+        if (accepted) {
+            activeChild.get()?.stop(reason)
+            socket.get()?.let { runCatching { it.close() } }
+        }
     }
     fun check() { stopped.getNow(null)?.let { throw it } }
+
+    /** Cancellation and publication compete here. Never hold the gate during disk I/O:
+     * once publication wins, the worker must report its actual success or failure.
+     */
+    fun publish(write: () -> Unit) {
+        synchronized(publicationGate) {
+            check()
+            check(!publicationStarted) { "Route publication has already started." }
+            publicationStarted = true
+        }
+        write()
+    }
 
     private fun <T> get(future: CompletableFuture<T>): T = try { future.get() }
     catch (e: ExecutionException) { throw (e.cause ?: e) }
@@ -142,15 +162,29 @@ internal class PairingCancellation {
         return get(future)
     }
 
-    fun <T> run(connection: Socket, exchange: () -> T): T {
+    fun <T> withChild(work: (PairingCancellation) -> T): T {
+        val child = PairingCancellation()
+        check(activeChild.compareAndSet(null, child)) { "A route attempt is already active." }
+        try {
+            check()
+            return work(child)
+        } finally {
+            activeChild.set(null)
+        }
+    }
+
+    fun <T> run(connection: Socket, exchange: () -> T): T =
+        run(connection, 180_000, { SocketTimeoutException("Pairing timed out.") }, exchange)
+
+    fun <T> run(connection: Socket, timeoutMs: Long, onTimeout: () -> IOException, exchange: () -> T): T {
         check(started.compareAndSet(false, true)) { "Pairing cancellation cannot be reused." }
         socket.set(connection)
-        val deadline = timer.schedule({ stop(SocketTimeoutException("Pairing timed out.")) }, 180, TimeUnit.SECONDS)
+        val deadline = timer.schedule({ stop(onTimeout()) }, timeoutMs, TimeUnit.MILLISECONDS)
         try {
             check()
             return exchange()
         } catch (e: IOException) {
-            if (e !is PairingUncertain) check()
+            if (e !is PairingUncertain && e !is ConnectionRejected) check()
             throw e
         } finally {
             deadline.cancel(false)

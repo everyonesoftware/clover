@@ -16,21 +16,54 @@ internal sealed class PairingManager(string directory)
     internal IReadOnlyList<PairedDevice> List() => state.List()
         .Select(p => new PairedDevice(p.Name, p.Fingerprint, p.NetworkId, p.IsCoordinator)).ToArray();
 
-    internal Task HostAsync(Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
+    private TrustedRoutes Routes => new(directory, state, (route, selected, identity, peer, ct) =>
+        TrustedRouteTransport.CheckAsync(route, selected, identity, peer, PairingNetwork.Current, ct));
+
+    internal CoordinatorRoutes ListRoutes() => Routes.List();
+
+    internal Task<ConnectionRoute> AddRouteAsync(PairingEndpoint endpoint, string address, int port, CancellationToken ct) =>
+        RunAsync(token => Routes.AddAsync(endpoint.Mode, address, port, endpoint, token), ct, "Connection check expired.");
+
+    internal Task<ConnectionRoute> TestRoutesAsync(CancellationToken ct) =>
+        RunAsync(token => Routes.TestAsync(token), ct, "Connection check expired.");
+
+    internal Task RemoveRouteAsync(ConnectionRoute route, CancellationToken ct) => RunAsync(token =>
+    {
+        Routes.Remove(route, token);
+        return Task.CompletedTask;
+    }, ct, "Removing the route timed out.");
+
+    internal Task HostConnectionsAsync(IReadOnlyList<PairingEndpoint> endpoints, int port, Action ready, CancellationToken ct) =>
+        RunAsync(token => TrustedListener.RunAsync(state, endpoints, port, CurrentSelected, ready, token),
+            ct, "Trusted listener expired.");
+
+    internal Task HostAsync(Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
+        PairingEndpoint? endpoint = null, int port = PairingDiscovery.TcpPort) => RunAsync(async token =>
     {
         using var identity = state.OpenIdentity(out var known);
         if (known.Any(p => p.IsCoordinator)) throw new IOException("Add devices from your Storage network’s hosting PC.");
         var network = PairingState.HostedNetworkId(identity);
-        var local = PairingDiscovery.LocalAddresses();
+        var mode = endpoint?.Mode ?? PairingMode.Lan;
+        if (endpoint is not null && !CurrentSelected(endpoint).Any(e => PairingNetwork.SameEndpoint(e, endpoint)))
+            throw new PairingEndpointException("The selected adapter or address is no longer available.");
+        var local = endpoint is null ? PairingDiscovery.LocalAddresses() : [endpoint.Scope.Address];
         if (local.Count == 0) throw new IOException("No local IPv4 address is available. Connect to a local network and try again.");
-        using var listener = new TcpListener(IPAddress.Any, PairingDiscovery.TcpPort) { ExclusiveAddressUse = true };
-        listener.Start(backlog: 2);
+        if (port is < 1 or > 65535 || (endpoint is null && port != PairingDiscovery.TcpPort))
+            throw new PairingEndpointException("Choose an adapter and a valid TCP port for a manual offer.");
+        using var listener = PairingDiscovery.ListenManual(endpoint, port);
         using var advertise = CancellationTokenSource.CreateLinkedTokenSource(token);
-        Task offer = AdvertiseBestEffortAsync(advertise.Token);
+        Task offer = PairingNetwork.Advertises(mode, port) ? AdvertiseBestEffortAsync(advertise.Token, endpoint) : Task.CompletedTask;
         TcpClient? peer = null;
         try
         {
-            try { peer = await PairingDiscovery.AcceptLocalAsync(listener, local, PairingLanScope.Current, token).ConfigureAwait(false); }
+            try
+            {
+                peer = endpoint is null
+                    ? await PairingDiscovery.AcceptLocalAsync(listener, local, PairingLanScope.Current, token).ConfigureAwait(false)
+                    : await PairingDiscovery.AcceptSelectedAsync(listener, endpoint, () => CurrentSelected(endpoint), token).ConfigureAwait(false);
+                // Set on the accepted socket as well; don't depend on option inheritance.
+                if (endpoint is not null) PairingDiscovery.SetOutgoingInterface(peer.Client, endpoint.Scope.InterfaceIndex);
+            }
             finally
             {
                 listener.Stop();
@@ -42,6 +75,13 @@ internal sealed class PairingManager(string directory)
         }
         finally { peer?.Dispose(); }
     }, ct);
+
+    private static IReadOnlyList<PairingEndpoint> CurrentSelected(PairingEndpoint endpoint)
+    {
+        if (!WindowsPairingIngress.IsIsolated(endpoint.Scope.InterfaceIndex))
+            throw new PairingEndpointException("Windows could not isolate the selected adapter. Check IPv4 weak-host receive settings on other adapters.");
+        return PairingNetwork.Current(endpoint.Mode);
+    }
 
     internal Task HostQrAsync(IPAddress address, Action<BitMatrix?> display,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
@@ -63,28 +103,38 @@ internal sealed class PairingManager(string directory)
             p => Save(p, identity), token).ConfigureAwait(false);
     }, ct);
 
-    internal Task JoinAsync(string hostOrAddress, Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
+    internal Task JoinAsync(string hostOrAddress, Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
+        PairingEndpoint? endpoint = null, int port = PairingDiscovery.TcpPort) => RunAsync(async token =>
     {
         using var identity = state.OpenIdentity(out var known);
         if (known.Any(p => !p.IsCoordinator)) throw new IOException("This PC already hosts a Storage network.");
-        using var peer = await PairingDiscovery.ConnectAsync(hostOrAddress, token).ConfigureAwait(false);
+        using var peer = await PairingDiscovery.ConnectAsync(hostOrAddress, endpoint?.Mode ?? PairingMode.Lan,
+            port, endpoint, token).ConfigureAwait(false);
         var previous = known.SingleOrDefault();
         var expected = previous is null ? null : new PairedDevice(previous.Name, previous.Fingerprint, previous.NetworkId, true);
         await PairingProtocol.JoinAsync(peer, identity, Environment.MachineName, confirm,
             p => Save(p, identity), token, expected).ConfigureAwait(false);
     }, ct);
 
-    private async Task RunAsync(Func<CancellationToken, Task> run, CancellationToken caller)
+    private Task RunAsync(Func<CancellationToken, Task> run, CancellationToken caller,
+        string expired = "Pairing expired. Start a new attempt on both devices.") => RunAsync(async token =>
+    {
+        await run(token).ConfigureAwait(false);
+        return true;
+    }, caller, expired);
+
+    private async Task<T> RunAsync<T>(Func<CancellationToken, Task<T>> run, CancellationToken caller,
+        string expired = "Pairing expired. Start a new attempt on both devices.")
     {
         if (Interlocked.CompareExchange(ref inProgress, 1, 0) != 0)
-            throw new IOException("The previous pairing attempt is still closing. Try again in a moment.");
+            throw new IOException("A pairing or connection operation is still active. Try again in a moment.");
         try
         {
             using var deadline = CancellationTokenSource.CreateLinkedTokenSource(caller);
             deadline.CancelAfter(OfferLifetime);
-            try { await Task.Run(() => run(deadline.Token), deadline.Token).ConfigureAwait(false); }
+            try { return await Task.Run(() => run(deadline.Token), deadline.Token).ConfigureAwait(false); }
             catch (OperationCanceledException) when (deadline.IsCancellationRequested && !caller.IsCancellationRequested)
-            { throw new TimeoutException("Pairing expired. Start a new attempt on both devices."); }
+            { throw new TimeoutException(expired); }
         }
         finally { Volatile.Write(ref inProgress, 0); }
     }
@@ -93,9 +143,9 @@ internal sealed class PairingManager(string directory)
         state.Save(new(p.Name, p.Fingerprint, p.NetworkId, p.IsCoordinator), identity);
 
 
-    private static async Task AdvertiseBestEffortAsync(CancellationToken ct)
+    private static async Task AdvertiseBestEffortAsync(CancellationToken ct, PairingEndpoint? endpoint)
     {
-        try { await PairingDiscovery.AdvertiseAsync(Environment.MachineName, ct).ConfigureAwait(false); }
+        try { await PairingDiscovery.AdvertiseAsync(Environment.MachineName, ct, endpoint).ConfigureAwait(false); }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (SocketException) { /* Manual connections can still work when UDP discovery is unavailable. */ }
     }

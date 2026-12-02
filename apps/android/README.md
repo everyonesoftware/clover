@@ -126,7 +126,7 @@ real signature verification are separately recorded in `VALIDATION.md`.
 
 ## Device verification
 
-Use only an explicitly owned emulator; never adopt another task's device, start an emulator implicitly, or kill the shared adb server. The updater validation used its own `storage-updates-task29` AVD at `emulator-5586`; the earlier `emulator-5592` target in historical records is not implicitly available to other tasks.
+Use only an explicitly owned emulator; never adopt another task's device, start an emulator implicitly, or kill the shared adb server. Leave any VPN disconnected for the standard pairing instrumentation (it tests the production joiner's no-VPN rejection). The updater validation used its own `storage-updates-task29` AVD at `emulator-5586`; the earlier `emulator-5592` target in historical records is not implicitly available to other tasks.
 
 After a **normal native-containing build**, the emulator owner can run:
 
@@ -150,7 +150,7 @@ The task API-29 image reports night mode locked off: `cmd uimode night yes` stil
 - Read authorization and hash verification happen in the core before the service returns a read-only descriptor. No internal content path is returned in public JSON. Core error messages are replaced with safe platform messages.
 - Argument JSON is bounded at 16 KiB; response JSON at 512 KiB. This local slice has bounded listings, not a production paging API. The Browser exposes actual `hasMore` flags for items, collection contents, collections and versions instead of treating partial results as complete; name search applies only to loaded items. Durable upload jobs/progress and quota scheduling remain future work.
 - Browser exports by copying the service descriptor into the user's chosen destination. “Export and open” opens that destination, not a repository path or a browser-hosted content engine.
-- Backup and device-transfer extraction are disabled; Android application isolation remains the boundary. Browser uses network access for the public release updater. Service uses it for foreground, user-initiated pairing on the local network and requests camera access only when scanning.
+- Backup and device-transfer extraction are disabled; Android application isolation remains the boundary. Browser uses network access for the public release updater. Service uses it for foreground, user-initiated pairing on the LAN or a selected Tailscale VPN path and requests camera access only when scanning.
 
 ## UI scope
 
@@ -160,9 +160,21 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 ## Pair with a Windows PC
 
-Pairing requires Android 10 or later. On Windows, open **Storage Service → Devices → Add Android phone**, select the address on your local network, and show the pairing QR code. On Android, launch **Storage Service** (not Storage Browser) and choose **Scan QR code**. To join without a camera, choose **Add device** on Windows instead, and enter the PC's hostname or IPv4 address in the Android app.
+Pairing requires Android 10 or later. Launch **Storage Service** (not Storage Browser) on both devices.
+
+- **Scan QR code:** on Windows, choose **Devices → Add Android phone** and show the pairing QR code. Both devices must be on the same local network. QR v1 still uses TCP 48553 only.
+- **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `storage://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.
+- **Tailscale:** first connect both devices to Tailscale and allow the Windows host's TCP port in your tailnet. Use the Windows Tailscale IPv4 address. Android does not resolve MagicDNS or other names in Tailscale mode: a changing VPN path could otherwise cause Android to use default-network DNS. LAN hostname entry is unchanged. Android checks for an active VPN with a Tailscale-style IPv4 source and a route to the eligible peer on that tunnel, then binds the connection to that Android network and source. It does not retry on the LAN. Android does not expose the active VPN app's owner UID to Storage, so these checks validate the VPN path, not the identity of the VPN package. Another VPN configured with the same addresses and routes can meet that check; it cannot replace the Storage code comparison and approvals.
 
 Compare all six digits on both screens. Confirm the match on Android, then approve the device on Windows. This saves the paired coordinator and does not copy files or extend Browser permissions. See the [device pairing contract](../../contracts/device-pairing.md).
+
+### Saved connections to a paired PC
+
+In Windows Storage Service, open the temporary trusted connections listener for the transport you want to check. On Android, select **Add connection** under the paired PC, choose **Local network (LAN)** or **Tailscale**, enter the displayed endpoint, and select **Save connection**. A successful mutual certificate and Storage network check saves or replaces that transport’s address on this phone; no new pairing code is needed. Cancel stops the save if publication has not started; once publication begins, Storage reports the actual save result. Removing a connection leaves the PC paired. Replace any older Tailscale hostname entry with the PC’s Tailscale IPv4 address; Storage does not attempt the older name.
+
+**Test connections** checks saved LAN first and tries saved Tailscale only if LAN is unavailable before certificate verification. A certificate or authenticated reply failure stops the check. The result reports which route passed this check; it is not an online indicator and does not enable transfers. See the [trusted connection contract](../../contracts/device-connections.md).
+
+For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installation, pass `-e expectedHost 'Fixture PC' -e trustedPhase save -e trustedLan 10.0.2.2:48889` to instrumentation with a matching synthetic coordinator listener, optionally adding `-e trustedTailscale <Tailscale-IPv4-endpoint>` on a configured VPN. Force-stop Service between invocations to verify persistence: run phase `fallback` with LAN unreachable and Tailscale still listening, `reject` with a wrong certificate or authenticated reply at the saved LAN endpoint, or `remove` to delete only the saved LAN route. These checks do not substitute for native Windows and physical Android on a real tailnet.
 
 ## Application updates
 

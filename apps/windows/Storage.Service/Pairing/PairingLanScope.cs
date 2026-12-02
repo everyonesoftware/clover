@@ -1,6 +1,5 @@
 using System.Buffers.Binary;
 using System.Net;
-using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace Storage.Service.Pairing;
@@ -41,31 +40,8 @@ internal readonly record struct PairingLanScope(IPAddress Address, int PrefixLen
         return true;
     }
 
-    internal static IReadOnlyList<PairingLanScope> Current()
-    {
-        var scopes = new List<PairingLanScope>();
-        if (!Socket.OSSupportsIPv4) return scopes;
-        foreach (var adapter in NetworkInterface.GetAllNetworkInterfaces())
-        {
-            if (adapter.OperationalStatus != OperationalStatus.Up ||
-                adapter.NetworkInterfaceType is NetworkInterfaceType.Loopback or NetworkInterfaceType.Tunnel ||
-                !adapter.Supports(NetworkInterfaceComponent.IPv4)) continue;
-            try
-            {
-                var properties = adapter.GetIPProperties();
-                int index = properties.GetIPv4Properties().Index;
-                foreach (var unicast in properties.UnicastAddresses)
-                {
-                    if (unicast.Address.AddressFamily != AddressFamily.InterNetwork) continue;
-                    if (OperatingSystem.IsWindows() && unicast.DuplicateAddressDetectionState != DuplicateAddressDetectionState.Preferred)
-                        continue;
-                    if (TryCreate(unicast.Address, unicast.PrefixLength, index, out var scope)) scopes.Add(scope);
-                }
-            }
-            catch (NetworkInformationException) { /* Adapter disappeared while taking the snapshot. */ }
-        }
-        return scopes;
-    }
+    internal static IReadOnlyList<PairingLanScope> Current() =>
+        PairingNetwork.Current(PairingMode.Lan).Select(endpoint => endpoint.Scope).ToArray();
 
     private static uint Number(IPAddress address)
     {

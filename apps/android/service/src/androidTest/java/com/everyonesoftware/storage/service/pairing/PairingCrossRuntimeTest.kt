@@ -3,6 +3,7 @@ package com.everyonesoftware.storage.service.pairing
 import android.os.Build
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
+import java.time.Instant
 import java.util.concurrent.atomic.AtomicInteger
 import org.junit.Assert.assertTrue
 import org.junit.Assume.assumeTrue
@@ -12,6 +13,7 @@ import org.junit.Test
  * Opt-in: select this class with -e pairingContract true -e expectedHost 'Fixture PC'.
  * Supply -e pairingEndpoint 10.0.2.2:48553 for the synthetic manual host, or stream the
  * synthetic QR payload into files/pairing-fixture-input using run-as on the disposable Service APK.
+ * Add -e pairingTailscale true only for a manual endpoint on an explicitly configured test VPN.
  * Use -e pairingReadOnly true after a force-stop to verify the same durable trust in a new process.
  */
 class PairingCrossRuntimeTest {
@@ -51,7 +53,11 @@ class PairingCrossRuntimeTest {
             }
         }
         val challengeCount = AtomicInteger()
-        val joined = pairing.join(input, { challenge ->
+        val target = if (manual == null) PairingTarget.parseQr(input, Instant.now().epochSecond) else {
+            val mode = if (args.getString("pairingTailscale") == "true") PairingMode.TAILSCALE else PairingMode.LAN
+            PairingTarget.manual(input, "", mode)
+        }
+        val joined = pairing.join(target, { challenge ->
             assertTrue("Received multiple confirmation prompts.", challengeCount.incrementAndGet() == 1)
             assertTrue("Unexpected host display name.", challenge.peerName == expectedName)
             assertTrue("Expected six ASCII digits.", challenge.code.matches(Regex("[0-9]{6}")))

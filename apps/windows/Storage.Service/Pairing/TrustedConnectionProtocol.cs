@@ -1,0 +1,128 @@
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Authentication;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+
+namespace Storage.Service.Pairing;
+
+internal sealed class ConnectionUnavailableException(string message, Exception? cause = null) : IOException(message, cause);
+
+// The caller owns the bounded TCP session. This protocol never enrolls a device or transfers data.
+internal static class TrustedConnectionProtocol
+{
+    private static readonly SslApplicationProtocol Protocol = new("storage-connection/1");
+    private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
+
+    internal static async Task ReplyAsync(TcpClient connection, X509Certificate2 identity, Guid network,
+        Func<string, bool> isEnrolled, CancellationToken ct)
+    {
+        var expected = Message(network);
+        using var tls = new SslStream(connection.GetStream());
+        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+        {
+            ServerCertificateContext = SslStreamCertificateContext.Create(identity, null, offline: true),
+            ClientCertificateRequired = true,
+            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && isEnrolled(Fingerprint(cert)),
+            CertificateChainPolicy = ChainPolicy(),
+            EnabledSslProtocols = Versions,
+            ApplicationProtocols = [Protocol],
+            AllowTlsResume = false,
+            AllowRenegotiation = false,
+        }, ct).ConfigureAwait(false);
+        string peer = VerifyTls(tls, identity);
+        var request = new byte[expected.Length];
+        await tls.ReadExactlyAsync(request, ct).ConfigureAwait(false);
+        if (!request.AsSpan().SequenceEqual(expected)) throw new InvalidDataException("Wrong trusted connection network or message.");
+        if (!isEnrolled(peer)) throw new AuthenticationException("The device is no longer enrolled on this Storage network.");
+        await tls.WriteAsync(expected, ct).ConfigureAwait(false);
+    }
+
+    internal static async Task CheckAsync(TcpClient connection, X509Certificate2 identity, Guid network,
+        string coordinatorFingerprint, CancellationToken ct, TimeSpan? timeBudget = null)
+    {
+        var request = Message(network);
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        if (timeBudget is { } budget) deadline.CancelAfter(budget);
+        var token = deadline.Token;
+        int sawCertificate = 0;
+        using var tls = new SslStream(connection.GetStream());
+        try
+        {
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "storage-connection",
+                ClientCertificates = [identity],
+                LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
+                RemoteCertificateValidationCallback = (_, cert, _, _) =>
+                {
+                    Interlocked.Exchange(ref sawCertificate, 1);
+                    return cert is not null && Fingerprint(cert) == coordinatorFingerprint;
+                },
+                CertificateChainPolicy = ChainPolicy(),
+                EnabledSslProtocols = Versions,
+                ApplicationProtocols = [Protocol],
+                AllowTlsResume = false,
+                AllowRenegotiation = false,
+            }, token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested &&
+            Volatile.Read(ref sawCertificate) == 0)
+        {
+            throw new ConnectionUnavailableException("The coordinator did not respond before TLS timed out.", error);
+        }
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new AuthenticationException("The coordinator TLS identity check did not finish.", error);
+        }
+        if (VerifyTls(tls, identity) != coordinatorFingerprint)
+            throw new AuthenticationException("The coordinator certificate did not match the saved fingerprint.");
+
+        try
+        {
+            await tls.WriteAsync(request, token).ConfigureAwait(false);
+            var reply = new byte[request.Length];
+            await tls.ReadExactlyAsync(reply, token).ConfigureAwait(false);
+            if (!reply.AsSpan().SequenceEqual(request) || await tls.ReadAsync(new byte[1], token).ConfigureAwait(false) != 0)
+                throw new InvalidDataException("The coordinator returned a different network or invalid response.");
+            ct.ThrowIfCancellationRequested();
+        }
+        catch (OperationCanceledException error) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            throw new InvalidDataException("The authenticated coordinator did not finish its reply.", error);
+        }
+        catch (IOException error)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new InvalidDataException("The authenticated coordinator did not return a complete reply for this network.", error);
+        }
+    }
+
+    private static string VerifyTls(SslStream tls, X509Certificate2 identity)
+    {
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != Protocol ||
+            tls.LocalCertificate is not { } local || Fingerprint(local) != Fingerprint(identity))
+            throw new AuthenticationException("Trusted connections require both device certificates and connection protocol version 1.");
+        using var peer = tls.RemoteCertificate ?? throw new AuthenticationException("Missing peer certificate.");
+        string fingerprint = Fingerprint(peer);
+        if (fingerprint == Fingerprint(identity)) throw new AuthenticationException("Cannot check a connection to this device.");
+        return fingerprint;
+    }
+
+    private static X509ChainPolicy ChainPolicy() => new()
+    {
+        DisableCertificateDownloads = true,
+        RevocationMode = X509RevocationMode.NoCheck,
+    };
+
+    private static string Fingerprint(X509Certificate cert) => cert.GetCertHashString(HashAlgorithmName.SHA256);
+
+    private static byte[] Message(Guid network)
+    {
+        if (network == Guid.Empty) throw new ArgumentException("Missing Storage network identity.", nameof(network));
+        var message = new byte[17];
+        message[0] = 1;
+        network.TryWriteBytes(message.AsSpan(1), bigEndian: true, out _);
+        return message;
+    }
+}

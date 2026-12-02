@@ -11,17 +11,25 @@
 
 ## Pair two Windows PCs
 
-1. On the PC that will host the Storage network, open the Storage Service tray icon, choose **Devices**, then **Add device**. Leave the window open.
-2. On the second PC, open **Devices → Join a network**. Choose the hosting PC from the nearby list. If it does not appear, use **Enter address manually** with the hostname or local IPv4 address shown on the hosting PC. A manual address only bypasses discovery; the connection must still be reachable.
+1. On the host, open the Storage Service tray icon, choose **Devices → Add device**, then choose **Nearby LAN**, **Manual LAN**, or **Tailscale**. Leave the offer open.
+2. On the joiner, open **Devices → Join a network**. Use **Nearby LAN** to select the host from the scan, **Manual LAN** to enter its local hostname or IPv4 address, or **Tailscale** to enter its Tailscale IPv4 address. In manual modes, select this PC's matching adapter and use the host's TCP port (default **48553**). You can also type `host:port` or `storage://host[:port]`; if you enter the port twice, both entries must match. In Windows Tailscale mode, use the numeric address in those forms: Storage rejects hostnames (including MagicDNS) without a DNS lookup because Windows system DNS is not confined to the selected adapter.
 3. Compare the device names and six-digit codes on both screens. Confirm the match on the joining PC and choose **Approve device** on the hosting PC. If the codes differ, cancel and start again. The code is not a password or a typed invitation.
 
-Use a trusted local IPv4 network. Nearby discovery uses UDP 48554 and enrollment uses TCP 48553. The app does not open firewall rules or use a cloud relay. If discovery is blocked but TCP is reachable, use the manual IPv4 address. If the connection drops at the end, check **Devices** on both PCs before deciding whether to retry. Successful pairing saves device trust, not files, folder shares or ongoing online status.
+LAN requires both devices on the same direct private or link-local IPv4 subnet. Legacy discovery uses UDP 48554 and always points to TCP 48553; custom-port offers are not advertised. Tailscale requires both devices to be connected to the tailnet and allowed to reach the selected TCP port; it does not use nearby discovery or fall back to LAN. Windows hosts a manual offer only on the selected IPv4 address and refuses it if another Windows interface permits weak-host receive. Storage does not add firewall rules or change network settings. If the connection drops at the end, check **Devices** on both PCs before retrying. Pairing saves device trust, not files, folder shares or ongoing online status.
 
 ## Add an Android phone
 
 1. In the Windows Storage Service tray menu, open **Devices → Add Android phone**. Select the PC's IPv4 address on the same local network as the phone, then choose **Show pairing QR**.
 2. Open Storage Service on Android 10 or later and scan the QR. The QR is single-use and expires within three minutes. Don't share or save the image.
-3. Compare the six-digit codes on both devices. Confirm the match on the phone and choose **Approve device** on Windows. If scanning is unavailable, cancel the QR offer and start **Add device** on Windows; then enter the host's IPv4 address in Android Storage Service. Manual entry does not bypass the local network or firewall requirements.
+3. Compare the six-digit codes on both devices. Confirm the match on the phone and choose **Approve device** on Windows. If scanning is unavailable, cancel the QR offer and start **Add device → Manual LAN** on Windows; then enter the host's IPv4 address and TCP port in Android Storage Service. QR uses LAN and TCP 48553 only; for Tailscale, choose manual Tailscale on both devices. Manual entry does not bypass reachability or firewall requirements.
+
+## Check a saved connection after enrollment
+
+1. On the coordinator, open **Devices → Trusted listener**. Choose **Manual LAN**, **Tailscale**, or **LAN and Tailscale**, select one adapter/address per chosen transport and enter a shared TCP port (default **48553**), then choose **Open listener**. In dual mode neither listener stays open if either address fails to bind. Once the screen shows that the listeners are open, use the displayed addresses and port on the already paired device. This is separate from **Add device** and does not advertise nearby, show pairing codes or enroll devices. Both listeners expire together after three minutes, or close together when you close them, close Devices or stop Service.
+2. On a joined Windows PC, open **Devices → Saved connections → Add connection**. Choose the same transport, then select the local adapter and enter the coordinator's address and port as in manual enrollment. **Verify and save** authenticates against the existing pairing and saves one endpoint per transport. Replacing an endpoint requires a successful check; **Remove route** only removes the selected local preference.
+3. **Test connections** prefers LAN and tries a saved Tailscale route only after LAN transport unavailability or a timeout before the peer certificate is received. It stops on cancellation, invalid Tailscale input, identity/network mismatch, or an invalid authenticated reply. If a saved Tailscale route uses a hostname, remove it or verify and save the coordinator's Tailscale IPv4 address to replace it. The reported transport is a check result, not live status. Saved routes are local and do not enable replication or Browser access.
+
+Portable tests exercise the listener and TLS on loopback and the Devices handlers with Win32 stand-ins. The Windows x64 build does not verify native UI, Schannel, DPAPI, live adapter/firewall behavior or real tailnet connectivity. Two-device native verification, including an Android joiner, remains separate.
 
 ## Security and authorization (important)
 

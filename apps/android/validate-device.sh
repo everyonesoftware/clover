@@ -50,7 +50,7 @@ fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.storage.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.storage.service com.everyonesoftware.storage.service.PairingActivityTest 7
+run_test service-pairing com.everyonesoftware.storage.service com.everyonesoftware.storage.service.PairingActivityTest 12
 run_test denied-caller com.everyonesoftware.storage.denied com.everyonesoftware.storage.denied.DeniedCallerTest 1
 adb -s "$serial" shell am force-stop com.everyonesoftware.storage.browser
 run_test cold-seed com.everyonesoftware.storage.service com.everyonesoftware.storage.service.ColdRestartTest 1 -e phase seed

@@ -16,7 +16,7 @@ class PairingWireTest {
     private val invitation = "storage-pair-v1:10.0.2.2:$pin:00112233445566778899aabbccddeeff:${now + 60}:$secret"
 
     @Test fun parsesPinnedOfferWithoutPrintingIt() {
-        val input = PairingTarget.parse(invitation, now)
+        val input = PairingTarget.parseQr(invitation, now)
         assertEquals("10.0.2.2", input.host)
         assertEquals(network, input.offer!!.networkId)
         assertEquals(pin, input.offer.fingerprint.hex())
@@ -32,16 +32,18 @@ class PairingWireTest {
             invitation.replace("${now + 60}", "${now + 181}"),
             invitation.replace("10.0.2.2", "8.8.8.8"), invitation.replace("${now + 60}", "0${now + 60}"),
             invitation + "\n", invitation.replace("storage-pair-v1", "storage-pair-v2"))) {
-            val error = assertThrows(IOException::class.java) { PairingTarget.parse(bad, now) }
+            val error = assertThrows(IOException::class.java) { PairingTarget.parseQr(bad, now) }
             assertFalse(error.message.orEmpty().contains(secret))
         }
     }
 
-    @Test fun manualEndpointsUseFixedPortAndRejectOtherAddressSyntax() {
-        assertEquals("pc.local", PairingTarget.parse("pc.local", now).host)
-        assertEquals("10.0.2.2", PairingTarget.parse("10.0.2.2:48553", now).host)
-        for (bad in listOf("10.0.02.2", "0xA000202", "127.1", "[::1]", "http://pc.local", "pc.local:80", "pc/", "\u00a0pc")) {
-            assertThrows(IOException::class.java) { PairingTarget.parse(bad, now) }
+    @Test fun manualLanAcceptsCustomPortWithoutAcceptingOtherAddressSyntax() {
+        fun target(input: String) = PairingTarget.manual(input, "", PairingMode.LAN)
+        assertEquals("pc.local", target("pc.local").host)
+        assertEquals("10.0.2.2", target("10.0.2.2:48553").host)
+        assertEquals(65535, target("10.0.2.2:65535").port)
+        for (bad in listOf("10.0.02.2", "0xA000202", "127.1", "[::1]", "http://pc.local", "pc.local:0", "pc.local:65536", "pc/", "\u00a0pc")) {
+            assertThrows(IOException::class.java) { target(bad) }
         }
     }
 
@@ -54,6 +56,56 @@ class PairingWireTest {
             assertFalse(PairingLan.contains(local, 24, ip(bad)))
         }
         assertFalse(PairingLan.contains(local, 7, ip("10.0.2.2")))
+    }
+
+    @Test fun tailscaleManualRejectsNamesInsteadOfRiskingDnsFallback() {
+        for (input in listOf("pc", "pc.example.ts.net", "storage://pc.example.ts.net.:1")) {
+            assertThrows(input, IOException::class.java) { PairingTarget.manual(input, "", PairingMode.TAILSCALE) }
+        }
+        assertEquals("pc.example.ts.net", PairingTarget.manual("pc.example.ts.net", "", PairingMode.LAN).host)
+    }
+
+    @Test fun tailscaleManualAcceptsNumericStorageEndpoints() {
+        fun target(input: String, port: String = "") = PairingTarget.manual(input, port, PairingMode.TAILSCALE)
+        assertEquals(PAIRING_PORT, target("100.64.0.2").port)
+        assertEquals("100.64.0.2", target("storage://100.64.0.2:1").host)
+        assertEquals(1, target("storage://100.64.0.2:1").port)
+        assertEquals(65535, target("100.64.0.2", "65535").port)
+        assertEquals(1234, target("100.64.0.2:1234", "1234").port)
+    }
+
+    @Test fun tailscaleManualRejectsReservedPublicLanAndUrlDestinations() {
+        val bad = listOf("100.100.0.1", "100.100.100.100", "100.115.92.0", "100.115.93.255", "100.101.102.103",
+            "100.63.255.255", "100.128.0.0", "8.8.8.8", "10.0.2.2", "[fd7a:115c:a1e0::123]", "http://pc",
+            "https://pc", "storage://user@pc", "storage://pc/", "storage://pc?", "storage://pc#", "pc:", "pc:65536",
+            "pc:0", "pc:+3", invitation)
+        for (input in bad) assertThrows(IOException::class.java) { PairingTarget.manual(input, "", PairingMode.TAILSCALE) }
+        for (port in listOf("0", "65536", "-1", "a")) {
+            assertThrows(IOException::class.java) { PairingTarget.manual("pc", port, PairingMode.TAILSCALE) }
+        }
+        assertThrows(PairingPortError::class.java) { PairingTarget.manual("100.64.0.2:1234", "1235", PairingMode.TAILSCALE) }
+        assertThrows(IOException::class.java) { PairingTarget.manual("100.64.0.2", "", PairingMode.LAN) }
+    }
+
+    @Test fun lanManualUsesSeparatePortAndStorageUrlButDoesNotAcceptQr() {
+        assertEquals(1234, PairingTarget.manual("10.0.2.2", "1234", PairingMode.LAN).port)
+        assertEquals("pc", PairingTarget.manual("storage://pc", "", PairingMode.LAN).host)
+        assertThrows(IOException::class.java) { PairingTarget.manual(invitation, "", PairingMode.LAN) }
+        assertEquals(PAIRING_PORT, PairingTarget.parseQr(invitation, now).port)
+        assertThrows(IOException::class.java) { PairingTarget.parseQr("10.0.2.2:1234", now) }
+    }
+
+    @Test fun tailscalePeerRequiresRouteAndEligibleDistinctVpnSource() {
+        val peer = InetAddress.getByName("100.64.10.2")
+        val local = InetAddress.getByName("100.64.10.3")
+        val physical = InetAddress.getByName("192.168.1.3")
+        val reserved = InetAddress.getByName("100.101.102.103")
+        val sources = listOf(physical, reserved, local)
+        assertEquals(local, PairingTailnet.sourceFor(peer, sources, hasRoute = true))
+        assertNull(PairingTailnet.sourceFor(peer, sources, hasRoute = false))
+        assertNull(PairingTailnet.sourceFor(peer, listOf(peer, physical, reserved), hasRoute = true))
+        assertNull(PairingTailnet.sourceFor(reserved, sources, hasRoute = true))
+        assertNull(PairingTailnet.sourceFor(physical, sources, hasRoute = true))
     }
 
     @Test fun windowsTranscriptFixtureKeepsRfc4122UuidAndUnsignedSas() {

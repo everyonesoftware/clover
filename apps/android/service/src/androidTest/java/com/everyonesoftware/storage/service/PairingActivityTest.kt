@@ -3,6 +3,7 @@ package com.everyonesoftware.storage.service
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.SystemClock
@@ -11,14 +12,22 @@ import android.view.ViewGroup
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.RadioButton
 import android.widget.TextView
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import com.everyonesoftware.storage.service.pairing.AndroidPairing
+import com.everyonesoftware.storage.service.pairing.ConnectionRejected
+import com.everyonesoftware.storage.service.pairing.ConnectionStore
+import com.everyonesoftware.storage.service.pairing.PairingCancellation
 import com.everyonesoftware.storage.service.pairing.PairingChallenge
 import com.everyonesoftware.storage.service.pairing.PairingDeclined
+import com.everyonesoftware.storage.service.pairing.PairingMode
 import com.everyonesoftware.storage.service.pairing.PairingPeer
+import com.everyonesoftware.storage.service.pairing.PairingTarget
 import com.everyonesoftware.storage.service.pairing.PairingUncertain
+import com.everyonesoftware.storage.service.pairing.SavedConnection
 import com.everyonesoftware.storage.service.pairing.ui.PairingActivity
 import com.everyonesoftware.storage.service.pairing.ui.PairingBackend
 import com.everyonesoftware.storage.service.pairing.ui.PairingQrDecoder
@@ -26,6 +35,7 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import java.io.IOException
 import java.nio.ByteBuffer
+import java.nio.file.Files
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
@@ -48,13 +58,29 @@ class PairingActivityTest {
 
     @After fun restoreBackend() { PairingActivity.backendFactory = PairingActivity.productionBackend }
 
+    @Test fun pairedDeviceOffersAddingAConnectionWithoutPairingAgain() {
+        fixture(PairingBackend({ listOf(peer) }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.onActivity { activity ->
+                assertFalse(activity.window.decorView.hasText("Enter address manually"))
+                assertFalse(activity.window.decorView.hasText("Scan QR code"))
+            }
+            scenario.click("Add connection")
+            scenario.awaitText("Local network (LAN)")
+            scenario.awaitText("Tailscale")
+            scenario.awaitText("Save connection")
+        }
+    }
+
     @Test fun launcherOffersCameraAndNativeManualEntry(): Unit = launch().use { scenario ->
+        scenario.awaitText("No paired Windows PC.")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
             assertTrue(root.hasText("Storage Service"))
             assertTrue(root.views<Button>().any { it.text.toString() == "Scan QR code" })
             root.button("Enter address manually").performClick()
-            val field = root.views<EditText>().single()
+            val field = root.views<EditText>().first()
             assertEquals("", field.text.toString())
             for (invalid in listOf("", "https://PC.local", syntheticOffer())) {
                 field.setText(invalid)
@@ -64,13 +90,154 @@ class PairingActivityTest {
         }
     }
 
+    @Test fun connectionActionsStayOnTheSavedCoordinator() {
+        val saved = AtomicReference<List<SavedConnection>>(emptyList())
+        val reject = AtomicReference(true)
+        fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() },
+            add = { selected, target, _ ->
+                assertEquals(peer, selected)
+                assertEquals(PairingMode.TAILSCALE, target.mode)
+                assertNull(target.offer)
+                SavedConnection(target.mode, target.host, target.port).also { saved.set(listOf(it)) }
+            }, remove = { selected, route ->
+                assertEquals(peer, selected)
+                saved.set(saved.get() - route)
+            }, check = { selected, _ ->
+                assertEquals(peer, selected)
+                if (reject.get()) throw ConnectionRejected()
+                saved.get().single()
+            }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.click("Add connection")
+            scenario.click("Tailscale")
+            scenario.onActivity { activity ->
+                activity.window.decorView.views<EditText>().first().setText("storage://100.64.10.2:48888")
+            }
+            scenario.click("Save connection")
+            scenario.awaitText("Tailscale · 100.64.10.2:48888")
+            scenario.recreate()
+            scenario.awaitText("Tailscale · 100.64.10.2:48888")
+            scenario.click("Test connections")
+            scenario.awaitText("Couldn’t verify the paired PC and Storage network. No further routes were tried.")
+            reject.set(false)
+            scenario.click("Test connections")
+            scenario.awaitText("Verified via Tailscale · 100.64.10.2:48888.")
+            scenario.click("Remove Tailscale connection")
+            scenario.awaitText("No saved connections.")
+            scenario.awaitText("Fixture PC · Paired Windows PC")
+            assertTrue(saved.get().isEmpty())
+        }
+    }
+
+    @Test fun cancelBeforeRoutePublicationKeepsOldRoute() = cancelRouteSave(publicationStarted = false)
+
+    @Test fun cancelAfterRoutePublicationStartsReportsSavedRoute() = cancelRouteSave(publicationStarted = true)
+
+    private fun cancelRouteSave(publicationStarted: Boolean) {
+        val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "routes-").toFile()
+        val context = object : ContextWrapper(instrumentation.targetContext) {
+            override fun getNoBackupFilesDir() = directory
+        }
+        val store = ConnectionStore(context)
+        val original = SavedConnection(PairingMode.LAN, "old-pc.local", 48553)
+        val replacement = SavedConnection(PairingMode.LAN, "new-pc.local", 48553)
+        val atBoundary = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        fun pauseAtBoundary() {
+            atBoundary.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }
+        store.update(peer) { listOf(original) }
+        val savingStore = ConnectionStore(context) { file, stream ->
+            if (publicationStarted) pauseAtBoundary()
+            file.finishWrite(stream)
+        }
+        fixture(PairingBackend(list = { listOf(peer) }, routes = store::read,
+            add = { selected, _, cancel ->
+                savingStore.update(selected, cancel) {
+                    if (!publicationStarted) pauseAtBoundary()
+                    listOf(replacement)
+                }
+                replacement
+            }) { _, _, _ -> error("Unexpected enrollment") })
+        try {
+            launch().use { scenario ->
+                scenario.awaitText("Local network (LAN) · old-pc.local:48553")
+                scenario.click("Add connection")
+                scenario.onActivity { it.window.decorView.views<EditText>().first().setText(replacement.host) }
+                scenario.click("Save connection")
+                try {
+                    assertTrue(atBoundary.await(10, TimeUnit.SECONDS))
+                    scenario.click("Cancel")
+                } finally {
+                    release.countDown()
+                }
+                assertEquals(listOf(if (publicationStarted) replacement else original), ConnectionStore(context).read(peer))
+                val result = if (publicationStarted) instrumentation.targetContext.getString(R.string.connection_saved,
+                    "Local network (LAN) · new-pc.local:48553") else instrumentation.targetContext.getString(R.string.connection_cancelled)
+                scenario.awaitText(result)
+            }
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun manualPageOffersLanAndTailscaleAndSeparatePort() {
+        val requests = LinkedBlockingQueue<PairingTarget>()
+        fixture(PairingBackend({ emptyList() }) { target, _, _ -> requests.add(target); throw IOException("Fixture") })
+        launch().use { scenario ->
+            scenario.awaitText("No paired Windows PC.")
+            scenario.click("Enter address manually")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertTrue(root.views<RadioButton>().single { it.text.toString() == "Local network (LAN)" }.isChecked)
+                val fields = root.views<EditText>()
+                assertEquals(listOf("PC hostname or IP address", "TCP port (default 48553)"), fields.map { it.hint.toString() })
+                fields[0].setText("100.64.10.2")
+                root.button("Connect").performClick()
+                assertNotNull(fields[0].error)
+                root.button("Tailscale").performClick()
+                fields[0].setText("storage://pc.example.ts.net:1234")
+                fields[1].setText("1235")
+                root.button("Connect").performClick()
+                assertNotNull(fields[1].error)
+                assertNull(requests.poll())
+                fields[1].setText("1234")
+                root.button("Connect").performClick()
+                assertEquals("Enter the Windows PC’s Tailscale IPv4 address.", fields[0].error.toString())
+                assertNull(requests.poll())
+                fields[0].setText("storage://100.64.10.2:1234")
+                root.button("Connect").performClick()
+            }
+            val request = requests.poll(10, TimeUnit.SECONDS) ?: error("No typed manual pairing request")
+            assertEquals(PairingMode.TAILSCALE, request.mode)
+            assertEquals("100.64.10.2", request.host)
+            assertEquals(1234, request.port)
+            assertNull(request.offer)
+            scenario.awaitText(instrumentation.targetContext.getString(R.string.pairing_failed_tailscale))
+            assertNull(requests.poll())
+        }
+    }
+
+    @Test fun productionJoinRejectsTailnetLiteralWithoutLocalVpnBeforeConfirmation() {
+        val pairing = AndroidPairing(instrumentation.targetContext)
+        val previous = pairing.list()
+        val target = PairingTarget.manual("100.64.10.2", "1234", PairingMode.TAILSCALE)
+        val failure = runCatching { pairing.join(target, { error("Unexpected confirmation") }, PairingCancellation()) }
+            .exceptionOrNull()
+        assertTrue(failure is IOException)
+        assertEquals("No suitable active Tailscale VPN path to the pairing host.", failure?.message)
+        assertEquals(previous, pairing.list())
+    }
+
     @Test fun explicitApprovalWaitsForWorkerAndReopeningReadsSavedPeer() {
         val requests = LinkedBlockingQueue<String>()
         val decisions = LinkedBlockingQueue<Boolean>()
         val complete = CountDownLatch(1)
         val saved = AtomicReference<List<PairingPeer>>(emptyList())
         fixture(PairingBackend(saved::get) { input, confirm, _ ->
-            requests.add(input)
+            requests.add(input.host)
             if (!confirm(challenge).also { decisions.add(it) }) throw PairingDeclined()
             check(complete.await(10, TimeUnit.SECONDS))
             saved.set(listOf(peer))
@@ -138,7 +305,7 @@ class PairingActivityTest {
     @Test fun ambiguousSaveShowsUnconfirmedAndRefreshesWithoutRetry() {
         val requests = LinkedBlockingQueue<String>()
         fixture(PairingBackend({ emptyList() }) { input, confirm, _ ->
-            requests.add(input)
+            requests.add(input.host)
             check(confirm(challenge))
             throw PairingUncertain(IOException("Synthetic acknowledgement loss"))
         })
@@ -157,10 +324,12 @@ class PairingActivityTest {
     }
 
     @Test fun deniedOrUnavailableCameraLeavesManualFallback() {
+        fixture(PairingBackend({ emptyList() }) { _, _, _ -> error("Unexpected enrollment") })
         val context = instrumentation.targetContext
         assertEquals("Revoke camera before running this suite", PackageManager.PERMISSION_DENIED,
             context.checkSelfPermission(Manifest.permission.CAMERA))
         launch().use { scenario ->
+            scenario.awaitText("No paired Windows PC.")
             scenario.click("Scan QR code")
             val hasCamera = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
             if (hasCamera) {
@@ -206,14 +375,25 @@ class PairingActivityTest {
     }
 
     private fun ActivityScenario<Activity>.enterAddress(address: String) {
+        awaitText("No paired Windows PC.")
         click("Enter address manually")
         onActivity { activity ->
-            activity.window.decorView.views<EditText>().single().setText(address)
+            activity.window.decorView.views<EditText>().first().setText(address)
         }
         click("Connect")
     }
 
-    private fun ActivityScenario<Activity>.click(label: String) = onActivity { it.window.decorView.button(label).performClick() }
+    private fun ActivityScenario<Activity>.click(label: String) = waitFor {
+        var clicked = false
+        onActivity { activity ->
+            val button = activity.window.decorView.views<Button>().singleOrNull { it.text.toString() == label }
+            if (button?.isEnabled == true) {
+                clicked = true
+                button.performClick()
+            }
+        }
+        clicked
+    }
 
     private fun ActivityScenario<Activity>.awaitText(text: String) = waitFor {
         var found = false

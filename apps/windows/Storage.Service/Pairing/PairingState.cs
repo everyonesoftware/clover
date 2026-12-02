@@ -28,11 +28,12 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         }
     }
 
-    internal X509Certificate2 OpenIdentity(out IReadOnlyList<TrustRecord> peers)
+    internal X509Certificate2 OpenIdentity(out IReadOnlyList<TrustRecord> peers, bool requireEnrollment = false)
     {
         lock (gate)
         {
             var saved = Load();
+            if (requireEnrollment && saved is null) throw new IOException("Pair this device before checking trusted connections.");
             var identity = openIdentity(saved is null);
             try
             {

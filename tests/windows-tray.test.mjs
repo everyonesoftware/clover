@@ -141,7 +141,8 @@ test('Devices routes through the native tray and closes when the service stops',
 });
 test('Android QR is an explicit Service action, separate from manual pairing', () => {
   const source = read('apps/windows/Storage.Service/Pairing/PairingWindow.cs');
-  assert.match(source, /Button\("Add device"[^\n]+StartPairing\(null\)/);
+  assert.match(source, /Button\("Add device"[^\n]+ShowHost/);
+  assert.match(source, /private void ShowHost\(\)[\s\S]*?Button\("Nearby LAN"[^\n]+StartPairing\(null\)/);
   assert.match(source, /Button\("Add Android phone"[^\n]+ShowQrAddresses/);
   assert.match(source, /pairing\.HostQrAsync\(qrAddress, DisplayQr, Confirm, operation\.Token\)/);
   assert.match(source, /case 0x000f when window == hwnd && qr is not null/);

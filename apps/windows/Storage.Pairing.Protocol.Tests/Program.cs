@@ -11,6 +11,8 @@ await ReciprocalTrust();
 Console.WriteLine("PASS reciprocal trust after matching codes and both approvals");
 await ProtocolFailures.RunAsync(hostIdentity, joinIdentity, network, Connect);
 await QrPairingTests.RunAsync(hostIdentity, joinIdentity, network, Connect);
+await TrustedConnectionTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
+await TrustedRouteTests.RunAsync(hostIdentity, joinIdentity);
 
 async Task ReciprocalTrust()
 {

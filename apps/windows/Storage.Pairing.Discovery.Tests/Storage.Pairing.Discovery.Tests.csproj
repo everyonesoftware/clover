@@ -9,5 +9,7 @@
   <ItemGroup>
     <Compile Include="../Storage.Service/Pairing/PairingDiscovery.cs" Link="PairingDiscovery.cs" />
     <Compile Include="../Storage.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Storage.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />
+    <Compile Include="../Storage.Service/Pairing/WindowsPairingIngress.cs" Link="WindowsPairingIngress.cs" />
   </ItemGroup>
 </Project>

@@ -13,7 +13,13 @@ using Storage.Service.Pairing;
     ("manual resolution filters candidates and opens an owned TCP client", TestTcp),
     ("TCP admission requires the exact local destination subnet", TestTcpAdmission),
     ("manual IPv4 literal skips DNS", TestTcpLiteral),
+    ("manual storage endpoint uses the embedded TCP port", TestCustomPort),
     ("manual address validation and deadline", TestManualRejections),
+    ("Tailscale adapter is identified, isolated and revalidated", TestTailscale),
+    ("selected listener ignores wrong destination and stale adapter", TestSelectedListener),
+    ("manual listener binds exactly the selected IPv4 and port", TestManualListener),
+    ("Tailscale rejects invalid endpoints before DNS, adapter selection or LAN fallback", TestNoLanFallback),
+    ("selected IPv4 ingress requires strong receive on other adapters", TestIngress),
 ];
 foreach (var (name, run) in tests)
 {
@@ -189,7 +195,7 @@ static async Task TestTcpLiteral()
 
 static async Task TestManualRejections()
 {
-    foreach (var invalid in new[] { "https://pair-box", "10.0.0.2:48553", "127.1", "010.0.0.2", "10.0.0.999", "::1", "foo/bar", "host name", "host..local" })
+    foreach (var invalid in new[] { "https://pair-box", "http://pair-box", "storage://pair-box/", "storage://user@pair-box", "storage://pair-box?x", "storage://pair-box#x", "pair-box:", "pair-box:0", "pair-box:65536", "pair-box:+42", "pair-box: 42", "127.1", "010.0.0.2", "10.0.0.999", "::1", "foo/bar", "host name", "host..local" })
         await Throws<ArgumentException>(() => PairingDiscovery.ConnectAsync(invalid, CancellationToken.None));
     foreach (var nonlocal in new[] { "8.8.8.8", "127.0.0.1", "255.255.255.255", "0.0.0.0" })
     {
@@ -205,4 +211,144 @@ static async Task TestManualRejections()
     using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(100));
     await Throws<OperationCanceledException>(() => PairingDiscovery.ConnectAsync("blocked.example", () => [source],
         (_, _) => stalled.Task, 1, TimeSpan.FromSeconds(2), cancel.Token));
+}
+
+static async Task TestCustomPort()
+{
+    var source = LoopbackScope("127.0.0.2");
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    foreach (var input in new[] { $"storage://pair-box.tail.example:{port}", $"pair-box.tail.example:{port}" })
+    {
+        using var client = await PairingDiscovery.ConnectAsync(input, () => [source], (name, _) =>
+        {
+            Check(name == "pair-box.tail.example", "resolver received a scheme or port");
+            return Task.FromResult(new[] { IPAddress.Loopback });
+        }, 1, TimeSpan.FromSeconds(2), stop.Token);
+        using var accepted = await listener.AcceptTcpClientAsync(stop.Token);
+        Check(Equals(accepted.Client.RemoteEndPoint, client.Client.LocalEndPoint), "embedded port did not reach the listener");
+    }
+}
+
+static Task TestTailscale()
+{
+    PairingAdapter Adapter(string id, string name, string description, string address, int index, int prefix = 32) =>
+        new(id, name, description, index, [new(Ip(address), prefix, index)]);
+    var tailscale = Adapter("tail", "Renamed", "Tailscale Tunnel", "100.86.2.3", 9);
+    var ethernet = Adapter("eth", "Ethernet", "Physical Card", "192.168.20.2", 3, 24);
+    var cgnat = Adapter("cgnat", "Not Tailscale", "Other VPN", "100.91.2.3", 4);
+    var next = Adapter("other", "Tailscale", "Wintun", "100.99.2.3", 10);
+    var adapters = new[] { ethernet, cgnat, tailscale };
+    var tail = PairingNetwork.Select(PairingMode.Tailscale, adapters);
+    Check(tail.Count == 1 && tail[0].AdapterId == "tail" && tail[0].Scope.Address.Equals(Ip("100.86.2.3")),
+        "a renamed real Tailscale adapter did not resolve uniquely");
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale with { Description = "Tailscale Tunnel #2" }]).Count == 1,
+        "the Windows duplicate-device suffix hid the real adapter");
+    var lan = PairingNetwork.Select(PairingMode.Lan, adapters);
+    Check(lan.Count == 1 && lan[0].AdapterId == "eth", "LAN selection leaked a tailnet or unrelated CGNAT adapter");
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [ethernet, cgnat]).Count == 0, "inferred Tailscale from CGNAT alone");
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale, next]).Count == 0, "ambiguous adapter selection succeeded");
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale with { Addresses = [.. tailscale.Addresses, .. next.Addresses] }]).Count == 0,
+        "multiple IPv4 addresses on the Tailscale adapter were accepted");
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale, cgnat with { Addresses = tailscale.Addresses }]).Count == 0,
+        "duplicate local address was accepted");
+    Check(PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip("100.98.1.1"), tail), "tailnet peer rejected");
+    Check(!PairingNetwork.AllowsPeer(tail[0], lan[0].Scope.Address, Ip("100.98.1.1"), tail), "wrong destination accepted");
+    Check(!PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip("100.98.1.1"), [tail[0] with { AdapterId = "replaced" }]),
+        "replaced adapter accepted");
+    foreach (var rejected in new[] { "100.63.255.255", "100.128.0.0", "100.100.0.8", "100.100.100.100", "100.101.102.103",
+        "100.115.92.10", "100.115.93.255", "100.86.2.3", "192.168.20.9", "8.8.8.8", "::ffff:100.98.1.1" })
+    {
+        Check(!PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip(rejected), tail), $"accepted ineligible peer {rejected}");
+        Check(!PairingNetwork.AllowsPeer(lan[0], lan[0].Scope.Address, Ip(rejected), lan) || rejected == "192.168.20.9",
+            $"LAN accepted an out-of-scope peer {rejected}");
+    }
+    Check(PairingNetwork.Select(PairingMode.Tailscale, [Adapter("tail", "Tailscale", "Wintun", "100.101.102.103", 9)]).Count == 0,
+        "reserved local Tailscale address accepted");
+    Check(PairingNetwork.Advertises(PairingMode.Lan, 48553) && !PairingNetwork.Advertises(PairingMode.Lan, 48552) &&
+        !PairingNetwork.Advertises(PairingMode.Tailscale, 48553), "UDP discovery leaked into a non-legacy offer");
+    return Task.CompletedTask;
+}
+
+static async Task TestSelectedListener()
+{
+    var selected = new PairingEndpoint(PairingMode.Lan, "lan-adapter", "LAN", LoopbackScope("127.0.0.1"));
+    using var listener = new TcpListener(IPAddress.Any, 0); // Also expose a wrong destination for the admission check.
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    var attempts = new[] { "127.0.0.3", "127.0.0.4", "127.0.0.5" }.Select(a => new TcpClient(new IPEndPoint(Ip(a), 0))).ToArray();
+    try
+    {
+        await attempts[0].ConnectAsync(Ip("127.0.0.2"), port, stop.Token);
+        await attempts[1].ConnectAsync(selected.Scope.Address, port, stop.Token);
+        await attempts[2].ConnectAsync(selected.Scope.Address, port, stop.Token);
+        int snapshots = 0;
+        using var accepted = await PairingDiscovery.AcceptSelectedAsync(listener, selected,
+            () => ++snapshots == 1 ? [selected with { AdapterId = "stale" }] : [selected], stop.Token);
+        Check(snapshots == 2 && Equals(accepted.Client.RemoteEndPoint, attempts[2].Client.LocalEndPoint),
+            "the offer was consumed by an ineligible connection");
+    }
+    finally { foreach (var tcp in attempts) tcp.Dispose(); }
+}
+
+static async Task TestNoLanFallback()
+{
+    var source = LoopbackScope("127.0.0.2");
+    using var listener = new TcpListener(IPAddress.Loopback, 0);
+    listener.Start();
+    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
+    foreach (var invalid in new[] { "pair-box", "storage://pair-box.tail.example.", "127.0.0.1", "100.100.100.100", "100.98.1.1:0", "100.98.1", "::1" })
+    {
+        await Throws<ArgumentException>(async () =>
+        {
+            using var unexpected = await PairingDiscovery.ConnectAsync(invalid,
+                () => throw new InvalidOperationException("Invalid Tailscale input reached adapter selection."),
+                (_, _) => throw new InvalidOperationException("Tailscale input reached the DNS resolver."),
+                port, TimeSpan.FromSeconds(2), CancellationToken.None, PairingMode.Tailscale);
+        });
+        Check(!listener.Pending(), "Tailscale mode attempted the reachable LAN candidate");
+    }
+
+    await Throws<PairingEndpointException>(async () =>
+    {
+        using var unexpected = await PairingDiscovery.ConnectAsync($"storage://100.98.1.1:{port}", () => [source],
+            (_, _) => throw new InvalidOperationException("Tailscale IPv4 literal reached the DNS resolver."),
+            port, TimeSpan.FromSeconds(2), CancellationToken.None, PairingMode.Tailscale);
+    });
+    Check(!listener.Pending(), "A valid Tailscale IPv4 literal fell back to the LAN adapter");
+}
+
+static async Task TestManualListener()
+{
+    var selected = new PairingEndpoint(PairingMode.Lan, "adapter", "LAN", LoopbackScope("127.0.0.1"));
+    // Hold the other address on the same ephemeral port. Binding a wildcard would fail.
+    using var other = new TcpListener(Ip("127.0.0.2"), 0) { ExclusiveAddressUse = true };
+    other.Start();
+    int port = ((IPEndPoint)other.LocalEndpoint).Port;
+    using var listener = PairingDiscovery.ListenManual(selected, port);
+    Check(Equals(listener.LocalEndpoint, new IPEndPoint(selected.Scope.Address, port)), "manual offer bound an unexpected destination");
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    using var client = new TcpClient(new IPEndPoint(Ip("127.0.0.3"), 0));
+    await client.ConnectAsync(selected.Scope.Address, port, stop.Token);
+    using var admitted = await PairingDiscovery.AcceptSelectedAsync(listener, selected, () => [selected], stop.Token);
+    Check(Equals(admitted.Client.RemoteEndPoint, client.Client.LocalEndPoint) && !other.Pending(),
+        "connection on selected port did not reach the selected listener");
+}
+
+static Task TestIngress()
+{
+    Check(WindowsPairingIngress.IsIsolated(9, [(9, false), (10, false)]), "strong-host policy rejected");
+    Check(!WindowsPairingIngress.IsIsolated(9, [(9, false), (10, true)]), "weak receive on another interface did not fail closed");
+    Check(!WindowsPairingIngress.IsIsolated(9, [(10, false)]), "missing selected interface did not fail closed");
+    Check(!WindowsPairingIngress.IsIsolated(9, []), "unknown host receive settings did not fail closed");
+    if (OperatingSystem.IsWindows())
+    {
+        var interfaces = WindowsPairingIngress.ReadIPv4Interfaces();
+        Check(interfaces.Any(row => row.Index == LoopbackScope("127.0.0.1").InterfaceIndex),
+            "the native IPv4 interface table did not deserialize the Windows loopback index");
+    }
+    return Task.CompletedTask;
 }

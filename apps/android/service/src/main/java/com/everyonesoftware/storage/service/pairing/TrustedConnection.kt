@@ -1,0 +1,102 @@
+package com.everyonesoftware.storage.service.pairing
+
+import android.annotation.TargetApi
+import java.io.IOException
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.Socket
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.security.MessageDigest
+import java.security.cert.X509Certificate
+import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
+import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLException
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.X509KeyManager
+
+internal data class SavedConnection(val mode: PairingMode, val host: String, val port: Int) {
+    fun target(): PairingTarget = PairingTarget.saved(host, port, mode)
+}
+
+internal class ConnectionUnavailable : IOException("The saved connection is unreachable.")
+internal class ConnectionRejected : IOException("The connection did not authenticate the paired Windows PC and Storage network.")
+
+/** After TLS presents a certificate, an unfinished check is no longer safe to retry elsewhere. */
+internal class ConnectionVerification {
+    private val certificateSeen = AtomicBoolean()
+    fun sawCertificate() { certificateSeen.set(true) }
+    fun interrupted(): IOException = if (certificateSeen.get()) ConnectionRejected() else ConnectionUnavailable()
+}
+
+internal object TrustedConnection {
+    const val ALPN = "storage-connection/1"
+    const val ROUTE_DEADLINE_MS = 2_500L
+
+    /** Client only. The connected socket has already been scoped by the Android transport. */
+    @TargetApi(29)
+    fun authenticate(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
+        coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification) {
+        val pin = coordinator.fingerprint.unhex()
+        val candidate = PairingCandidate(pin, verification::sawCertificate)
+        val context = SSLContext.getInstance("TLS").apply { init(arrayOf(key), arrayOf(candidate), null) }
+        val tls = context.socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
+        try {
+            tls.useClientMode = true
+            tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(ALPN) }
+            tls.startHandshake()
+            val session = tls.session
+            val leaf = session.peerCertificates.firstOrNull() ?: throw ConnectionRejected()
+            val local = session.localCertificates?.firstOrNull() ?: throw ConnectionRejected()
+            if (tls.applicationProtocol != ALPN || !candidate.matchesAuthenticatedLeaf(sha256(leaf.encoded)) ||
+                !MessageDigest.isEqual(local.encoded, certificate.encoded)) throw ConnectionRejected()
+            cancellation.check()
+            exchange(tls.inputStream, tls.outputStream, coordinator.networkId)
+            cancellation.check()
+        } catch (_: SocketTimeoutException) {
+            throw verification.interrupted()
+        } catch (_: SocketException) {
+            throw verification.interrupted()
+        } catch (_: SSLException) {
+            // A TLS alert, certificate rejection or invalid TLS is not route unreachability.
+            throw ConnectionRejected()
+        } finally {
+            runCatching { socket.close() }
+            runCatching { tls.close() }
+        }
+    }
+
+    fun exchange(input: InputStream, output: OutputStream, network: UUID) {
+        val frame = ByteBuffer.allocate(17).put(1).putLong(network.mostSignificantBits)
+            .putLong(network.leastSignificantBits).array()
+        try {
+            output.write(frame)
+            output.flush()
+            // Reject a known mismatch immediately, even if the peer then stalls.
+            for (expected in frame) if (input.read() != (expected.toInt() and 0xff)) throw ConnectionRejected()
+            if (input.read() != -1) throw ConnectionRejected()
+        } catch (_: IOException) {
+            throw ConnectionRejected()
+        }
+    }
+
+    fun check(routes: List<SavedConnection>, cancellation: PairingCancellation,
+        attempt: (SavedConnection, PairingCancellation) -> Unit): SavedConnection {
+        cancellation.check()
+        // There is at most one endpoint of each kind in the persisted record.
+        for (mode in listOf(PairingMode.LAN, PairingMode.TAILSCALE)) {
+            val route = routes.singleOrNull { it.mode == mode } ?: continue
+            try {
+                cancellation.withChild { child -> attempt(route, child) }
+                cancellation.check()
+                return route
+            } catch (_: ConnectionUnavailable) {
+                cancellation.check()
+            }
+        }
+        throw ConnectionUnavailable()
+    }
+}

@@ -11,7 +11,8 @@ namespace Storage.Service.Pairing;
 // The tray STA owns this window and every control. Pairing callbacks run off-thread and
 // must be posted back through the tray; generation checks retire callbacks on navigation.
 [SupportedOSPlatform("windows")]
-internal sealed class PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running) : IDisposable
+internal sealed partial class PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running,
+    Func<PairingMode, IReadOnlyList<PairingEndpoint>>? endpointInventory = null) : IDisposable
 {
     private const string ClassName = "Storage.Service.Devices";
     private const int Width = 536, Height = 460;
@@ -218,9 +219,16 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
         Page("Your devices", "Manage trusted devices in Storage Service. Pairing does not transfer files.");
         Label($"{Environment.MachineName} · This device", 121, 25);
         Label("Paired devices", 154, 25);
-        nint devices = ListBox(182, 128, DeviceList);
+        nint devices = ListBox(182, 89, DeviceList);
+        nint connections = Button("Saved connections", 24, 274, 168, () =>
+        {
+            if (attempt is not null || !running()) return;
+            if (hostingConnections) ShowConnectionModes(host: true);
+            else ShowSavedConnections();
+        });
+        EnableWindow(connections, false);
         nint status = Label(notice ?? "Loading paired devices…", 312, 54);
-        var add = Button("Add device", 24, 370, 108, () => StartPairing(null));
+        var add = Button("Add device", 24, 370, 108, ShowHost);
         var android = Button("Add Android phone", 142, 370, 144, ShowQrAddresses);
         var join = Button("Join a network", 296, 370, 122, ShowJoin);
         Button("Refresh", 428, 370, 66, () => ShowDevices());
@@ -232,10 +240,10 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
             SetWindowText(status, "Finishing the previous pairing attempt…");
         }
         FocusFirstButton();
-        _ = LoadDevicesAsync(generation, devices, status, add, android, join, notice);
+        _ = LoadDevicesAsync(generation, devices, status, add, android, join, connections, notice);
     }
 
-    private async Task LoadDevicesAsync(int page, nint list, nint label, nint add, nint android, nint join, string? notice)
+    private async Task LoadDevicesAsync(int page, nint list, nint label, nint add, nint android, nint join, nint connections, string? notice)
     {
         try
         {
@@ -251,6 +259,9 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
                 if (devices.Count > 0)
                 {
                     // Correspond to the manager's roles, not an authorization grant.
+                    hostingConnections = !joined;
+                    SetWindowText(connections, joined ? "Saved connections" : "Trusted listener");
+                    EnableWindow(connections, true);
                     nint unavailable = joined ? add : join;
                     bool hadFocus = GetFocus() == unavailable;
                     EnableWindow(unavailable, false);
@@ -340,33 +351,142 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
 
     private void ShowJoin()
     {
-        Page("Join a network", "On the other device, select Add device. Keep both devices on the same local network.");
+        if (attempt is not null || !running()) return;
+        Page("Join a network", "Use the same connection mode as the device hosting the offer.");
+        Button("Nearby LAN", 24, 125, 124, ShowNearby);
+        Button("Manual LAN", 160, 125, 124, () => ShowManual(false, PairingMode.Lan));
+        Button("Tailscale", 296, 125, 112, () => ShowManual(false, PairingMode.Tailscale));
+        Label("Nearby LAN scans your local network. Manual LAN and Tailscale connect directly to an address you enter.", 180, 90);
+        Button("Back", 24, 370, 100, () => ShowDevices());
+        FocusFirstButton();
+    }
+
+    private void ShowNearby()
+    {
+        Page("Nearby LAN", "On the other device, select Add device → Nearby LAN. Keep both devices on the same local network.");
         Label("Nearby devices", 121, 24);
         nint list = ListBox(148, 92, NearbyList);
         nint notice = Label("Looking for nearby devices…", 246, 50);
-        Label("Enter address manually (host name or IPv4)", 301, 23);
-        nint address = Add("Edit", "", 24, 326, 470, 30, 0x00010080, Address, extended: 0x00000200);
-        SendMessage(address, 0x00c5, 253, 0); // EM_SETLIMITTEXT
-        Button("Connect", 24, 370, 112, () =>
+        Button("Manual LAN", 24, 310, 124, () => ShowManual(false, PairingMode.Lan));
+
+        nint connect = Button("Connect", 24, 370, 112, () =>
         {
-            var text = new StringBuilder(254);
-            GetWindowText(address, text, text.Capacity);
-            string input = text.ToString().Trim();
             int selected = (int)SendMessage(list, 0x0188, 0, 0); // LB_GETCURSEL
-            if (input.Length == 0 && selected >= 0 && selected < nearby.Count)
-                input = nearby[selected].Address.ToString();
-            if (input.Length == 0)
+            if (selected >= 0 && selected < nearby.Count) StartPairing(nearby[selected].Address.ToString());
+            else
             {
-                SetWindowText(notice, "Select a nearby device or enter its host name or IP address.");
-                Focus(address);
-                return;
+                SetWindowText(notice, "Select a nearby device, or choose Manual LAN.");
+                Focus(list);
             }
-            StartPairing(input);
         });
         Button("Scan again", 148, 370, 112, () => FindNearby(list, notice));
-        Button("Back", 272, 370, 100, () => ShowDevices());
-        Focus(address);
+        Button("Back", 272, 370, 100, ShowJoin);
+        Focus(connect);
         FindNearby(list, notice);
+    }
+
+    private void ShowHost()
+    {
+        if (attempt is not null || !running()) return;
+        Page("Add device", "Choose how the other device will reach this PC. This opens a temporary offer, not shared storage.");
+        Button("Nearby LAN", 24, 125, 124, () => StartPairing(null));
+        Button("Manual LAN", 160, 125, 124, () => ShowManual(true, PairingMode.Lan));
+        Button("Tailscale", 296, 125, 112, () => ShowManual(true, PairingMode.Tailscale));
+        Label("Nearby LAN uses port 48553. Manual LAN lets you choose an address and port. Tailscale requires manual entry on both devices.", 180, 90);
+        Button("Back", 24, 370, 100, () => ShowDevices());
+        FocusFirstButton();
+    }
+
+    private void ShowManual(bool host, PairingMode mode, bool trusted = false)
+    {
+        if (attempt is not null || !running()) return;
+        bool tail = mode == PairingMode.Tailscale;
+        Page((trusted ? host ? "Listen over " : "Add connection over " : host ? "Host over " : "Join over ") + ModeLabel(mode), tail
+            ? "Connect both devices to Tailscale. Use the host’s Tailscale IPv4 address; Windows does not look up names in this mode."
+            : "Choose your local adapter. Both devices must be on the same subnet.");
+        Label("This PC’s adapter and IPv4 address", 120, 25);
+        nint list = ListBox(147, 72, NearbyList);
+        var endpoints = new List<PairingEndpoint>();
+        nint address = 0;
+        if (!host)
+        {
+            Add("Static", tail ? "Tailscale IPv4 or Storage endpoint" : "Host name, IPv4 or Storage endpoint", 24, 233, 345, 23, 0x80);
+            address = Edit("", 24, 257, 340, Address, 270);
+        }
+        Add("Static", "TCP port", host ? 24 : 377, 233, 115, 23, 0x80);
+        nint port = Edit("", host ? 24 : 377, 257, 117, 204, 32);
+        SendText(port, 0x1501, 1, PairingDiscovery.TcpPort.ToString()); // EM_SETCUEBANNER
+        nint status = Label("Checking available adapters…", 300, 60);
+        nint start = Button(trusted ? host ? "Open listener" : "Verify and save" : host ? "Start offer" : "Connect", 24, 370, 132, () =>
+        {
+            int index = (int)SendMessage(list, 0x0188, 0, 0);
+            if (index < 0 || index >= endpoints.Count) return;
+            try
+            {
+                string portText = ReadEdit(port, 33);
+                int selectedPort = portText.Length == 0 ? PairingDiscovery.TcpPort : PairingDiscovery.ParsePort(portText);
+                string? input = host ? null : ReadEdit(address, 271);
+                if (input is not null)
+                {
+                    int actualPort = PairingDiscovery.ParseManualAddress(input, selectedPort, mode).Port;
+                    if (portText.Length != 0 && actualPort != selectedPort)
+                        throw new ArgumentException("The TCP ports must match if you enter one in both fields.");
+                    selectedPort = actualPort;
+                }
+                var endpoint = endpoints[index];
+                if (!trusted) StartPairing(input, endpoint: endpoint, port: selectedPort);
+                else if (host) StartTrustedListeners([endpoint], selectedPort);
+                else StartConnectionOperation("Verifying the endpoint with your paired coordinator…", async (ct, _) =>
+                {
+                    var route = await pairing.AddRouteAsync(endpoint, input!, selectedPort, ct).ConfigureAwait(false);
+                    return $"Verified and saved the {ModeLabel(route.Mode)} route.";
+                });
+            }
+            catch (ArgumentException error) { SetWindowText(status, error.Message); }
+        });
+        EnableWindow(start, false);
+        Focus(Button("Back", 168, 370, 100, () => { if (trusted) ShowConnectionModes(host); else if (host) ShowHost(); else ShowJoin(); }));
+        _ = LoadEndpointsAsync(generation, mode, list, status, start, endpoints, host);
+    }
+
+    private nint Edit(string initial, int x, int y, int width, int id, int limit)
+    {
+        nint edit = Add("Edit", initial, x, y, width, 30, 0x00010080, id, extended: 0x00000200);
+        SendMessage(edit, 0x00c5, (nuint)limit, 0); // EM_SETLIMITTEXT
+        return edit;
+    }
+
+    private static string ReadEdit(nint edit, int capacity)
+    {
+        var text = new StringBuilder(capacity);
+        GetWindowText(edit, text, text.Capacity);
+        return text.ToString().Trim();
+    }
+
+    private async Task LoadEndpointsAsync(int page, PairingMode mode, nint list, nint status, nint start,
+        List<PairingEndpoint> displayed, bool host)
+    {
+        IReadOnlyList<PairingEndpoint> endpoints;
+        try { endpoints = await Task.Run(() => (endpointInventory ?? PairingNetwork.Current)(mode)).ConfigureAwait(false); }
+        catch { endpoints = []; }
+        post(() =>
+        {
+            if (!Current(page)) return;
+            PopulateAdapterList(list, displayed, endpoints);
+            EnableWindow(start, displayed.Count > 0);
+            SetWindowText(status, displayed.Count == 0 ? mode == PairingMode.Tailscale
+                ? "No unique Tailscale IPv4 address. Connect Tailscale, then reopen this screen."
+                : "No eligible LAN adapter. Connect to the local network, then reopen this screen."
+                : host ? "Use the same TCP port on the other device. The default is 48553."
+                : "Enter the port in either field, or leave it blank to use 48553.");
+        });
+    }
+
+    private static void PopulateAdapterList(nint list, List<PairingEndpoint> displayed, IReadOnlyList<PairingEndpoint> endpoints)
+    {
+        foreach (var endpoint in endpoints)
+            if (SendText(list, 0x0180, 0, $"{endpoint.Name} · {endpoint.Scope.Address}") >= 0) displayed.Add(endpoint);
+        if (displayed.Count > 0) SendMessage(list, 0x0186, 0, 0);
     }
 
     private void FindNearby(nint list, nint notice)
@@ -389,7 +509,7 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
             search.Dispose();
             if (!Current(page) || !ReferenceEquals(discovery, search)) return;
             discovery = null;
-            const string manual = "Enter the host name or IP shown on the other device. Check Wi-Fi and firewall settings if needed.";
+            const string manual = "Choose Manual LAN to enter a hostname or IP address. Check Wi-Fi and firewall settings if needed.";
             if (results is null || results.Count == 0)
             {
                 SetWindowText(notice, (results is null ? "Discovery unavailable. " : "No nearby devices found. ") + manual);
@@ -401,11 +521,12 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
                 if (SendText(list, 0x0180, 0, $"{device.Name} · {device.Address}") >= 0) displayed.Add(device);
             }
             nearby = displayed;
-            SetWindowText(notice, "Select a nearby device, or enter an address to connect manually.");
+            SetWindowText(notice, "Select a nearby device, or choose Manual LAN.");
         });
     }
 
-    private void StartPairing(string? address, IPAddress? qrAddress = null)
+    private void StartPairing(string? address, IPAddress? qrAddress = null, PairingEndpoint? endpoint = null,
+        int port = PairingDiscovery.TcpPort)
     {
         if (attempt is not null || !running()) return;
         pairingUncertain = false;
@@ -417,9 +538,16 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
             qrStatus = Label("Preparing a one-time pairing code…", 130, 58);
         }
         else Page(host ? "Add device" : "Connecting…", host
-            ? "On Windows, choose Join a network and select this PC. For manual pairing, enter an address below on the other device."
+            ? endpoint?.Mode == PairingMode.Tailscale ? "Choose Tailscale on the other device and enter the address below."
+                : "Choose Join a network on the other device. For manual LAN, use the address and TCP port shown here."
             : "Keep both devices open. Compare the confirmation codes when they appear.");
-        if (host && qrAddress is null)
+        if (host && endpoint is not null)
+        {
+            Label($"Address: {endpoint.Scope.Address}", 125, 29);
+            Label($"TCP port: {port}", 165, 29);
+            Label(PairingNetwork.Advertises(endpoint.Mode, port) ? "Waiting for LAN connections…" : "Waiting for a manual connection…", 214, 52);
+        }
+        else if (host && qrAddress is null)
         {
             Label($"Host name: {Environment.MachineName}", 123, 26);
             Label("Local IPv4 addresses", 158, 24);
@@ -430,7 +558,7 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
         else if (!host) Label("Waiting for the other device…", 124, 50);
         Focus(Button("Cancel", 24, 370, 112, CancelPairing));
         attempt = new CancellationTokenSource(); // The manager owns the protocol deadline.
-        _ = PairAsync(generation, attempt, address, qrAddress, qrStatus);
+        _ = PairAsync(generation, attempt, address, qrAddress, qrStatus, endpoint, port);
     }
 
     private async Task LoadAddressesAsync(int page, nint list, nint notice)
@@ -460,7 +588,8 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
         ShowDevices("Pairing cancelled. Refresh paired devices to check the current trust list.");
     }
 
-    private async Task PairAsync(int startPage, CancellationTokenSource operation, string? address, IPAddress? qrAddress, nint qrStatus)
+    private async Task PairAsync(int startPage, CancellationTokenSource operation, string? address, IPAddress? qrAddress, nint qrStatus,
+        PairingEndpoint? endpoint, int port)
     {
         bool host = address is null;
         bool rejected = false;
@@ -498,8 +627,8 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
             }
 
             await (qrAddress is not null ? pairing.HostQrAsync(qrAddress, DisplayQr, Confirm, operation.Token)
-                : host ? pairing.HostAsync(Confirm, operation.Token)
-                : pairing.JoinAsync(address!, Confirm, operation.Token)).ConfigureAwait(false);
+                : host ? pairing.HostAsync(Confirm, operation.Token, endpoint, port)
+                : pairing.JoinAsync(address!, Confirm, operation.Token, endpoint, port)).ConfigureAwait(false);
             outcome = rejected ? "Codes didn't match. No device was approved." : "Device paired.";
         }
         catch (Exception error)
@@ -510,7 +639,9 @@ internal sealed class PairingWindow(PairingManager pairing, Action<Action> post,
                 PairingUncertainException => UncertainNotice,
                 _ when rejected => "Codes didn't match. No device was approved.",
                 TimeoutException => "Pairing timed out. Check both devices and try again.",
+                PairingEndpointException endpointError => endpointError.Message,
                 OperationCanceledException => "Pairing stopped. Check the paired list before trying again.",
+                _ when endpoint?.Mode == PairingMode.Tailscale => "Couldn't complete pairing. Check Tailscale connectivity, the port and Windows Firewall.",
                 _ => "Couldn't complete pairing. Check the local network and firewall, then try again."
             };
         }
