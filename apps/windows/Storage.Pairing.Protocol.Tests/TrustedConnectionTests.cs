@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Net;
 using System.Net.NetworkInformation;
 using System.Net.Security;
@@ -9,6 +10,7 @@ using Storage.Service.Pairing;
 
 internal static class TrustedConnectionTests
 {
+    private const int SecECertUnknown = unchecked((int)0x80090327);
     private static readonly Guid Network = Guid.Parse("00112233-4455-6677-8899-aabbccddeeff");
     private static readonly byte[] Request = Convert.FromHexString("0100112233445566778899AABBCCDDEEFF");
 
@@ -31,7 +33,7 @@ internal static class TrustedConnectionTests
         Console.WriteLine("PASS enrolled leaves complete an authenticated trusted connection");
 
         await RejectExchange(host, stranger, Network, Fp(host));
-        await RejectExchange(host, join, Network, Fp(stranger));
+        await RejectExchange(host, join, Network, Fp(stranger), wrongCoordinatorPin: true);
         await RejectExchange(host, join, Guid.Parse("ffeeddcc-bbaa-9988-7766-554433221100"), Fp(host));
         Console.WriteLine("PASS stranger, wrong coordinator pin and wrong network are rejected");
 
@@ -44,17 +46,23 @@ internal static class TrustedConnectionTests
         Task Host(TcpClient socket) => TrustedConnectionProtocol.ReplyAsync(socket, host, Network, fp => fp == Fp(join), ct);
         Task Join(TcpClient socket) => TrustedConnectionProtocol.CheckAsync(socket, join, Network, Fp(host), ct);
 
-        async Task RejectExchange(X509Certificate2 server, X509Certificate2 client, Guid clientNetwork, string pin)
+        async Task RejectExchange(X509Certificate2 server, X509Certificate2 client, Guid clientNetwork, string pin,
+            bool wrongCoordinatorPin = false)
         {
             var (incoming, outgoing) = await connect(ct);
             using (incoming)
             using (outgoing)
             {
                 var listening = TrustedConnectionProtocol.ReplyAsync(incoming, server, Network, fp => fp == Fp(join), ct);
-                await Reject(TrustedConnectionProtocol.CheckAsync(outgoing, client, clientNetwork, pin, ct));
+                var checking = TrustedConnectionProtocol.CheckAsync(outgoing, client, clientNetwork, pin, ct);
+                if (wrongCoordinatorPin) await Expect<AuthenticationException>(checking);
+                else await Reject(checking);
                 try { await Reject(listening); }
                 catch (IOException error) when (error.InnerException is SocketException { SocketErrorCode: SocketError.ConnectionReset })
                 { /* The joiner can close after rejecting the pin before the host begins reading. */ }
+                catch (IOException error) when (wrongCoordinatorPin && OperatingSystem.IsWindows() &&
+                    error.InnerException is Win32Exception { NativeErrorCode: SecECertUnknown })
+                { /* Schannel can surface the joiner's certificate alert on the host's first TLS read. */ }
             }
         }
 
