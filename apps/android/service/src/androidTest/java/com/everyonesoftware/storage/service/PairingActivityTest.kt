@@ -90,6 +90,27 @@ class PairingActivityTest {
         }
     }
 
+    @Test fun reopensTrustedLanForOnlyThePairedCoordinatorAndCancels() {
+        val ready = SavedConnection(PairingMode.LAN, "192.168.20.9", 48555)
+        fixture(PairingBackend(list = { listOf(peer) }, reopen = { selected, host, cancellation, opened ->
+            assertEquals(peer, selected)
+            assertEquals("192.168.20.8", host)
+            opened(ready)
+            cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
+        }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.click("Open LAN listener")
+            scenario.onActivity { activity ->
+                activity.window.decorView.views<EditText>().single().setText("192.168.20.8")
+            }
+            scenario.click("Start listening")
+            scenario.awaitText("LAN listener open at 192.168.20.9:48555 for up to 60 seconds.")
+            scenario.click("Cancel")
+            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.awaitText("No saved connections.")
+        }
+    }
+
     @Test fun connectionActionsStayOnTheSavedCoordinator() {
         val saved = AtomicReference<List<SavedConnection>>(emptyList())
         val reject = AtomicReference(true)
@@ -133,6 +154,63 @@ class PairingActivityTest {
     @Test fun cancelBeforeRoutePublicationKeepsOldRoute() = cancelRouteSave(publicationStarted = false)
 
     @Test fun cancelAfterRoutePublicationStartsReportsSavedRoute() = cancelRouteSave(publicationStarted = true)
+
+    @Test fun routesFromARetiredGenerationDoNotReappearForTheSamePeer() {
+        val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "route-generation-").toFile()
+        val context = object : ContextWrapper(instrumentation.targetContext) {
+            override fun getNoBackupFilesDir() = directory
+        }
+        try {
+            val old = com.everyonesoftware.storage.service.pairing.PairingEnrollment(peer, "C".repeat(64), UUID.randomUUID())
+            val replacement = old.copy(generation = UUID.randomUUID())
+            val route = SavedConnection(PairingMode.LAN, "192.168.12.13", 48555)
+            ConnectionStore(context).update(old) { listOf(route) }
+            val reopened = ConnectionStore(context)
+            assertEquals(listOf(route), reopened.read(old))
+            // Simulate leftover physical bytes: same local key, peer and network, but a new enrollment.
+            assertTrue(reopened.read(replacement).isEmpty())
+            assertTrue(reopened.read(old.copy(localPin = "D".repeat(64))).isEmpty())
+            reopened.update(replacement) { listOf(route.copy(host = "192.168.12.14")) }
+            reopened.retire(old)
+            assertEquals(listOf(route.copy(host = "192.168.12.14")), ConnectionStore(context).read(replacement))
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun nativeAcceptedCheckSocketRejectsWrongEndpointsAndClosesOwnedDescriptor() {
+        val local = java.net.InetAddress.getByName("127.0.0.1")
+        val wrong = java.net.InetAddress.getByName("127.0.0.2")
+        val listener = android.system.Os.socket(android.system.OsConstants.AF_INET,
+            android.system.OsConstants.SOCK_STREAM, android.system.OsConstants.IPPROTO_TCP)
+        try {
+            android.system.Os.bind(listener, local, 0)
+            android.system.Os.listen(listener, 2)
+            val endpoint = android.system.Os.getsockname(listener) as java.net.InetSocketAddress
+            for ((destination, source) in listOf(wrong to local, local to wrong, local to local)) {
+                java.net.Socket(endpoint.address, endpoint.port).use { client ->
+                    client.soTimeout = 2_000
+                    val fd = android.system.Os.accept(listener, java.net.InetSocketAddress(0))
+                    val adopted = com.everyonesoftware.storage.service.pairing.adoptLanCheckSocket(fd, destination, endpoint.port, source)
+                    if (source == wrong || destination == wrong) assertNull(adopted)
+                    else {
+                        checkNotNull(adopted).use { socket ->
+                            socket.soTimeout = 2_000
+                            client.getOutputStream().write(0x44)
+                            assertEquals(0x44, socket.getInputStream().read())
+                            socket.getOutputStream().write(0x52)
+                            assertEquals(0x52, client.getInputStream().read())
+                        }
+                    }
+                    assertEquals(-1, client.getInputStream().read())
+                    assertFalse(fd.valid())
+                }
+            }
+        } finally {
+            android.system.Os.close(listener)
+        }
+    }
 
     private fun cancelRouteSave(publicationStarted: Boolean) {
         val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "routes-").toFile()

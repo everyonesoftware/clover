@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Storage.Service.Pairing;
 
@@ -8,7 +9,9 @@ internal sealed record TrustRecord(string Name, string Fingerprint, Guid Network
 
 internal sealed class PairingState(string directory, Func<bool, X509Certificate2> openIdentity)
 {
-    private sealed record SavedTrust(string LocalFingerprint, List<TrustRecord> Peers);
+    private sealed record SavedTrust(string LocalFingerprint, List<TrustRecord> Peers,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? RouteGeneration = null,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, Guid>? HostedRouteGenerations = null);
     private const int MaxRecords = 64;
     private readonly object gate = new();
     private readonly string path = Path.Combine(directory, "peers.json");
@@ -28,24 +31,29 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         }
     }
 
-    internal X509Certificate2 OpenIdentity(out IReadOnlyList<TrustRecord> peers, bool requireEnrollment = false)
+    internal X509Certificate2 OpenIdentity(out IReadOnlyList<TrustRecord> peers, bool requireEnrollment = false) =>
+        OpenIdentity(out peers, out _, requireEnrollment);
+
+    internal X509Certificate2 OpenIdentity(out IReadOnlyList<TrustRecord> peers, out Guid? routeGeneration, bool requireEnrollment)
     {
         lock (gate)
         {
             var saved = Load();
-            if (requireEnrollment && saved is null) throw new IOException("Pair this device before checking trusted connections.");
+            if (requireEnrollment && (saved is null || saved.Peers.Count == 0))
+                throw new IOException("Pair this device before checking trusted connections.");
             var identity = openIdentity(saved is null);
             try
             {
                 if (saved is not null) ValidateBinding(saved, identity);
                 peers = saved?.Peers ?? [];
+                routeGeneration = saved?.RouteGeneration;
                 return identity;
             }
             catch { identity.Dispose(); throw; }
         }
     }
 
-    internal void Save(TrustRecord record, X509Certificate2 sessionIdentity)
+    internal Guid? Save(TrustRecord record, X509Certificate2 sessionIdentity)
     {
         lock (gate)
         {
@@ -61,11 +69,75 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             peers.RemoveAll(p => string.Equals(p.Fingerprint, record.Fingerprint, StringComparison.Ordinal));
             peers.Add(record);
             Validate(peers);
-            var updated = new SavedTrust(fingerprint, peers);
+            var hosted = saved?.HostedRouteGenerations;
+            if (!record.IsCoordinator)
+            {
+                hosted ??= new(StringComparer.Ordinal);
+                hosted.TryAdd(record.Fingerprint, Guid.NewGuid());
+            }
+            var updated = new SavedTrust(fingerprint, peers, saved?.RouteGeneration, hosted);
             ValidateBinding(updated, identity);
             PairingFiles.Write(path, JsonSerializer.SerializeToUtf8Bytes(updated), replace: true);
+            return Generation(updated, record);
         }
     }
+
+    internal void Remove(TrustRecord target, CancellationToken ct)
+    {
+        lock (gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            var saved = Load() ?? throw MissingPeer();
+            using var identity = openIdentity(false);
+            ValidateBinding(saved, identity);
+            int index = saved.Peers.FindIndex(peer => peer.Fingerprint == target.Fingerprint &&
+                peer.NetworkId == target.NetworkId && peer.IsCoordinator == target.IsCoordinator);
+            if (index < 0) throw MissingPeer();
+
+            var removed = saved.Peers[index];
+            saved.Peers.RemoveAt(index);
+            // This one replacement revokes trust and retires the route namespace.
+            // A re-enrollment cannot reuse it, even if physical cleanup fails or never runs.
+            var retired = Generation(saved, removed);
+            saved.HostedRouteGenerations?.Remove(removed.Fingerprint);
+            var updated = removed.IsCoordinator ? saved with { RouteGeneration = Guid.NewGuid() } : saved;
+            PairingFiles.Write(path, JsonSerializer.SerializeToUtf8Bytes(updated), replace: true, ct);
+
+            if (removed.IsCoordinator)
+            {
+                // Cleanup is best effort after publication. Success acknowledges logical revocation,
+                // not physical erasure, and cancellation must not undo or misreport the commit.
+                PairingFiles.TryDelete(RoutePath(directory, retired));
+            }
+            else if (retired is { } generation) PairingFiles.TryDelete(HostedRoutePath(directory, generation));
+        }
+    }
+
+    internal static string RoutePath(string directory, Guid? generation) =>
+        Path.Combine(directory, generation is { } id ? $"connection-routes-{id:N}.json" : "connection-routes.json");
+
+    internal static string HostedRoutePath(string directory, Guid generation) =>
+        Path.Combine(directory, $"peer-connection-routes-{generation:N}.json");
+
+    // Serialize route publication with unpair, and use the same check without a
+    // publication callback to revalidate TLS admission and the exact reply.
+    internal T WithPeer<T>(TrustRecord target, Func<X509Certificate2, TrustRecord, Guid?, T> use)
+    {
+        lock (gate)
+        {
+            var saved = Load() ?? throw MissingPeer();
+            using var identity = openIdentity(false);
+            ValidateBinding(saved, identity);
+            var peer = saved.Peers.SingleOrDefault(p => p.Fingerprint == target.Fingerprint &&
+                p.NetworkId == target.NetworkId && p.IsCoordinator == target.IsCoordinator) ?? throw MissingPeer();
+            return use(identity, peer, Generation(saved, peer));
+        }
+    }
+
+    private static Guid? Generation(SavedTrust saved, TrustRecord peer) => peer.IsCoordinator ? saved.RouteGeneration :
+        saved.HostedRouteGenerations?.TryGetValue(peer.Fingerprint, out var generation) == true ? generation : null;
+
+    private static IOException MissingPeer() => new("The selected device is no longer paired. Refresh the device list.");
 
     private SavedTrust? Load()
     {
@@ -73,8 +145,12 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         {
             var bytes = PairingFiles.Read(path, 128 * 1024);
             var saved = JsonSerializer.Deserialize<SavedTrust>(bytes);
-            if (saved?.Peers is null) throw new IOException("Invalid paired device list.");
+            if (saved?.Peers is null || saved.RouteGeneration == Guid.Empty) throw new IOException("Invalid paired device list.");
             Validate(saved.Peers);
+            if (saved.HostedRouteGenerations is { } hosted && (hosted.Count > MaxRecords ||
+                hosted.Values.Any(id => id == Guid.Empty) || hosted.Values.Distinct().Count() != hosted.Count ||
+                hosted.Keys.Any(pin => !saved.Peers.Any(p => !p.IsCoordinator && p.Fingerprint == pin))))
+                throw new IOException("Invalid paired device route generations.");
             return saved;
         }
         catch (FileNotFoundException) { return null; }
@@ -86,13 +162,13 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     {
         if (!identity.HasPrivateKey || saved.LocalFingerprint != identity.GetCertHashString(HashAlgorithmName.SHA256))
             throw new IOException("Paired devices do not match the local Storage device identity.");
-        if (!saved.Peers[0].IsCoordinator && saved.Peers[0].NetworkId != HostedNetworkId(identity))
+        if (saved.Peers.Count > 0 && !saved.Peers[0].IsCoordinator && saved.Peers[0].NetworkId != HostedNetworkId(identity))
             throw new IOException("Paired devices do not match the local Storage network identity.");
     }
 
     private static void Validate(List<TrustRecord> peers)
     {
-        if (peers.Count is < 1 or > MaxRecords || peers.Any(p => p is null || p.Name is null || p.Name.Length is < 1 or > 128 ||
+        if (peers.Count > MaxRecords || peers.Any(p => p is null || p.Name is null || p.Name.Length is < 1 or > 128 ||
                 p.Name.Any(c => char.IsControl(c) || c is '\u2028' or '\u2029' || char.GetUnicodeCategory(c) == System.Globalization.UnicodeCategory.Format) ||
                 p.NetworkId == Guid.Empty || p.Fingerprint is not { Length: 64 } || p.Fingerprint.Any(c => c is not (>= '0' and <= '9' or >= 'A' and <= 'F'))) ||
             peers.Select(p => p.Fingerprint).Distinct(StringComparer.Ordinal).Count() != peers.Count ||
@@ -113,8 +189,9 @@ internal static class PairingFiles
         return bytes;
     }
 
-    internal static void Write(string path, ReadOnlySpan<byte> bytes, bool replace)
+    internal static void Write(string path, ReadOnlySpan<byte> bytes, bool replace, CancellationToken ct = default)
     {
+        ct.ThrowIfCancellationRequested();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
@@ -124,8 +201,20 @@ internal static class PairingFiles
                 file.Write(bytes);
                 file.Flush(flushToDisk: true);
             }
+            ct.ThrowIfCancellationRequested();
             File.Move(temp, path, overwrite: replace);
         }
-        finally { File.Delete(temp); }
+        catch
+        {
+            TryDelete(temp);
+            throw;
+        }
+    }
+
+    internal static void TryDelete(string path)
+    {
+        try { File.Delete(path); }
+        catch (IOException) { }
+        catch (UnauthorizedAccessException) { }
     }
 }

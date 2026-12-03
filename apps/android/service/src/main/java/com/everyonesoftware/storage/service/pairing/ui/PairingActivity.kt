@@ -38,6 +38,7 @@ import com.everyonesoftware.storage.service.pairing.PairingPeer
 import com.everyonesoftware.storage.service.pairing.PairingPortError
 import com.everyonesoftware.storage.service.pairing.PairingTarget
 import com.everyonesoftware.storage.service.pairing.PairingUncertain
+import com.everyonesoftware.storage.service.pairing.PairingOutcome
 import com.everyonesoftware.storage.service.pairing.SavedConnection
 import java.io.IOException
 import java.util.concurrent.CancellationException
@@ -46,7 +47,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
 class PairingActivity : ComponentActivity() {
-    private enum class Page { DEVICES, MANUAL, SCAN, JOIN, CONNECTION_FORM, CONNECTION_WORK }
+    private enum class Page { DEVICES, MANUAL, SCAN, JOIN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
 
     private lateinit var backend: PairingBackend
     private lateinit var content: LinearLayout
@@ -84,7 +85,7 @@ class PairingActivity : ComponentActivity() {
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
         // Preserve only the warning, never the invitation, decision code or connection.
-        outState.putBoolean(UNCERTAIN, attempt?.approved == true || resumeNotice == R.string.pairing_uncertain ||
+        outState.putBoolean(UNCERTAIN, attempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true || resumeNotice == R.string.pairing_uncertain ||
             visibleNotice == R.string.pairing_uncertain)
     }
 
@@ -154,8 +155,10 @@ class PairingActivity : ComponentActivity() {
 
     private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?) {
         text(getString(R.string.connection_list), size = 20f).apply { ViewCompat.setAccessibilityHeading(this, true) }
+        backend.reopen?.let { reopen -> button(R.string.connection_listen) { listenerForm(peer, reopen) } }
         if (routes == null) {
             status(R.string.connection_list_failed)
+            showRemovePairing(peer)
             return
         }
         if (routes.isEmpty()) status(R.string.connection_none)
@@ -175,17 +178,75 @@ class PairingActivity : ComponentActivity() {
                 getString(R.string.connection_verified, routeLabel(backend.check(peer, cancel)))
             }
         }
+        showRemovePairing(peer)
+    }
+
+    private fun showRemovePairing(peer: PairingPeer) {
+        backend.unpair?.let { unpair ->
+            button(R.string.pairing_remove) {
+                android.app.AlertDialog.Builder(this)
+                    .setTitle(R.string.pairing_remove)
+                    .setMessage(R.string.pairing_remove_description)
+                    .setNegativeButton(R.string.pairing_cancel, null)
+                    .setPositiveButton(R.string.pairing_remove) { _, _ ->
+                        connectionWork(R.string.connection_removing, cancellable = false) {
+                            unpair(peer)
+                            getString(R.string.pairing_removed)
+                        }
+                    }.show()
+            }
+        }
     }
 
     private fun routeLabel(route: SavedConnection) = getString(R.string.connection_route,
         getString(if (route.mode == PairingMode.LAN) R.string.pairing_lan else R.string.pairing_tailscale),
         route.host, route.port)
 
-    private fun connectionWork(title: Int, cancellable: Boolean = true, operation: (PairingCancellation) -> String) {
-        if (page != Page.DEVICES && page != Page.CONNECTION_FORM) return
+    private fun listenerForm(peer: PairingPeer, reopen: (PairingPeer, String, PairingCancellation, (SavedConnection) -> Unit) -> Unit) {
+        layout(Page.LISTENER_FORM, R.string.connection_listen)
+        text(getString(R.string.pairing_device, peer.name))
+        status(R.string.connection_listen_instructions)
+        val field = EditText(this).apply {
+            setHint(R.string.connection_listen_address)
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_PHONE
+            isSaveEnabled = false
+        }
+        content.addView(field, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+        button(R.string.connection_listen_start) {
+            val host = field.text.toString().trim()
+            val address = runCatching { PairingTarget.manual(host, "", PairingMode.LAN).address }.getOrNull()
+            if (address?.hostAddress != host) {
+                field.error = getString(R.string.connection_listen_address)
+                return@button
+            }
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)
+            connectionWorkWithStatus(R.string.connection_listen_opening) { cancel, update ->
+                try {
+                    reopen(peer, host, cancel) { route -> update(getString(R.string.connection_listen_ready, route.host, route.port)) }
+                    getString(R.string.connection_listen_closed)
+                } catch (_: ConnectionUnavailable) {
+                    cancel.check()
+                    getString(R.string.connection_listen_unavailable)
+                }
+            }
+        }
+        button(R.string.pairing_cancel) { devices() }
+    }
+
+    private fun connectionWork(title: Int, cancellable: Boolean = true, operation: (PairingCancellation) -> String) =
+        connectionWorkWithStatus(title, cancellable) { cancel, _ -> operation(cancel) }
+
+    private fun connectionWorkWithStatus(title: Int, cancellable: Boolean = true,
+        operation: (PairingCancellation, (String) -> Unit) -> String) {
+        if (page != Page.DEVICES && page != Page.CONNECTION_FORM && page != Page.LISTENER_FORM) return
         layout(Page.CONNECTION_WORK, title)
         val request = generation
         val cancellation = PairingCancellation()
+        val progress = text("").apply {
+            visibility = View.GONE
+            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        }
         if (cancellable) {
             connectionAttempt = cancellation
             button(R.string.pairing_cancel, ::cancelConnection)
@@ -193,7 +254,13 @@ class PairingActivity : ComponentActivity() {
         io.execute {
             val detail = try {
                 cancellation.check()
-                operation(cancellation)
+                operation(cancellation) { message -> runOnUiThread {
+                    if (!isDestroyed && request == generation && connectionAttempt === cancellation &&
+                        runCatching { cancellation.check() }.isSuccess) {
+                        progress.text = message
+                        progress.visibility = View.VISIBLE
+                    }
+                } }
             } catch (_: CancellationException) {
                 getString(R.string.connection_cancelled)
             } catch (_: ConnectionRejected) {
@@ -334,14 +401,24 @@ class PairingActivity : ComponentActivity() {
         layout(Page.JOIN, R.string.pairing_connecting)
         button(R.string.pairing_cancel, ::cancelJoin)
         io.execute {
+            var detail: String? = null
             val message = try {
                 if (!session.decision.isDone) {
-                    backend.join(target, { challenge ->
+                    val confirm: (PairingChallenge) -> Boolean = { challenge ->
                         runOnUiThread {
                             if (attempt === session && !session.decision.isDone) compare(session, challenge)
                         }
                         session.decision.get(90, TimeUnit.SECONDS)
-                    }, session.cancellation)
+                    }
+                    val outcome = backend.joinWithOutcome?.invoke(target, confirm, session.cancellation)
+                        ?: PairingOutcome(backend.join(target, confirm, session.cancellation), null)
+                    detail = when {
+                        outcome.automaticNegotiated && !outcome.automaticCompleted -> getString(R.string.pairing_routes_incomplete)
+                        else -> outcome.automaticallySaved?.let { routes ->
+                            if (routes.isEmpty()) getString(R.string.pairing_routes_none)
+                            else getString(R.string.pairing_routes_saved, routes.joinToString("\n", transform = ::routeLabel))
+                        }
+                    }
                 }
                 R.string.pairing_success
             } catch (_: PairingDeclined) {
@@ -360,7 +437,7 @@ class PairingActivity : ComponentActivity() {
             runOnUiThread {
                 if (attempt !== session || isDestroyed) return@runOnUiThread
                 attempt = null
-                devices(message)
+                devices(message, detail)
             }
         }
     }
@@ -392,14 +469,24 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun cancelJoin() {
-        attempt?.let { devices(cancelAttempt(it)) }
+        attempt?.let {
+            if (it.approved) {
+                it.cancellation.cancel()
+                // The worker knows whether JoinSaved and route publication completed; the button does not.
+                layout(Page.JOIN, R.string.pairing_finishing)
+            } else devices(cancelAttempt(it))
+        }
     }
 
     private fun cancelAttempt(session: Attempt): Int {
         attempt = null
         session.cancellation.cancel()
         session.decision.complete(false)
-        return if (session.approved) R.string.pairing_uncertain else R.string.pairing_cancelled
+        return when {
+            session.cancellation.confirmedEnrollment -> R.string.pairing_success
+            session.approved -> R.string.pairing_uncertain
+            else -> R.string.pairing_cancelled
+        }
     }
 
     private fun stopScanner() {
@@ -468,7 +555,8 @@ class PairingActivity : ComponentActivity() {
         internal val productionBackend: (Context) -> PairingBackend = { context ->
             val pairing = AndroidPairing(context)
             PairingBackend(pairing::list, pairing::routes, pairing::addConnection,
-                pairing::removeConnection, pairing::checkConnection, pairing::join)
+                pairing::removeConnection, pairing::checkConnection, pairing::removePairing, pairing::joinWithOutcome,
+                reopen = pairing::reopenTrustedLan, join = pairing::join)
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
         @Volatile internal var backendFactory = productionBackend
@@ -481,5 +569,8 @@ internal class PairingBackend(
     val add: (PairingPeer, PairingTarget, PairingCancellation) -> SavedConnection = { _, _, _ -> error("No add backend") },
     val remove: (PairingPeer, SavedConnection) -> Unit = { _, _ -> error("No remove backend") },
     val check: (PairingPeer, PairingCancellation) -> SavedConnection = { _, _ -> error("No check backend") },
+    val unpair: ((PairingPeer) -> Unit)? = null,
+    val joinWithOutcome: ((PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingOutcome)? = null,
+    val reopen: ((PairingPeer, String, PairingCancellation, (SavedConnection) -> Unit) -> Unit)? = null,
     val join: (PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingPeer,
 )

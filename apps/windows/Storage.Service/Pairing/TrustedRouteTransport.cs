@@ -13,8 +13,9 @@ internal static class TrustedRouteTransport
         TrustRecord peer, Func<PairingMode, IReadOnlyList<PairingEndpoint>> inventory, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (!peer.IsCoordinator || !Enum.IsDefined(route.Mode) || (selected is not null && selected.Mode != route.Mode))
-            throw new PairingEndpointException("Choose a route to the paired coordinator on the selected transport.");
+        // Callers supply a current enrollment snapshot, never a wire-provided identity.
+        if (!Enum.IsDefined(route.Mode) || (selected is not null && selected.Mode != route.Mode))
+            throw new PairingEndpointException("Choose a route to the paired device on the selected transport.");
         // Check LAN availability before DNS. The shared connector validates Tailscale input
         // before checking the adapter, and never resolves names in that mode.
         if (route.Mode == PairingMode.Lan) _ = CurrentScopes();

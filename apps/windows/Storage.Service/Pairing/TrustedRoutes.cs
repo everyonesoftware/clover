@@ -6,18 +6,44 @@ namespace Storage.Service.Pairing;
 
 internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port);
 internal sealed record CoordinatorRoutes(TrustRecord Coordinator, IReadOnlyList<ConnectionRoute> Routes);
+internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd);
 
 // This file contains preferences, never authority. PairingManager serializes route mutations and enrollment.
 internal sealed class TrustedRoutes(string directory, PairingState state,
     Func<ConnectionRoute, PairingEndpoint?, X509Certificate2, TrustRecord, CancellationToken, Task> check)
 {
+    internal const string OlderPairingNotice = "Delete this pairing and pair again with current versions to add routes.";
     private sealed record SavedRoutes(string LocalFingerprint, string CoordinatorFingerprint, Guid Network, ConnectionRoute[] Routes);
-    private readonly string path = Path.Combine(directory, "connection-routes.json");
-
     internal CoordinatorRoutes List()
     {
-        using var identity = OpenCoordinator(out var peer);
-        return new(peer, Read(identity, peer));
+        using var identity = OpenCoordinator(out var peer, out var generation);
+        return new(peer, Read(identity, peer, generation));
+    }
+
+    internal IReadOnlyList<ConnectionRoute> List(TrustRecord peer) => state.WithPeer(peer, Read);
+
+    internal PeerRoutes ListForPeer(TrustRecord peer) => state.WithPeer(peer, (identity, current, generation) =>
+        new PeerRoutes(Read(identity, current, generation), SupportsRoutes(current, generation)));
+
+    private static bool SupportsRoutes(TrustRecord peer, Guid? generation) => peer.IsCoordinator || generation.HasValue;
+
+    internal bool IsCurrent(X509Certificate2 identity, TrustRecord peer, Guid? generation) =>
+        state.WithPeer(peer, (active, _, current) => current == generation && Fingerprint(active) == Fingerprint(identity));
+
+    internal async Task CheckAndSaveAsync(ConnectionRoute route, X509Certificate2 identity, TrustRecord peer,
+        Guid? generation, CancellationToken ct, PairingEndpoint? selected = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!SupportsRoutes(peer, generation)) throw new PairingEndpointException(OlderPairingNotice);
+        if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
+        await check(route, selected, identity, peer, ct).ConfigureAwait(false);
+        state.WithPeer(peer, (active, current, activeGeneration) =>
+        {
+            if (generation != activeGeneration || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
+            var saved = Read(active, current, activeGeneration);
+            Publish(active, current, activeGeneration, [.. saved.Where(r => r.Mode != route.Mode), route], ct);
+            return true;
+        });
     }
 
     internal async Task<ConnectionRoute> AddAsync(PairingMode mode, string address, int port, PairingEndpoint? endpoint,
@@ -28,18 +54,31 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             throw new ArgumentException("Choose a LAN or Tailscale adapter for this route.");
         var parsed = PairingDiscovery.ParseManualAddress(address, port, mode);
         var route = new ConnectionRoute(mode, parsed.Host, parsed.Port);
-        using var identity = OpenCoordinator(out var peer);
-        var saved = Read(identity, peer);
+        using var identity = OpenCoordinator(out var peer, out var generation);
+        var saved = Read(identity, peer, generation);
         await check(route, endpoint, identity, peer, ct).ConfigureAwait(false);
-        Write(identity, peer, [.. saved.Where(r => r.Mode != mode), route], ct);
+        Write(identity, peer, generation, [.. saved.Where(r => r.Mode != mode), route], ct);
         return route;
     }
 
     internal async Task<ConnectionRoute> TestAsync(CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var identity = OpenCoordinator(out var peer);
-        var routes = Read(identity, peer);
+        using var identity = OpenCoordinator(out var peer, out var generation);
+        return await TestAsync(identity, peer, generation, ct).ConfigureAwait(false);
+    }
+
+    internal async Task<ConnectionRoute> TestAsync(TrustRecord target, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        var snapshot = state.WithPeer(target, (identity, peer, generation) => (new X509Certificate2(identity), peer, generation));
+        using var active = snapshot.Item1;
+        return await TestAsync(active, snapshot.peer, snapshot.generation, ct).ConfigureAwait(false);
+    }
+
+    private async Task<ConnectionRoute> TestAsync(X509Certificate2 identity, TrustRecord peer, Guid? generation, CancellationToken ct)
+    {
+        var routes = Read(identity, peer, generation);
         if (routes.Length == 0) throw new ConnectionUnavailableException("No connections are saved. Add a connection first.");
         foreach (var route in routes.OrderBy(r => r.Mode == PairingMode.Lan ? 0 : 1))
         {
@@ -47,24 +86,32 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             try { await check(route, null, identity, peer, ct).ConfigureAwait(false); }
             catch (ConnectionUnavailableException) { continue; }
             ct.ThrowIfCancellationRequested();
-            VerifyCurrent(identity, peer);
+            if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
             return route;
         }
         ct.ThrowIfCancellationRequested();
-        throw new ConnectionUnavailableException("No saved route could reach the coordinator. Check that its temporary listener is open.");
+        throw new ConnectionUnavailableException("No saved route could reach the paired device. Check that its temporary listener is open.");
     }
 
     internal void Remove(ConnectionRoute route, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        using var identity = OpenCoordinator(out var peer);
-        var saved = Read(identity, peer);
-        if (saved.Contains(route)) Write(identity, peer, [.. saved.Where(r => r != route)], ct);
+        using var identity = OpenCoordinator(out var peer, out var generation);
+        var saved = Read(identity, peer, generation);
+        if (saved.Contains(route)) Write(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
     }
 
-    private X509Certificate2 OpenCoordinator(out TrustRecord coordinator)
+    internal void Remove(TrustRecord target, ConnectionRoute route, CancellationToken ct) => state.WithPeer(target, (identity, peer, generation) =>
     {
-        var identity = state.OpenIdentity(out var known, requireEnrollment: true);
+        ct.ThrowIfCancellationRequested();
+        var saved = Read(identity, peer, generation);
+        if (saved.Contains(route)) Publish(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
+        return true;
+    });
+
+    private X509Certificate2 OpenCoordinator(out TrustRecord coordinator, out Guid? generation)
+    {
+        var identity = state.OpenIdentity(out var known, out generation, requireEnrollment: true);
         if (known.SingleOrDefault(p => p.IsCoordinator) is { } peer)
         {
             coordinator = peer;
@@ -74,17 +121,14 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         throw new IOException("Only a joined device can save connections to a coordinator.");
     }
 
-    private void VerifyCurrent(X509Certificate2 active, TrustRecord peer)
-    {
-        using var identity = OpenCoordinator(out var current);
-        if (Fingerprint(active) != Fingerprint(identity) || peer.Fingerprint != current.Fingerprint || peer.NetworkId != current.NetworkId)
-            throw new IOException("The enrolled coordinator or local device identity changed during the check.");
-    }
+    private static IOException ChangedPeer() => new("The enrolled peer or local device identity changed during the check.");
 
-    private ConnectionRoute[] Read(X509Certificate2 identity, TrustRecord peer)
+    private ConnectionRoute[] Read(X509Certificate2 identity, TrustRecord peer, Guid? generation)
     {
+        if (!SupportsRoutes(peer, generation)) return [];
         try
         {
+            string path = RoutePath(peer, generation);
             var saved = JsonSerializer.Deserialize<SavedRoutes>(PairingFiles.Read(path, 8 * 1024));
             if (saved is null || saved.LocalFingerprint != Fingerprint(identity) || saved.CoordinatorFingerprint != peer.Fingerprint ||
                 saved.Network != peer.NetworkId || saved.Routes is not { Length: <= 2 } routes ||
@@ -109,13 +153,22 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         catch (ArgumentException) { return false; }
     }
 
-    private void Write(X509Certificate2 identity, TrustRecord peer, ConnectionRoute[] routes, CancellationToken ct)
+    private void Write(X509Certificate2 identity, TrustRecord peer, Guid? generation, ConnectionRoute[] routes, CancellationToken ct) =>
+        state.WithPeer(peer, (active, current, activeGeneration) =>
+        {
+            if (generation != activeGeneration || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
+            Publish(active, current, activeGeneration, routes, ct);
+            return true;
+        });
+
+    private void Publish(X509Certificate2 identity, TrustRecord peer, Guid? generation, ConnectionRoute[] routes, CancellationToken ct)
     {
-        VerifyCurrent(identity, peer);
         var updated = JsonSerializer.SerializeToUtf8Bytes(new SavedRoutes(Fingerprint(identity), peer.Fingerprint, peer.NetworkId, routes));
-        ct.ThrowIfCancellationRequested();
-        PairingFiles.Write(path, updated, replace: true);
+        PairingFiles.Write(RoutePath(peer, generation), updated, replace: true, ct);
     }
+
+    private string RoutePath(TrustRecord peer, Guid? generation) => peer.IsCoordinator ? PairingState.RoutePath(directory, generation) :
+        PairingState.HostedRoutePath(directory, generation ?? throw ChangedPeer());
 
     private static string Fingerprint(X509Certificate2 identity) => identity.GetCertHashString(HashAlgorithmName.SHA256);
 }

@@ -9,5 +9,10 @@
   <ItemGroup>
     <Compile Include="../Storage.Service/Pairing/PairingState.cs" Link="PairingState.cs" />
     <Compile Include="../Storage.Service/Pairing/PairingIdentity.cs" Link="PairingIdentity.cs" />
+    <Compile Include="../Storage.Service/Pairing/TrustedRoutes.cs" Link="TrustedRoutes.cs" />
+    <Compile Include="../Storage.Service/Pairing/TrustedConnectionProtocol.cs" Link="TrustedConnectionProtocol.cs" />
+    <Compile Include="../Storage.Service/Pairing/PairingDiscovery.cs" Link="PairingDiscovery.cs" />
+    <Compile Include="../Storage.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Storage.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />
   </ItemGroup>
 </Project>

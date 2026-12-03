@@ -61,4 +61,19 @@
     <string name="connection_rejected">Couldn’t verify the paired PC and Storage network. No further routes were tried.</string>
     <string name="connection_failed">Couldn’t complete the connection operation. Refresh paired devices to review saved connections.</string>
     <style name="Theme.StorageService" parent="android:style/Theme.Material.Light.NoActionBar" />
+    <string name="pairing_finishing">Finishing pairing…</string>
+    <string name="pairing_routes_none">This phone didn’t save an automatic connection. You can add one manually.</string>
+    <string name="pairing_routes_saved">Connections verified and saved on this phone:\n%1$s</string>
+    <string name="pairing_remove">Remove pairing</string>
+    <string name="pairing_remove_description">Remove this PC’s trust and saved connections from this phone? This won’t change the PC or remove files.</string>
+    <string name="pairing_removed">Pairing removed from this phone.</string>
+    <string name="pairing_routes_incomplete">Automatic connection setup did not finish. The PC is still paired.</string>
+    <string name="connection_listen">Open LAN listener</string>
+    <string name="connection_listen_instructions">Enter the paired PC’s LAN IPv4 address. When the listener opens, add the displayed phone endpoint in Windows Storage Service. Keep this screen open during the check.</string>
+    <string name="connection_listen_address">Enter the paired PC’s LAN IPv4 address.</string>
+    <string name="connection_listen_start">Start listening</string>
+    <string name="connection_listen_opening">Opening trusted LAN listener…</string>
+    <string name="connection_listen_ready">LAN listener open at %1$s:%2$d for up to 60 seconds.</string>
+    <string name="connection_listen_closed">LAN listener closed.</string>
+    <string name="connection_listen_unavailable">No verified LAN listener is available. Check the PC’s LAN address and connect both devices to the same network.</string>
 </resources>

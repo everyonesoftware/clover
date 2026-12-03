@@ -4,6 +4,7 @@ import android.annotation.TargetApi
 import android.content.Context
 import android.net.ConnectivityManager
 import android.os.Build
+import android.os.SystemClock
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -29,9 +30,13 @@ import javax.net.ssl.X509TrustManager
 internal class AndroidPairing(context: Context) {
     private val trust = PairingTrust(context.applicationContext)
     private val connections = ConnectionStore(context.applicationContext)
-    private val vpn = PairingVpn(context.getSystemService(ConnectivityManager::class.java))
+    private val network = context.getSystemService(ConnectivityManager::class.java)
+    private val vpn = PairingVpn(network)
+    private val automaticLan = AutomaticLanPath(network, vpn)
 
-    fun list(): List<PairingPeer> = listOfNotNull(trust.read { DeviceIdentity.load(createIfMissing = false) })
+    private fun currentIdentity() = DeviceIdentity.load(createIfMissing = false)
+
+    fun list(): List<PairingPeer> = listOfNotNull(trust.read(::currentIdentity)?.peer)
 
     fun routes(peer: PairingPeer): List<SavedConnection> = connections.read(knownCoordinator(peer).first)
 
@@ -40,27 +45,67 @@ internal class AndroidPairing(context: Context) {
             require(target.offer == null)
             val (stored, identity) = knownCoordinator(peer)
             val route = SavedConnection(target.mode, target.host, target.port)
-            cancellation.withChild { child -> probe(stored, identity, route, child) }
-            connections.update(stored, cancellation) { current ->
-                current.filterNot { it.mode == route.mode } + route
+            cancellation.withChild { child -> probe(stored.peer, identity, route, child) }
+            trust.withCurrent(stored, ::currentIdentity) {
+                connections.update(stored, cancellation) { current -> current.filterNot { it.mode == route.mode } + route }
             }
             route
         }
 
     fun removeConnection(peer: PairingPeer, route: SavedConnection) = withConnectionAdmission {
         val (stored, _) = knownCoordinator(peer)
-        connections.update(stored) { it - route }
+        trust.withCurrent(stored, ::currentIdentity) { connections.update(stored) { it - route } }
+    }
+
+    fun removePairing(peer: PairingPeer) {
+        val (stored, _) = knownCoordinator(peer)
+        trust.retire(stored, ::currentIdentity)
+        // Logical retirement is already durable; old route bytes are now unreachable.
+        try { connections.retire(stored) } catch (_: SecurityException) { }
     }
 
     fun checkConnection(peer: PairingPeer, cancellation: PairingCancellation): SavedConnection = withConnectionAdmission {
         val (stored, identity) = knownCoordinator(peer)
-        TrustedConnection.check(connections.read(stored), cancellation) { route, child -> probe(stored, identity, route, child) }
+        TrustedConnection.check(connections.read(stored), cancellation) { route, child ->
+            trust.withCurrent(stored, ::currentIdentity) { child.check() }
+            probe(stored.peer, identity, route, child)
+            trust.withCurrent(stored, ::currentIdentity) { child.check() }
+        }
     }
 
-    private fun knownCoordinator(expected: PairingPeer): Pair<PairingPeer, DeviceIdentity> {
+    @TargetApi(29)
+    fun reopenTrustedLan(peer: PairingPeer, host: String, cancellation: PairingCancellation,
+        opened: (SavedConnection) -> Unit) = withConnectionAdmission {
+        val remote = PairingTarget.manual(host, "", PairingMode.LAN).address
+            ?.takeIf { it.hostAddress == host } ?: throw ConnectionUnavailable()
+        val (stored, identity) = knownCoordinator(peer)
+        cancellation.check()
+        val deadline = SystemClock.elapsedRealtime() + REOPEN_MS
+        fun requireCurrent() {
+            cancellation.check()
+            trust.withCurrent(stored, ::currentIdentity) { cancellation.check() }
+        }
+        val listener = LanRouteListener.open(automaticLan, remote, identity, stored.peer,
+            allowed = { SystemClock.elapsedRealtime() < deadline && runCatching { requireCurrent() }.isSuccess },
+            withTrust = { answer -> trust.withCurrent(stored, ::currentIdentity) {
+                cancellation.check()
+                if (SystemClock.elapsedRealtime() >= deadline) throw ConnectionUnavailable()
+                answer()
+            } }) ?: throw ConnectionUnavailable()
+        listener.use {
+            requireCurrent()
+            if (listener.finished.isDone) throw ConnectionUnavailable()
+            opened(listener.route)
+            cancellation.awaitUntil(listener.finished, deadline - SystemClock.elapsedRealtime())
+            requireCurrent()
+            if (SystemClock.elapsedRealtime() < deadline) throw ConnectionUnavailable()
+        }
+    }
+
+    private fun knownCoordinator(expected: PairingPeer): Pair<PairingEnrollment, DeviceIdentity> {
         lateinit var identity: DeviceIdentity
-        val stored = trust.read { DeviceIdentity.load(createIfMissing = false).also { identity = it } }
-        if (stored == null || stored.networkId != expected.networkId || stored.fingerprint != expected.fingerprint) {
+        val stored = trust.read { currentIdentity().also { identity = it } }
+        if (stored == null || stored.peer.networkId != expected.networkId || stored.peer.fingerprint != expected.fingerprint) {
             throw ConnectionRejected()
         }
         return stored to identity
@@ -73,13 +118,14 @@ internal class AndroidPairing(context: Context) {
     }
 
     @TargetApi(29)
-    private fun probe(peer: PairingPeer, identity: DeviceIdentity, route: SavedConnection, cancellation: PairingCancellation) {
+    private fun probe(peer: PairingPeer, identity: DeviceIdentity, route: SavedConnection, cancellation: PairingCancellation,
+        automatic: Boolean = false) {
         val target = route.target()
         val timeout = TrustedConnection.ROUTE_DEADLINE_MS
         val verification = ConnectionVerification()
         Socket(Proxy.NO_PROXY).use { socket ->
             cancellation.run(socket, timeout, verification::interrupted) {
-                scoped(socket, target, cancellation, verification) { remote, local, checkPath ->
+                fun exchange(remote: InetAddress, local: InetAddress, checkPath: () -> Unit) {
                     try {
                         socket.bind(InetSocketAddress(local, 0))
                         checkPath()
@@ -95,12 +141,20 @@ internal class AndroidPairing(context: Context) {
                     checkPath()
                     cancellation.check()
                 }
+                if (automatic && route.mode == PairingMode.LAN) {
+                    val remote = target.address ?: throw ConnectionUnavailable()
+                    automaticLan.bind(remote, socket, cancellation, verification) { local, check -> exchange(remote, local, check) }
+                } else scoped(socket, target, cancellation, verification, ::exchange)
             }
         }
     }
 
     /** The confirmation callback runs once on a worker and must release its decision wait when cancelled. */
-    fun join(target: PairingTarget, onChallenge: (PairingChallenge) -> Boolean, cancellation: PairingCancellation): PairingPeer {
+    fun join(target: PairingTarget, onChallenge: (PairingChallenge) -> Boolean, cancellation: PairingCancellation): PairingPeer =
+        joinWithOutcome(target, onChallenge, cancellation).peer
+
+    fun joinWithOutcome(target: PairingTarget, onChallenge: (PairingChallenge) -> Boolean,
+        cancellation: PairingCancellation): PairingOutcome {
         try {
             if (Build.VERSION.SDK_INT < 29) throw IOException("Device pairing requires Android 10 (API 29) or newer.")
             if (!admission.tryAcquire()) throw IOException("Another pairing attempt is in progress.")
@@ -118,7 +172,7 @@ internal class AndroidPairing(context: Context) {
 
     @TargetApi(29)
     private fun connect(socket: Socket, target: PairingTarget, cancellation: PairingCancellation,
-        onChallenge: (PairingChallenge) -> Boolean): PairingPeer {
+        onChallenge: (PairingChallenge) -> Boolean): PairingOutcome {
         val offer = target.offer
         val stored = list().singleOrNull()
         val knownPin = stored?.fingerprint?.unhex()
@@ -126,7 +180,7 @@ internal class AndroidPairing(context: Context) {
                 !MessageDigest.isEqual(offer.fingerprint, knownPin))) {
             throw IOException("This device already belongs to a different Storage network.")
         }
-        fun exchange(peer: InetAddress, local: InetAddress, checkPath: () -> Unit): PairingPeer {
+        fun exchange(peer: InetAddress, local: InetAddress, checkPath: () -> Unit): PairingOutcome {
             val identity = DeviceIdentity.load(createIfMissing = stored == null)
             cancellation.check()
             offer?.checkExpiry(Instant.now().epochSecond)
@@ -142,23 +196,39 @@ internal class AndroidPairing(context: Context) {
             try {
                 tls.useClientMode = true
                 tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-                val alpn = if (offer == null) PairingWire.MANUAL_ALPN else PairingWire.QR_ALPN
-                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+                val protocols = PairingWire.protocols(qr = offer != null)
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = protocols }
                 tls.startHandshake()
                 cancellation.check()
+                val alpn = tls.applicationProtocol
                 val session = tls.session
                 val leaf = session.peerCertificates.firstOrNull() as? X509Certificate
                     ?: throw IOException("Missing pairing host certificate.")
                 val localCert = session.localCertificates?.firstOrNull()
-                if (tls.applicationProtocol != alpn || localCert == null ||
+                if (alpn !in protocols || localCert == null ||
                     !MessageDigest.isEqual(localCert.encoded, identity.certificate.encoded)) {
                     throw IOException("Pairing requires the selected TLS protocol and both device certificates.")
                 }
                 val hostPin = sha256(leaf.encoded)
                 if (!candidate.matchesAuthenticatedLeaf(hostPin)) throw IOException("Could not verify the pairing host certificate.")
                 tls.soTimeout = 0 // the absolute deadline still covers the exchange and local decision
-                return JoinExchange.run(tls.inputStream, tls.outputStream, hostPin, identity.fingerprint,
-                    deviceName(), offer, stored, cancellation, onChallenge) { trust.save(identity, it) }
+                val routeSetup = AutomaticRouteSetup.Outcome()
+                val version2 = alpn == protocols.first()
+                lateinit var enrollment: PairingEnrollment
+                val paired = JoinExchange.run(tls.inputStream, tls.outputStream, hostPin, identity.fingerprint,
+                    deviceName(), offer, stored, cancellation, onChallenge,
+                    afterSaved = if (version2) ({
+                        routeSetup.record(exchange = {
+                            setupRoutes(socket, tls, target, peer, enrollment, identity, cancellation)
+                        }, publish = { verified ->
+                            trust.withCurrent(enrollment, ::currentIdentity) {
+                                connections.update(enrollment, cancellation) { previous ->
+                                    previous.filter { old -> verified.none { it.mode == old.mode } } + verified
+                                }
+                            }
+                        })
+                    }) else null) { enrollment = trust.save(identity, it) }
+                return PairingOutcome(paired, routeSetup.saved, version2, routeSetup.completed)
             } catch (_: SSLException) {
                 throw IOException("Could not establish the required secure pairing connection.")
             } finally {
@@ -169,6 +239,27 @@ internal class AndroidPairing(context: Context) {
         }
         return scoped(socket, target, cancellation, verification = null, exchange = ::exchange)
     }
+
+    @TargetApi(29)
+    private fun setupRoutes(socket: Socket, tls: SSLSocket, target: PairingTarget, peer: InetAddress,
+        enrollment: PairingEnrollment, identity: DeviceIdentity, cancellation: PairingCancellation): List<SavedConnection> =
+        cancellation.withChild { setup ->
+            setup.run(socket, 12_000, { SocketTimeoutException("Automatic route setup timed out.") }) {
+                AutomaticRouteSetup.join(tls.inputStream, tls.outputStream, setup,
+                    open = { advertised ->
+                        val lanRemote = advertised.firstOrNull { it.mode == PairingMode.LAN }?.target()?.address
+                            ?: peer.takeIf { target.mode == PairingMode.LAN }
+                        lanRemote?.let { remote ->
+                            LanRouteListener.open(automaticLan, remote, identity, enrollment.peer) { answer ->
+                                trust.withCurrent(enrollment, ::currentIdentity, answer)
+                            }
+                        }
+                    }, probe = { route, child ->
+                        trust.withCurrent(enrollment, ::currentIdentity) { child.check() }
+                        probe(enrollment.peer, identity, route, child, automatic = true)
+                    })
+            }
+        }
 
     private fun <T> scoped(socket: Socket, target: PairingTarget, cancellation: PairingCancellation,
         verification: ConnectionVerification?,
@@ -222,6 +313,7 @@ internal class AndroidPairing(context: Context) {
     }
 
     private companion object {
+        const val REOPEN_MS = 60_000L
         val admission = Semaphore(1)
         // A system resolver may not respond to interrupt. Bound abandoned LAN lookups;
         // numeric Tailscale fallback never queues here.
@@ -230,6 +322,9 @@ internal class AndroidPairing(context: Context) {
         }
     }
 }
+
+internal data class PairingOutcome(val peer: PairingPeer, val automaticallySaved: List<SavedConnection>?,
+    val automaticNegotiated: Boolean = false, val automaticCompleted: Boolean = false)
 
 /** Private to the pairing TLS context; never use this trust model for repository traffic. */
 internal class PairingCandidate(private val pinned: ByteArray?, private val onCertificate: () -> Unit = {}) : X509TrustManager {

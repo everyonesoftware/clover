@@ -12,6 +12,7 @@ namespace Storage.Service.Pairing;
 internal sealed record PairingChallenge(string PeerName, string Code);
 internal sealed record PairedDevice(string Name, string Fingerprint, Guid NetworkId, bool IsCoordinator);
 internal sealed class PairingUncertainException(string message, Exception cause) : IOException(message, cause);
+internal delegate Task PairingRouteExchange(Stream stream, bool host, PairedDevice peer, CancellationToken ct);
 
 // The remote certificate is a candidate, not a trusted peer, until the user compares
 // the code with the other service and both users approve this exchange.
@@ -19,6 +20,8 @@ internal static class PairingProtocol
 {
     private static readonly SslApplicationProtocol Protocol = new("storage-pairing/1");
     private static readonly SslApplicationProtocol QrProtocol = new("storage-pairing-qr/1");
+    private static readonly SslApplicationProtocol ProtocolV2 = new("storage-pairing/2");
+    private static readonly SslApplicationProtocol QrProtocolV2 = new("storage-pairing-qr/2");
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private const int DigestBytes = 32;
     private const int NetworkBytes = 16;
@@ -35,36 +38,40 @@ internal static class PairingProtocol
 
     internal static Task HostAsync(TcpClient connection, X509Certificate2 identity, string localName,
         Guid networkId, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        Action<PairedDevice> save, CancellationToken ct)
+        Action<PairedDevice> save, CancellationToken ct, PairingRouteExchange? setupRoutes = null)
     {
         if (networkId == Guid.Empty) throw new ArgumentException("Missing pairing network identity.", nameof(networkId));
-        return ExchangeAsync(connection, identity, localName, networkId, host: true, confirm, save, ct, null);
+        return ExchangeAsync(connection, identity, localName, networkId, host: true, confirm, save, ct, null, setupRoutes);
     }
 
     internal static async Task HostQrAsync(TcpClient connection, X509Certificate2 identity, string localName,
         PairingQrOffer offer, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        Action<PairedDevice> save, CancellationToken ct)
+        Action<PairedDevice> save, CancellationToken ct, PairingRouteExchange? setupRoutes = null)
     {
         offer.Claim(identity);
-        await ExchangeAsync(connection, identity, localName, offer.NetworkId, host: true, confirm, save, ct, null, offer)
+        await ExchangeAsync(connection, identity, localName, offer.NetworkId, host: true, confirm, save, ct, null, setupRoutes, offer)
             .ConfigureAwait(false);
     }
 
     internal static Task JoinAsync(TcpClient connection, X509Certificate2 identity, string localName,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        Action<PairedDevice> save, CancellationToken ct, PairedDevice? expectedCoordinator = null) =>
-        ExchangeAsync(connection, identity, localName, Guid.Empty, host: false, confirm, save, ct, expectedCoordinator);
+        Action<PairedDevice> save, CancellationToken ct, PairedDevice? expectedCoordinator = null,
+        PairingRouteExchange? setupRoutes = null) =>
+        ExchangeAsync(connection, identity, localName, Guid.Empty, host: false, confirm, save, ct, expectedCoordinator, setupRoutes);
 
     private static async Task ExchangeAsync(TcpClient connection, X509Certificate2 identity, string localName,
         Guid networkId, bool host, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        Action<PairedDevice> save, CancellationToken ct, PairedDevice? expectedCoordinator, PairingQrOffer? offer = null)
+        Action<PairedDevice> save, CancellationToken ct, PairedDevice? expectedCoordinator, PairingRouteExchange? setupRoutes,
+        PairingQrOffer? offer = null)
     {
         ct.ThrowIfCancellationRequested();
         var name = EncodeName(localName);
         if (!identity.HasPrivateKey) throw new AuthenticationException("Pairing requires a local device private key.");
         var localDigest = identity.GetCertHash(HashAlgorithmName.SHA256);
         using var tls = new SslStream(connection.GetStream(), leaveInnerStreamOpen: true);
-        await AuthenticateAsync(tls, identity, host, offer is null ? Protocol : QrProtocol, ct).ConfigureAwait(false);
+        var v1 = offer is null ? Protocol : QrProtocol;
+        var v2 = offer is null ? ProtocolV2 : QrProtocolV2;
+        await AuthenticateAsync(tls, identity, host, v1, v2, ct).ConfigureAwait(false);
         using var remoteCertificate = tls.RemoteCertificate ?? throw new AuthenticationException("Missing peer certificate.");
         var peerDigest = remoteCertificate.GetCertHash(HashAlgorithmName.SHA256);
         if (CryptographicOperations.FixedTimeEquals(localDigest, peerDigest))
@@ -131,10 +138,24 @@ internal static class PairingProtocol
         if (expectedCoordinator is not null && (peer.Fingerprint != expectedCoordinator.Fingerprint || peer.NetworkId != expectedCoordinator.NetworkId))
             throw new IOException("This PC already belongs to a different Storage network.");
         await ApproveAsync(tls, host, new PairingChallenge(peerName, code), peer, confirm, save, ct).ConfigureAwait(false);
+        if (tls.NegotiatedApplicationProtocol == v2)
+        {
+            // Preserve the approval durability/uncertainty boundary: failures in this
+            // optional phase cannot turn acknowledged trust saves into failed pairing.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(AutomaticRouteSetup.Budget);
+            try
+            {
+                if (setupRoutes is null)
+                    await AutomaticRouteSetup.ExchangeAsync(tls, host, [], (_, _) => Task.CompletedTask, deadline.Token).ConfigureAwait(false);
+                else await setupRoutes(tls, host, peer, deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (AutomaticRouteSetup.IsRouteFailure(error)) { }
+        }
     }
 
     private static async Task AuthenticateAsync(SslStream tls, X509Certificate2 identity, bool host,
-        SslApplicationProtocol protocol, CancellationToken ct)
+        SslApplicationProtocol v1, SslApplicationProtocol v2, CancellationToken ct)
     {
         // TLS proves possession. There is no CA or DNS identity in pairing; only the
         // handshake leaf and the user's out-of-band code comparison can enroll trust.
@@ -149,7 +170,7 @@ internal static class PairingProtocol
                 RemoteCertificateValidationCallback = Candidate,
                 CertificateChainPolicy = chain,
                 EnabledSslProtocols = Versions,
-                ApplicationProtocols = [protocol],
+                ApplicationProtocols = [v2, v1],
                 AllowTlsResume = false,
                 AllowRenegotiation = false,
             }, ct).ConfigureAwait(false);
@@ -164,13 +185,14 @@ internal static class PairingProtocol
                 RemoteCertificateValidationCallback = Candidate,
                 CertificateChainPolicy = chain,
                 EnabledSslProtocols = Versions,
-                ApplicationProtocols = [protocol],
+                ApplicationProtocols = [v2, v1],
                 AllowTlsResume = false,
                 AllowRenegotiation = false,
             }, ct).ConfigureAwait(false);
         }
-        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != protocol)
-            throw new AuthenticationException("Pairing requires encrypted TLS with both device certificates and protocol version 1.");
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated ||
+            (tls.NegotiatedApplicationProtocol != v1 && tls.NegotiatedApplicationProtocol != v2))
+            throw new AuthenticationException("Pairing requires encrypted TLS with both device certificates and the matching protocol.");
         if (tls.LocalCertificate is not { } local || !local.GetRawCertData().AsSpan().SequenceEqual(identity.RawData))
             throw new AuthenticationException("TLS did not use the configured device identity.");
     }

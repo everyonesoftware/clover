@@ -15,6 +15,9 @@ import org.junit.Test
  * synthetic QR payload into files/pairing-fixture-input using run-as on the disposable Service APK.
  * Add -e pairingTailscale true only for a manual endpoint on an explicitly configured test VPN.
  * Use -e pairingReadOnly true after a force-stop to verify the same durable trust in a new process.
+ * Use -e pairingExpectedAutoLan <IPv4> and/or -e pairingExpectedAutoTailnet <IPv4> to require
+ * exact automatic route records; -e pairingExpectedAutoNone true requires a completed v2
+ * Ready/Done exchange with no saved routes (negotiation alone is insufficient).
  */
 class PairingCrossRuntimeTest {
     @Test fun joinsAndPersistsWindowsCoordinator() {
@@ -24,9 +27,14 @@ class PairingCrossRuntimeTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val expectedName = args.getString("expectedHost") ?: error("Supply the synthetic host display name.")
         val pairing = AndroidPairing(context)
+        val expectedRoutes = listOfNotNull(
+            args.getString("pairingExpectedAutoLan")?.let { SavedConnection(PairingMode.LAN, it, 48555) },
+            args.getString("pairingExpectedAutoTailnet")?.let { SavedConnection(PairingMode.TAILSCALE, it, 48555) })
+        val checkRoutes = expectedRoutes.isNotEmpty() || args.getString("pairingExpectedAutoNone") == "true"
         if (args.getString("pairingReadOnly") == "true") {
             val durable = pairing.list()
             assertTrue("Saved coordinator did not survive restart.", durable.size == 1 && durable.single().name == expectedName)
+            if (checkRoutes) assertTrue("Expected automatic routes did not survive restart.", pairing.routes(durable.single()) == expectedRoutes)
             return
         }
         val manual = args.getString("pairingEndpoint")
@@ -57,12 +65,18 @@ class PairingCrossRuntimeTest {
             val mode = if (args.getString("pairingTailscale") == "true") PairingMode.TAILSCALE else PairingMode.LAN
             PairingTarget.manual(input, "", mode)
         }
-        val joined = pairing.join(target, { challenge ->
+        val outcome = pairing.joinWithOutcome(target, { challenge ->
             assertTrue("Received multiple confirmation prompts.", challengeCount.incrementAndGet() == 1)
             assertTrue("Unexpected host display name.", challenge.peerName == expectedName)
             assertTrue("Expected six ASCII digits.", challenge.code.matches(Regex("[0-9]{6}")))
             true // Synthetic host and challenge only; never auto-approve production joins.
         }, PairingCancellation())
+        val joined = outcome.peer
+        if (checkRoutes) {
+            assertTrue("Automatic v2 Ready/Done did not complete.", outcome.automaticNegotiated && outcome.automaticCompleted)
+            assertTrue("Negotiated automatic route outcome did not match.", outcome.automaticallySaved == expectedRoutes)
+            assertTrue("Saved routes did not read back.", AndroidPairing(context).routes(joined) == expectedRoutes)
+        }
         assertTrue("Join completed without exactly one challenge.", challengeCount.get() == 1)
         assertTrue("Joined coordinator was not read back from durable trust.", joined.name == expectedName &&
             AndroidPairing(context).list() == listOf(joined))

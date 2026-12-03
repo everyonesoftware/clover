@@ -22,20 +22,21 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
     private readonly nint instance = GetModuleHandle(null);
     private readonly List<Control> controls = [];
     private WindowProc? procedure;
-    private bool registered;
-    private nint hwnd, bodyFont, headingFont, codeFont;
+    private bool registered, disposed;
+    private nint hwnd, bodyFont, headingFont, codeFont, deviceTitleFont;
     private int generation;
+    private int nextControlId = 1000;
     private double scale = 1;
     private CancellationTokenSource? discovery, attempt;
     private bool pairingUncertain; // Retained on the tray STA across Devices HWNDs and refreshes.
     private BitMatrix? qr;
     private IReadOnlyList<NearbyDevice> nearby = [];
 
-    private sealed record Control(nint Handle, int X, int Y, int Width, int Height, int Font, Action? Click);
+    private sealed record Control(nint Handle, int Id, string Text, int X, int Y, int Width, int Height, int Font, Action? Click, DeviceGlyph Glyph);
 
     internal void Show(Point anchor, nint icon)
     {
-        if (!running()) return;
+        if (disposed || !running()) return;
         if (hwnd != 0)
         {
             ShowWindow(hwnd, 9); // restore if minimized
@@ -65,6 +66,7 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
         {
             int rounded = 2;
             DwmSetWindowAttribute(hwnd, 33, ref rounded, 4);
+            ReadDevicePalette();
             FitWindow(monitor.Work, GetDpiForWindow(hwnd));
             ShowDevices();
             ShowWindow(hwnd, 5);
@@ -79,7 +81,12 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
         if (hwnd == 0 || (message.Hwnd != hwnd && !IsChild(hwnd, message.Hwnd))) return false;
         if (message.Id == 0x0100)
         {
-            if (message.WParam == 0x1b) { Close(); return true; }
+            if (message.WParam == 0x1b)
+            {
+                if (dismissDeviceAction is { } dismiss) dismiss();
+                else Close();
+                return true;
+            }
             if (message.WParam == 0x0d)
             {
                 // Do not give Approve a default action. Enter activates only a focused button.
@@ -105,13 +112,31 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
                 case 0x000f when window == hwnd && qr is not null: // WM_PAINT
                     PaintQr(window, qr);
                     return 0;
+                case 0x0014 when window == hwnd && devicesPage is not null: // WM_ERASEBKGND
+                    PaintDevicesBackground((nint)wParam);
+                    return 1;
+                case 0x0015 or 0x001a when window == hwnd: // WM_SYSCOLORCHANGE / WM_SETTINGCHANGE
+                    ReadDevicePalette();
+                    InvalidateRect(hwnd, 0, true);
+                    break;
+                case 0x002b when lParam != 0 && DrawDeviceControl(Marshal.PtrToStructure<DrawItem>(lParam)):
+                    return 1; // WM_DRAWITEM
+                case 0x0134 when devicesPage is { } page && !highContrast &&
+                    (lParam == deviceList || lParam == page.RouteList): // WM_CTLCOLORLISTBOX
+                case 0x0138 when devicesPage is not null && !highContrast: // WM_CTLCOLORSTATIC
+                    SetTextColor((nint)wParam, SlateText);
+                    SetBkColor((nint)wParam, Slate);
+                    return deviceBackground;
                 case 0x0138: // WM_CTLCOLORSTATIC: use the same system palette as the window.
                     SetTextColor((nint)wParam, GetSysColor(8)); // COLOR_WINDOWTEXT
                     SetBkColor((nint)wParam, GetSysColor(5)); // COLOR_WINDOW
                     return GetSysColorBrush(5);
+                case 0x0111 when wParam == (0x10000u | DeviceList) && deviceList != 0 && lParam == deviceList:
+                    if (running() && IsWindowEnabled(lParam)) SelectDevice();
+                    return 0;
                 case 0x0111 when wParam >> 16 == 0 && lParam != 0:
                     if (running() && IsWindowEnabled(lParam))
-                        controls.Find(c => c.Handle == lParam)?.Click?.Invoke();
+                        controls.Find(c => c.Handle == lParam && (ushort)c.Id == wParam)?.Click?.Invoke();
                     return 0;
                 case 0x02e0 when window == hwnd && lParam != 0: // WM_DPICHANGED
                     var suggested = Marshal.PtrToStructure<Rect>(lParam);
@@ -141,12 +166,14 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
         int x = Math.Clamp(position?.Left ?? work.Left + (workWidth - width) / 2, work.Left, work.Right - width);
         int y = Math.Clamp(position?.Top ?? work.Top + (workHeight - height) / 2, work.Top, work.Bottom - height);
         SetWindowPos(hwnd, 0, x, y, width, height, 0x0014);
-        nint oldBody = bodyFont, oldHeading = headingFont, oldCode = codeFont;
+        nint oldBody = bodyFont, oldHeading = headingFont, oldCode = codeFont, oldDeviceTitle = deviceTitleFont;
         bodyFont = Font(15, 400, "Segoe UI");
         headingFont = Font(29, 600, "Segoe UI");
         codeFont = Font(38, 600, "Consolas");
+        deviceTitleFont = Font(22, 600, "Segoe UI");
         foreach (var control in controls) Layout(control);
-        FreeFonts(oldBody, oldHeading, oldCode);
+        if (deviceList != 0) ResizeDeviceRows();
+        FreeFonts(oldBody, oldHeading, oldCode, oldDeviceTitle);
         InvalidateRect(hwnd, 0, true);
     }
 
@@ -161,18 +188,19 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
 
     private void Layout(Control control)
     {
-        nint font = control.Font switch { 1 => headingFont, 2 => codeFont, _ => bodyFont };
+        nint font = control.Font switch { 1 => headingFont, 2 => codeFont, 3 => deviceTitleFont, _ => bodyFont };
         SendMessage(control.Handle, 0x0030, (nuint)font, 1); // WM_SETFONT
         SetWindowPos(control.Handle, 0, Px(control.X), Px(control.Y), Px(control.Width), Px(control.Height), 0x0014);
     }
 
     private nint Add(string kind, string text, int x, int y, int width, int height, uint style = 0,
-        int id = 0, int font = 0, Action? click = null, uint extended = 0)
+        int id = 0, int font = 0, Action? click = null, uint extended = 0, DeviceGlyph glyph = DeviceGlyph.None)
     {
+        if (id == 0) id = nextControlId++;
         nint handle = CreateWindowEx(extended, kind, text, 0x50000000 | style, 0, 0, 0, 0, hwnd,
-            id != 0 ? id : controls.Count + 100, instance, 0);
+            id, instance, 0);
         if (handle == 0) throw new Win32Exception();
-        var control = new Control(handle, x, y, width, height, font, click);
+        var control = new Control(handle, id, text, x, y, width, height, font, click, glyph);
         controls.Add(control);
         Layout(control);
         return handle;
@@ -181,8 +209,9 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
     private nint Label(string text, int y, int height, int font = 0, uint style = 0) =>
         Add("Static", text, 24, y, 470, height, style | 0x80, font: font); // SS_NOPREFIX
 
-    private nint Button(string text, int x, int y, int width, Action action) =>
-        Add("Button", text, x, y, width, 34, 0x00010000, click: action);
+    private nint Button(string text, int x, int y, int width, Action action, bool destructive = false) => devicesPage is not null
+        ? Add("Button", text, x, y, width, 34, 0x0001000b, click: action, glyph: destructive ? DeviceGlyph.Danger : DeviceGlyph.Text)
+        : Add("Button", text, x, y, width, 34, 0x00010000, click: action);
 
     private nint ListBox(int y, int height, int id) => Add("ListBox", "", 24, y, 470, height,
         0x00210000 | 0x00000100, id, extended: 0x00000200); // WS_VSCROLL | WS_TABSTOP | LBS_NOINTEGRALHEIGHT
@@ -199,6 +228,13 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
 
     private void Page(string title, string help)
     {
+        ResetPage();
+        Label(title, 20, 40, 1);
+        Label(help, 68, 48);
+    }
+
+    private void ResetPage()
+    {
         generation++;
         qr = null;
         discovery?.Cancel();
@@ -206,81 +242,22 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
         nearby = [];
         foreach (var control in controls) DestroyWindow(control.Handle);
         controls.Clear();
-        Label(title, 20, 40, 1);
-        Label(help, 68, 48);
+        devicesPage = null;
+        deviceList = 0;
+        dismissDeviceAction = null;
         InvalidateRect(hwnd, 0, true);
     }
 
     private bool Current(int page) => hwnd != 0 && page == generation && running();
 
-    private void ShowDevices(string? notice = null)
+    private void ShowPairingChoices()
     {
-        if (pairingUncertain) notice = UncertainNotice;
-        Page("Your devices", "Manage trusted devices in Storage Service. Pairing does not transfer files.");
-        Label($"{Environment.MachineName} · This device", 121, 25);
-        Label("Paired devices", 154, 25);
-        nint devices = ListBox(182, 89, DeviceList);
-        nint connections = Button("Saved connections", 24, 274, 168, () =>
-        {
-            if (attempt is not null || !running()) return;
-            if (hostingConnections) ShowConnectionModes(host: true);
-            else ShowSavedConnections();
-        });
-        EnableWindow(connections, false);
-        nint status = Label(notice ?? "Loading paired devices…", 312, 54);
-        var add = Button("Add device", 24, 370, 108, ShowHost);
-        var android = Button("Add Android phone", 142, 370, 144, ShowQrAddresses);
-        var join = Button("Join a network", 296, 370, 122, ShowJoin);
-        Button("Refresh", 428, 370, 66, () => ShowDevices());
-        EnableWindow(android, false); // Role must be resolved before creating a QR offer.
-        if (attempt is not null)
-        {
-            EnableWindow(add, false);
-            EnableWindow(join, false);
-            SetWindowText(status, "Finishing the previous pairing attempt…");
-        }
+        if (attempt is not null || !running()) return;
+        Page("Pair a device", "Open Storage Service on the other device. Both devices must approve the pairing.");
+        Button("Add device", 24, 125, 152, ShowHost);
+        Button("Add Android phone", 188, 125, 162, ShowQrAddresses);
+        Button("Back", 24, 370, 100, () => ShowDevices());
         FocusFirstButton();
-        _ = LoadDevicesAsync(generation, devices, status, add, android, join, connections, notice);
-    }
-
-    private async Task LoadDevicesAsync(int page, nint list, nint label, nint add, nint android, nint join, nint connections, string? notice)
-    {
-        try
-        {
-            var devices = await Task.Run(pairing.List).ConfigureAwait(false);
-            post(() =>
-            {
-                if (!Current(page)) return;
-                foreach (var device in devices)
-                    SendText(list, 0x0180, 0, device.Name + (device.IsCoordinator ? " · Coordinator" : " · Paired"));
-                if (attempt is not null) return;
-                bool joined = devices.Any(d => d.IsCoordinator);
-                EnableWindow(android, !joined);
-                if (devices.Count > 0)
-                {
-                    // Correspond to the manager's roles, not an authorization grant.
-                    hostingConnections = !joined;
-                    SetWindowText(connections, joined ? "Saved connections" : "Trusted listener");
-                    EnableWindow(connections, true);
-                    nint unavailable = joined ? add : join;
-                    bool hadFocus = GetFocus() == unavailable;
-                    EnableWindow(unavailable, false);
-                    if (hadFocus) FocusFirstButton();
-                }
-                SetWindowText(label, notice ?? (devices.Count == 0 ? "No paired devices yet." : joined
-                    ? "Add devices from your network's coordinator. Paired devices may be offline."
-                    : "Paired devices may be offline."));
-            });
-        }
-        catch
-        {
-            post(() =>
-            {
-                if (Current(page) && attempt is null)
-                    SetWindowText(label, pairingUncertain ? $"Couldn't read paired devices.\r\n{UncertainNotice}"
-                        : "Couldn't read the paired devices. Refresh to try again.");
-            });
-        }
     }
 
     private void ShowQrAddresses()
@@ -401,6 +378,7 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
     {
         if (attempt is not null || !running()) return;
         bool tail = mode == PairingMode.Tailscale;
+        var target = trusted && !host ? connectionPeer : null;
         Page((trusted ? host ? "Listen over " : "Add connection over " : host ? "Host over " : "Join over ") + ModeLabel(mode), tail
             ? "Connect both devices to Tailscale. Use the host’s Tailscale IPv4 address; Windows does not look up names in this mode."
             : "Choose your local adapter. Both devices must be on the same subnet.");
@@ -436,10 +414,10 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
                 var endpoint = endpoints[index];
                 if (!trusted) StartPairing(input, endpoint: endpoint, port: selectedPort);
                 else if (host) StartTrustedListeners([endpoint], selectedPort);
-                else StartConnectionOperation("Verifying the endpoint with your paired coordinator…", async (ct, _) =>
+                else if (target is not null) StartConnectionOperation("Verifying the endpoint with the paired device…", async (ct, _) =>
                 {
-                    var route = await pairing.AddRouteAsync(endpoint, input!, selectedPort, ct).ConfigureAwait(false);
-                    return $"Verified and saved the {ModeLabel(route.Mode)} route.";
+                    await pairing.AddRouteAsync(target, endpoint, input!, selectedPort, ct).ConfigureAwait(false);
+                    return "";
                 });
             }
             catch (ArgumentException error) { SetWindowText(status, error.Message); }
@@ -692,12 +670,20 @@ internal sealed partial class PairingWindow(PairingManager pairing, Action<Actio
         }
         controls.Clear();
         nearby = [];
-        FreeFonts(bodyFont, headingFont, codeFont);
-        bodyFont = headingFont = codeFont = 0;
+        devicesPage = null;
+        deviceList = 0;
+        connectionPeer = null;
+        dismissDeviceAction = null;
+        FreeFonts(bodyFont, headingFont, codeFont, deviceTitleFont);
+        bodyFont = headingFont = codeFont = deviceTitleFont = 0;
+        FreeFonts(deviceBackground);
+        deviceBackground = 0;
     }
 
     public void Dispose()
     {
+        if (disposed) return;
+        disposed = true;
         Close();
         if (registered) UnregisterClass(ClassName, instance);
         registered = false;

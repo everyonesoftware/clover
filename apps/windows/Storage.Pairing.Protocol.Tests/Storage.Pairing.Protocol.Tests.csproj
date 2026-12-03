@@ -10,6 +10,7 @@
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <Compile Include="../Storage.Service/Pairing/PairingQrOffer.cs" Link="PairingQrOffer.cs" />
     <Compile Include="../Storage.Service/Pairing/PairingProtocol.cs" Link="PairingProtocol.cs" />
+    <Compile Include="../Storage.Service/Pairing/AutomaticRouteSetup.cs" Link="AutomaticRouteSetup.cs" />
     <Compile Include="../Storage.Service/Pairing/TrustedConnectionProtocol.cs" Link="TrustedConnectionProtocol.cs" />
     <Compile Include="../Storage.Service/Pairing/TrustedRoutes.cs" Link="TrustedRoutes.cs" />
     <Compile Include="../Storage.Service/Pairing/TrustedListener.cs" Link="TrustedListener.cs" />

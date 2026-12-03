@@ -7,7 +7,7 @@ using ZXing.Common;
 namespace Storage.Service.Pairing;
 
 [SupportedOSPlatform("windows")]
-internal sealed class PairingManager(string directory)
+internal sealed partial class PairingManager(string directory)
 {
     private static readonly TimeSpan OfferLifetime = TimeSpan.FromMinutes(3);
     private readonly PairingState state = new(directory, allowCreate => PairingIdentity.Open(directory, allowCreate));
@@ -40,6 +40,7 @@ internal sealed class PairingManager(string directory)
     internal Task HostAsync(Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
         PairingEndpoint? endpoint = null, int port = PairingDiscovery.TcpPort) => RunAsync(async token =>
     {
+        LastRouteSetup = null;
         using var identity = state.OpenIdentity(out var known);
         if (known.Any(p => p.IsCoordinator)) throw new IOException("Add devices from your Storage network’s hosting PC.");
         var network = PairingState.HostedNetworkId(identity);
@@ -70,8 +71,9 @@ internal sealed class PairingManager(string directory)
                 await advertise.CancelAsync().ConfigureAwait(false);
                 await offer.ConfigureAwait(false);
             }
+            var setup = PrepareEnrollment(peer, identity);
             await PairingProtocol.HostAsync(peer, identity, Environment.MachineName, network, confirm,
-                p => Save(p, identity), token).ConfigureAwait(false);
+                setup.Save, token, setup.Exchange).ConfigureAwait(false);
         }
         finally { peer?.Dispose(); }
     }, ct);
@@ -86,6 +88,7 @@ internal sealed class PairingManager(string directory)
     internal Task HostQrAsync(IPAddress address, Action<BitMatrix?> display,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
     {
+        LastRouteSetup = null;
         if (!PairingDiscovery.LocalAddresses().Contains(address)) throw new IOException("The selected local address is no longer available.");
         using var identity = state.OpenIdentity(out var known);
         if (known.Any(p => p.IsCoordinator)) throw new IOException("Add devices from your Storage network’s hosting PC.");
@@ -99,21 +102,24 @@ internal sealed class PairingManager(string directory)
         using var peer = await PairingDiscovery.AcceptLocalAsync(listener, [address], PairingLanScope.Current, token).ConfigureAwait(false);
         listener.Stop();
         display(null);
+        var setup = PrepareEnrollment(peer, identity);
         await PairingProtocol.HostQrAsync(peer, identity, Environment.MachineName, offer, confirm,
-            p => Save(p, identity), token).ConfigureAwait(false);
+            setup.Save, token, setup.Exchange).ConfigureAwait(false);
     }, ct);
 
     internal Task JoinAsync(string hostOrAddress, Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
         PairingEndpoint? endpoint = null, int port = PairingDiscovery.TcpPort) => RunAsync(async token =>
     {
+        LastRouteSetup = null;
         using var identity = state.OpenIdentity(out var known);
         if (known.Any(p => !p.IsCoordinator)) throw new IOException("This PC already hosts a Storage network.");
         using var peer = await PairingDiscovery.ConnectAsync(hostOrAddress, endpoint?.Mode ?? PairingMode.Lan,
             port, endpoint, token).ConfigureAwait(false);
         var previous = known.SingleOrDefault();
         var expected = previous is null ? null : new PairedDevice(previous.Name, previous.Fingerprint, previous.NetworkId, true);
+        var setup = PrepareEnrollment(peer, identity);
         await PairingProtocol.JoinAsync(peer, identity, Environment.MachineName, confirm,
-            p => Save(p, identity), token, expected).ConfigureAwait(false);
+            setup.Save, token, expected, setup.Exchange).ConfigureAwait(false);
     }, ct);
 
     private Task RunAsync(Func<CancellationToken, Task> run, CancellationToken caller,
@@ -138,10 +144,6 @@ internal sealed class PairingManager(string directory)
         }
         finally { Volatile.Write(ref inProgress, 0); }
     }
-
-    private void Save(PairedDevice p, X509Certificate2 identity) =>
-        state.Save(new(p.Name, p.Fingerprint, p.NetworkId, p.IsCoordinator), identity);
-
 
     private static async Task AdvertiseBestEffortAsync(CancellationToken ct, PairingEndpoint? endpoint)
     {

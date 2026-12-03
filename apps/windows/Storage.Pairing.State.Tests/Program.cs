@@ -32,6 +32,7 @@ try
     Require(File.ReadAllText(Path.Combine(root, "peers.json")) == "not a state file", "must not replace broken state with new trust");
     Console.WriteLine("Pairing state: empty, persisted reload, idempotent retry, peer preservation, invalid update and corruption checks passed.");
     TestIdentityBinding(Path.Combine(root, "bound"));
+    await PairingRemovalTests.RunAsync(Path.Combine(root, "removal"), identity);
     if (OperatingSystem.IsWindows())
     {
         string identityRoot = Path.Combine(root, "identity-profile");

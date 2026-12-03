@@ -9,6 +9,7 @@ import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.security.MessageDigest
+import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
@@ -16,6 +17,7 @@ import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509KeyManager
+import javax.net.ssl.X509TrustManager
 
 internal data class SavedConnection(val mode: PairingMode, val host: String, val port: Int) {
     fun target(): PairingTarget = PairingTarget.saved(host, port, mode)
@@ -69,9 +71,11 @@ internal object TrustedConnection {
         }
     }
 
+    private fun request(network: UUID) = ByteBuffer.allocate(17).put(1).putLong(network.mostSignificantBits)
+        .putLong(network.leastSignificantBits).array()
+
     fun exchange(input: InputStream, output: OutputStream, network: UUID) {
-        val frame = ByteBuffer.allocate(17).put(1).putLong(network.mostSignificantBits)
-            .putLong(network.leastSignificantBits).array()
+        val frame = request(network)
         try {
             output.write(frame)
             output.flush()
@@ -80,6 +84,51 @@ internal object TrustedConnection {
             if (input.read() != -1) throw ConnectionRejected()
         } catch (_: IOException) {
             throw ConnectionRejected()
+        }
+    }
+
+    /** A scoped ingress endpoint for this coordinator only, never an enrollment listener. */
+    internal class Responder(key: X509KeyManager, private val certificate: X509Certificate, private val coordinator: PairingPeer) {
+        private val pin = coordinator.fingerprint.unhex()
+        private val context = SSLContext.getInstance("TLS").apply {
+            init(arrayOf(key), arrayOf(object : X509TrustManager {
+                override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+                override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    throw CertificateException("Inbound connection check only.")
+                }
+                override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {
+                    val leaf = chain?.firstOrNull() ?: throw CertificateException("Missing certificate.")
+                    if (!MessageDigest.isEqual(sha256(leaf.encoded), pin)) throw CertificateException("Wrong device.")
+                }
+            }), null)
+        }
+
+        @TargetApi(29)
+        fun respond(socket: Socket, recheck: (() -> Unit) -> Unit) {
+            val cancellation = PairingCancellation()
+            cancellation.run(socket, ROUTE_DEADLINE_MS, { ConnectionUnavailable() }) {
+                val tls = context.socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
+                tls.use {
+                    tls.useClientMode = false
+                    tls.needClientAuth = true
+                    tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
+                    // The existing AndroidKeyStore identity can sign, not decrypt RSA key exchanges.
+                    tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
+                    tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(ALPN) }
+                    tls.startHandshake()
+                    val leaf = tls.session.peerCertificates.firstOrNull() ?: throw ConnectionRejected()
+                    val local = tls.session.localCertificates?.firstOrNull() ?: throw ConnectionRejected()
+                    if (tls.applicationProtocol != ALPN || !MessageDigest.isEqual(sha256(leaf.encoded), pin) ||
+                        !MessageDigest.isEqual(local.encoded, certificate.encoded)) throw ConnectionRejected()
+                    val frame = request(coordinator.networkId)
+                    for (expected in frame) if (tls.inputStream.read() != (expected.toInt() and 0xff)) throw ConnectionRejected()
+                    recheck {
+                        cancellation.check()
+                        tls.outputStream.write(frame)
+                        tls.outputStream.flush()
+                    }
+                }
+            }
         }
     }
 

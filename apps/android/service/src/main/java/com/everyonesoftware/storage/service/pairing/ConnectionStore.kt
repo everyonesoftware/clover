@@ -62,21 +62,47 @@ internal object ConnectionRecord {
 
 internal class ConnectionStore(context: Context,
     private val finishWrite: (AtomicFile, FileOutputStream) -> Unit = AtomicFile::finishWrite) {
-    private val base = File(context.noBackupFilesDir, "storage-trusted-connections-v1")
-    private val file = AtomicFile(base)
+    private val root = context.noBackupFilesDir
+    private val legacy = File(root, "storage-trusted-connections-v1")
+
+    private fun base(enrollment: PairingEnrollment): File =
+        File(root, "storage-trusted-connections-${enrollment.localPin}-${enrollment.generation ?: "legacy"}")
 
     fun read(coordinator: PairingPeer): List<SavedConnection> = synchronized(lock) {
-        val stream = try { file.openRead() } catch (e: FileNotFoundException) {
+        readFile(legacy, coordinator).orEmpty()
+    }
+
+    fun read(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
+        readFile(base(enrollment), enrollment.peer) ?:
+            if (enrollment.generation == null) readFile(legacy, enrollment.peer).orEmpty() else emptyList()
+    }
+
+    private fun readFile(base: File, coordinator: PairingPeer): List<SavedConnection>? {
+        val stream = try { AtomicFile(base).openRead() } catch (e: FileNotFoundException) {
             if (base.exists() || File("$base.bak").exists()) throw IOException("Could not read saved connections.", e)
-            return@synchronized emptyList()
+            return null
         }
-        stream.use { ConnectionRecord.read(it, coordinator) }
+        return stream.use { ConnectionRecord.read(it, coordinator) }
     }
 
     fun update(coordinator: PairingPeer, cancellation: PairingCancellation? = null,
-        edit: (List<SavedConnection>) -> List<SavedConnection>) = synchronized(lock) {
+        edit: (List<SavedConnection>) -> List<SavedConnection>) =
+        update(legacy, coordinator, cancellation, { read(coordinator) }, edit)
+
+    fun update(enrollment: PairingEnrollment, cancellation: PairingCancellation? = null,
+        edit: (List<SavedConnection>) -> List<SavedConnection>) =
+        update(base(enrollment), enrollment.peer, cancellation, { read(enrollment) }, edit)
+
+    fun retire(enrollment: PairingEnrollment) = synchronized(lock) {
+        AtomicFile(base(enrollment)).delete()
+        if (enrollment.generation == null) AtomicFile(legacy).delete()
+    }
+
+    private fun update(base: File, coordinator: PairingPeer, cancellation: PairingCancellation?,
+        read: () -> List<SavedConnection>, edit: (List<SavedConnection>) -> List<SavedConnection>) = synchronized(lock) {
         cancellation?.check()
-        val desired = edit(read(coordinator))
+        val desired = edit(read())
+        val file = AtomicFile(base)
         val stream = file.startWrite()
         try {
             ConnectionRecord.write(stream, coordinator, desired)
@@ -87,7 +113,7 @@ internal class ConnectionStore(context: Context,
             file.failWrite(stream)
             throw e
         }
-        if (read(coordinator) != desired) throw IOException("Could not save Storage connections.")
+        if (readFile(base, coordinator) != desired) throw IOException("Could not save Storage connections.")
     }
 
     private companion object { val lock = Any() }

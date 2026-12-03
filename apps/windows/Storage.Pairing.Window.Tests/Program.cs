@@ -8,12 +8,157 @@ using Storage.Service.Pairing;
 [assembly: SupportedOSPlatform("windows")]
 
 const string Warning = "Pairing could not be confirmed. Check the paired-device lists on both devices before trying again.";
+{
+    var manager = new PairingManager { Devices = [new("Studio PC", false), new("Travel PC", false)] };
+    using var queue = new BlockingCollection<Action>();
+    using var window = new PairingWindow(manager, queue.Add, () => true);
+    window.Show(new TrayWin32.Point(), 0);
+    if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing device inventory");
+    loaded();
+    if (!TrayWin32.HasText("No device selected.") || TrayWin32.HasText("Trusted listener") ||
+        !TrayWin32.HasText("Pair a device"))
+        throw new Exception("Devices should start with an empty detail panel and only the host pairing action.");
+    if (!TrayWin32.HasStyle("Pair a device", 0xf, 0xb) || !TrayWin32.ListHasStyle(201, 0x50))
+        throw new Exception("Icon-only actions and device rows need owner drawing on standard accessible native controls.");
+    var row = TrayWin32.DrawRow(201, 1);
+    if (row.Text != "Travel PC" || row.Strokes == 0 || !row.Focused)
+        throw new Exception("The selected device row must render its name, icon and visible keyboard focus.");
+    TrayWin32.Select(201, 1);
+    if (!TrayWin32.HasText($"Routes from {Environment.MachineName} to Travel PC") ||
+        TrayWin32.HasText("Routes from " + Environment.MachineName + " to Studio PC"))
+        throw new Exception("Only the selected device should own the route panel.");
+    if (!TrayWin32.HasStyle("Close device details", 0xf, 0xb) || !TrayWin32.HasStyle("More device actions", 0xf, 0xb))
+        throw new Exception("Detail actions must keep accessible names while painting only borderless glyphs.");
+    TrayWin32.Click("Close device details");
+    if (!TrayWin32.HasText("No device selected.") || !TrayWin32.ListFocused(201))
+        throw new Exception("Closing details should clear selection and return focus to the list.");
+}
+foreach (string outcome in new[] { "Enter", "Escape", "Close", "Dispose", "Delete" })
+{
+    var other = new PairedDevice("Same name", false);
+    var selected = new PairedDevice("Same name", false);
+    var manager = new PairingManager { Devices = [other, selected] };
+    using var queue = new BlockingCollection<Action>();
+    using var window = new PairingWindow(manager, queue.Add, () => true);
+    void Dispatch()
+    {
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing delete callback");
+        next();
+    }
+    window.Show(new TrayWin32.Point(), 0);
+    Dispatch();
+    TrayWin32.Select(201, 1);
+    Dispatch(); // Read the selected device's routes before opening confirmation.
+    if (!TrayWin32.HasText("More device actions") || TrayWin32.HasText("Delete device"))
+        throw new Exception("Delete must be behind the selected device's ellipsis.");
+    TrayWin32.Click("More device actions");
+    TrayWin32.Click("Delete device");
+    if (!TrayWin32.HasText("Remove Same name?") || !TrayWin32.ButtonFocused("Cancel"))
+        throw new Exception("Delete confirmation must name its target and focus Cancel.");
+    nint confirm = TrayWin32.ButtonHandle("Delete device");
+    switch (outcome)
+    {
+        case "Enter": if (!TrayWin32.Press(window, 0x0d)) throw new Exception("Enter must activate Cancel"); break;
+        case "Escape": if (!TrayWin32.Press(window, 0x1b)) throw new Exception("Escape must cancel confirmation"); break;
+        case "Close":
+            TrayWin32.Close();
+            window.Show(new TrayWin32.Point(), 0);
+            Dispatch();
+            break;
+        case "Dispose":
+            window.Dispose();
+            window.Show(new TrayWin32.Point(), 0);
+            if (TrayWin32.Window != 0 || manager.RemovedDevices.Count != 0)
+                throw new Exception("Disposal must discard confirmation and prevent reopening a retired window.");
+            continue;
+        case "Delete":
+            TrayWin32.Invoke(confirm);
+            Dispatch(); // Worker result.
+            Dispatch(); // Read back the list.
+            if (!manager.RemovedDevices.SequenceEqual([selected]) || !manager.Devices.SequenceEqual([other]) ||
+                !TrayWin32.HasText("No device selected.") || !TrayWin32.ListFocused(201) || TrayWin32.HasText("was removed from this PC"))
+                throw new Exception("Delete must remove only the selected identity, clear its details and restore list focus without a success banner.");
+            continue;
+    }
+    TrayWin32.Invoke(confirm); // A retired confirmation cannot target either device.
+    if (manager.RemovedDevices.Count != 0 || !manager.Devices.SequenceEqual([other, selected]) ||
+        (outcome == "Close" ? !TrayWin32.HasText("No device selected.") : !TrayWin32.ButtonFocused("More device actions")))
+        throw new Exception($"{outcome} must discard confirmation and restore focus without removing any pairing.");
+}
+Console.WriteLine("Selected device deletion, default Cancel, Escape and close lifecycle passed.");
+foreach (bool wrongIdentity in new[] { false, true })
+{
+    var peer = new PairedDevice("Studio PC", true);
+    var manager = new PairingManager { Devices = [peer], RouteOwner = wrongIdentity ? new("Studio PC", true) : peer };
+    manager.Routes.Add(new(PairingMode.Lan, "192.168.1.50", 50453));
+    using var queue = new BlockingCollection<Action>();
+    using var window = new PairingWindow(manager, queue.Add, () => true);
+    void Dispatch()
+    {
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing route read callback");
+        next();
+    }
+    window.Show(new TrayWin32.Point(), 0);
+    Dispatch();
+    TrayWin32.Select(201, 0);
+    if (!wrongIdentity) TrayWin32.Click("Close device details");
+    Dispatch();
+    if (wrongIdentity ? !TrayWin32.Disabled("Add connection") || !TrayWin32.HasText("Couldn't read routes")
+        : !TrayWin32.HasText("No device selected.") || TrayWin32.HasText("Test connections"))
+        throw new Exception("Route loading must reject the wrong identity and retire results when details close.");
+}
+Console.WriteLine("Route identity and stale detail readback guards passed.");
+{
+    var legacy = new PairedDevice("Same name", false);
+    var current = new PairedDevice("Same name", false);
+    var manager = new PairingManager { Devices = [legacy, current], LegacyHostedPeer = legacy };
+    manager.Routes.Add(new(PairingMode.Lan, "192.168.1.41", 48555));
+    using var queue = new BlockingCollection<Action>();
+    using var window = new PairingWindow(manager, queue.Add, () => true);
+    void Dispatch()
+    {
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing legacy route callback");
+        next();
+    }
+    window.Show(new TrayWin32.Point(), 0);
+    Dispatch();
+    TrayWin32.Select(201, 0);
+    Dispatch();
+    if (!TrayWin32.Disabled("Add connection") || !TrayWin32.Disabled("Test connections") ||
+        !TrayWin32.HasText("pair again") || TrayWin32.Disabled("Open trusted listener"))
+        throw new Exception("An older hosted peer must explain why adding is unavailable but still allow listening.");
+    TrayWin32.Select(201, 1);
+    Dispatch();
+    if (TrayWin32.Disabled("Add connection") || TrayWin32.Disabled("Test connections") || TrayWin32.HasText("pair again"))
+        throw new Exception("The current same-name peer must retain its saved-route controls.");
+}
+Console.WriteLine("Legacy hosted add guidance and current peer route controls passed.");
+{
+    var peer = new PairedDevice("QR phone", false);
+    var manager = new PairingManager { Devices = [peer], RouteOwner = peer };
+    manager.Routes.Add(new(PairingMode.Lan, "192.168.1.41", 48555));
+    using var queue = new BlockingCollection<Action>();
+    using var window = new PairingWindow(manager, queue.Add, () => true);
+    void Dispatch()
+    {
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing per-peer route callback");
+        next();
+    }
+    window.Show(new TrayWin32.Point(), 0);
+    Dispatch();
+    TrayWin32.Select(201, 0);
+    if (!TrayWin32.HasText("Test connections")) throw new Exception("A hosted QR peer's verified routes must be shown in its details.");
+    Dispatch();
+    if (TrayWin32.Disabled("Test connections")) throw new Exception("Saved hosted route is not testable.");
+}
 foreach (bool host in new[] { true, false })
 {
     var manager = new PairingManager { Devices = [new("Studio PC", !host)] };
     var lan = new PairingEndpoint(PairingMode.Lan, "fixture", "LAN", new(IPAddress.Parse("192.168.1.100"), 24, 1));
+    var ethernet = new PairingEndpoint(PairingMode.Lan, "ethernet", "Ethernet", new(IPAddress.Parse("192.168.2.100"), 24, 2));
+    var tail = new PairingEndpoint(PairingMode.Tailscale, "tail", "Tailscale", new(IPAddress.Parse("100.123.7.2"), 32, 9));
     using var queue = new BlockingCollection<Action>();
-    using var window = new PairingWindow(manager, queue.Add, () => true, mode => mode == PairingMode.Lan ? [lan] : []);
+    using var window = new PairingWindow(manager, queue.Add, () => true, mode => mode == PairingMode.Lan ? [lan, ethernet] : [tail]);
     void Dispatch()
     {
         if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing trusted UI callback");
@@ -21,9 +166,11 @@ foreach (bool host in new[] { true, false })
     }
     window.Show(new TrayWin32.Point(), 0);
     Dispatch();
+    TrayWin32.Select(201, 0);
+    Dispatch(); // Read the selected device's routes before starting an action.
     if (host)
     {
-        TrayWin32.Click("Trusted listener");
+        TrayWin32.Click("Open trusted listener");
         TrayWin32.Click("Manual LAN");
         Dispatch();
         TrayWin32.EnterText(204, "50453");
@@ -40,24 +187,36 @@ foreach (bool host in new[] { true, false })
     }
     else
     {
-        TrayWin32.Click("Saved connections");
-        Dispatch();
-        if (!TrayWin32.HasText("Studio PC") || !TrayWin32.Disabled("Test connections"))
+        if (!TrayWin32.HasText("Studio PC") || !TrayWin32.Disabled("Test connections") || TrayWin32.HasText("Pair a device"))
             throw new Exception("No routes on joined coordinator yet");
         TrayWin32.Click("Add connection");
+        if (!TrayWin32.HasText("Manual LAN") || !TrayWin32.HasText("Tailscale"))
+            throw new Exception("Adding a route must require an explicit transport choice.");
+        TrayWin32.Click("Tailscale");
+        Dispatch();
+        TrayWin32.EnterText(203, "storage-peer.example.test");
+        TrayWin32.Click("Verify and save");
+        if (manager.RouteRequest is not null || !TrayWin32.HasText("Tailscale connections do not resolve hostnames."))
+            throw new Exception("A name entered in Tailscale mode must be rejected without starting a check.");
+        TrayWin32.Click("Back");
         TrayWin32.Click("Manual LAN");
         Dispatch();
-        TrayWin32.EnterText(203, "storage://192.168.1.50:50453");
+        TrayWin32.Select(202, 1);
+        TrayWin32.EnterText(203, "storage://storage-peer.example.test:50453");
         TrayWin32.Click("Verify and save");
         Dispatch();
         Dispatch();
-        if (manager.Routes.Single() != new ConnectionRoute(PairingMode.Lan, "192.168.1.50", 50453) || manager.Requested is not null)
-            throw new Exception("Adding a route must verify the entered endpoint, not enroll again");
+        Dispatch();
+        if (manager.RouteRequest != (manager.Devices.Single(), ethernet) ||
+            manager.Routes.Single() != new ConnectionRoute(PairingMode.Lan, "storage-peer.example.test", 50453) || manager.Requested is not null)
+            throw new Exception("Adding a route must verify the hostname on the selected adapter for the selected identity, not enroll again.");
         TrayWin32.Click("Test connections");
         Dispatch();
         Dispatch();
-        if (!TrayWin32.HasText("Check succeeded over LAN")) throw new Exception("Successful route was not reported");
+        Dispatch();
+        if (!TrayWin32.HasText("Verified storage-peer.example.test:50453")) throw new Exception("Successful route was not reported");
         TrayWin32.Click("Remove route");
+        Dispatch();
         Dispatch();
         Dispatch();
         if (manager.Routes.Count != 0 || !TrayWin32.Disabled("Test connections")) throw new Exception("Remove must refresh saved routes");
@@ -80,7 +239,9 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
     }
     window.Show(new TrayWin32.Point(), 0);
     Dispatch();
-    TrayWin32.Click("Trusted listener");
+    TrayWin32.Select(201, 0);
+    Dispatch(); // Read the selected device's routes before opening the listener picker.
+    TrayWin32.Click("Open trusted listener");
     TrayWin32.Click("LAN and Tailscale");
     Dispatch();
     if (outcome == "missing adapter")
@@ -130,6 +291,7 @@ foreach (bool host in new[] { false, true })
     }
     window.Show(new TrayWin32.Point(), 0);
     Dispatch();
+    if (host) TrayWin32.Click("Pair a device");
     TrayWin32.Click(host ? "Add device" : "Join a network");
     if (!TrayWin32.HasText("Tailscale") || TrayWin32.HasText("Looking for nearby devices"))
         throw new Exception("Mode choice must offer explicit Tailscale without triggering discovery");
@@ -184,6 +346,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "Escape and
 
     Show();
     Dispatch(); // Initial device list.
+    TrayWin32.Click("Pair a device");
     TrayWin32.Click("Add device");
     TrayWin32.Click("Nearby LAN");
     Dispatch(); // Local addresses.
@@ -201,7 +364,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "Escape and
     if (TrayWin32.Window != 0)
     {
         Dispatch(); // Device list while the old pairing attempt is still pending.
-        Check(new[] { "Add device", "Add Android phone", "Join a network" }.All(TrayWin32.Disabled),
+        Check(!TrayWin32.HasText("Pair a device") && TrayWin32.Disabled("Join a network"),
             "new pairing must be blocked until the previous attempt completes");
     }
 
@@ -235,6 +398,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "Escape and
     }
     window.Show(new TrayWin32.Point(), 0);
     Dispatch();
+    TrayWin32.Click("Pair a device");
     TrayWin32.Click("Add device");
     TrayWin32.Click("Nearby LAN");
     Dispatch();

@@ -27,7 +27,11 @@ internal static class QrPairingTests
         byte[] proof = Scan(valid);
         byte[] wrongOfferProof = Scan(wrong);
         Check(!proof.SequenceEqual(wrongOfferProof), "Offers must have distinct random secrets");
+        using var versionTwo = new PairingQrOffer(address, hostIdentity, network, expires, clock);
+        using var badReady = new PairingQrOffer(address, hostIdentity, network, expires, clock);
         await Exchange(valid, proof, Result.Success);
+        await Exchange(versionTwo, Scan(versionTwo), Result.VersionTwo);
+        await Exchange(badReady, Scan(badReady), Result.BadReady);
         await FailBeforeHandshake(valid);
         await Exchange(wrong, proof, Result.WrongProof);
         await FailBeforeHandshake(wrong);
@@ -36,7 +40,7 @@ internal static class QrPairingTests
         clock.Now = expires.AddSeconds(-1);
         await Exchange(legacy, [], Result.LegacyAlpn);
         await Exchange(cancelled, Scan(cancelled), Result.Cancelled);
-        Console.WriteLine("PASS QR scan roundtrip, interoperable TLS frames, two approvals, wrong/expired proof, replay, ALPN isolation and cancellation");
+        Console.WriteLine("PASS QR scan roundtrip, v2 preference and route frames, v1 compatibility, two approvals, wrong/expired proof, replay, ALPN isolation and cancellation");
 
         byte[] Scan(PairingQrOffer offer)
         {
@@ -80,16 +84,19 @@ internal static class QrPairingTests
             var shown = new TaskCompletionSource<PairingChallenge>(TaskCreationOptions.RunContinuationsAsynchronously);
             var decide = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             PairedDevice? saved = null;
+            bool v2 = result is Result.VersionTwo or Result.BadReady;
+            bool approves = result == Result.Success || v2;
             var hosting = PairingProtocol.HostQrAsync(host, hostIdentity, "Host PC", offer,
-                result == Result.Success ? (prompt, token) => { shown.SetResult(prompt); return decide.Task.WaitAsync(token); } : UnexpectedPrompt,
-                result == Result.Success ? peer => saved = peer : UnexpectedSave, operation.Token);
+                approves ? (prompt, token) => { shown.SetResult(prompt); return decide.Task.WaitAsync(token); } : UnexpectedPrompt,
+                approves ? peer => saved = peer : UnexpectedSave, operation.Token);
             try
             {
                 await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
                 {
                     TargetHost = "storage-pairing",
                     EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                    ApplicationProtocols = [new SslApplicationProtocol(result == Result.LegacyAlpn ? "storage-pairing/1" : "storage-pairing-qr/1")],
+                    ApplicationProtocols = v2 ? [new("storage-pairing-qr/1"), new("storage-pairing-qr/2")] :
+                        [new(result == Result.LegacyAlpn ? "storage-pairing/1" : "storage-pairing-qr/1")],
                     ClientCertificates = [joinIdentity],
                     LocalCertificateSelectionCallback = (_, _, _, _, _) => joinIdentity,
                     AllowTlsResume = false,
@@ -98,7 +105,8 @@ internal static class QrPairingTests
             }
             catch (Exception ex) when (result == Result.LegacyAlpn && ex is AuthenticationException or IOException) { }
             if (result == Result.LegacyAlpn) { await ExpectRejected(hosting, ct); return; }
-            Check(tls.IsMutuallyAuthenticated && tls.NegotiatedApplicationProtocol == new SslApplicationProtocol("storage-pairing-qr/1"), "QR must use mutual TLS and its distinct ALPN");
+            Check(tls.IsMutuallyAuthenticated && tls.NegotiatedApplicationProtocol == new SslApplicationProtocol(v2 ? "storage-pairing-qr/2" : "storage-pairing-qr/1"),
+                "QR host must prefer its distinct v2 ALPN when both sides offer it");
             byte[] hostHello = await Read(tls, 1, ct);
             Check(new Guid(hostHello.AsSpan(0, 16), bigEndian: true) == network, "HostHello network differs from the scanned QR");
             byte[] joinHello = [0, .."Test Android"u8];
@@ -113,7 +121,7 @@ internal static class QrPairingTests
             }
             if (result == Result.ExpiredProof) clock.Now = expires;
             await Write(tls, 11, secret, ct);
-            if (result != Result.Success) { await ExpectRejected(hosting, ct); return; }
+            if (!approves) { await ExpectRejected(hosting, ct); return; }
 
             var transcript = SHA256.HashData([.."storage-pairing/1 transcript\0"u8,
                 ..Convert.FromHexString(Digest(hostIdentity)), ..Convert.FromHexString(Digest(joinIdentity)), ..hostHello, ..joinHello]);
@@ -134,7 +142,22 @@ internal static class QrPairingTests
             Check(saved == new PairedDevice("Test Android", Digest(joinIdentity), network, false), "Host must save the approved phone before acknowledging");
             Check(!hosting.IsCompleted, "Must wait for the phone save acknowledgement before reporting success");
             await Write(tls, 9, [], ct);
+            if (v2)
+            {
+                var ready = new byte[2];
+                await tls.ReadExactlyAsync(ready, ct);
+                Check(ready.SequenceEqual(new byte[] { 0x52, 0 }), "QR host Ready must follow JoinSaved");
+                await tls.WriteAsync(result == Result.BadReady ? new byte[] { 0x52, 3 } : new byte[] { 0x52, 0 }, ct);
+                if (result == Result.VersionTwo)
+                {
+                    var done = new byte[1];
+                    await tls.ReadExactlyAsync(done, ct);
+                    Check(done[0] == 0x44, "QR host Done must follow both Ready frames");
+                    await tls.WriteAsync(new byte[] { 0x44 }, ct);
+                }
+            }
             await hosting.WaitAsync(ct);
+            Check(saved is not null, "Malformed route setup after both trust saves must not fail enrollment");
         }
     }
 
@@ -165,7 +188,7 @@ internal static class QrPairingTests
     private static Task<bool> UnexpectedPrompt(PairingChallenge _, CancellationToken ct) => throw new InvalidOperationException("Invalid QR attempt prompted");
     private static void UnexpectedSave(PairedDevice _) => throw new InvalidOperationException("Invalid QR attempt saved trust");
     private static void Check(bool condition, string message) { if (!condition) throw new InvalidOperationException(message); }
-    private enum Result { Success, WrongProof, ExpiredProof, LegacyAlpn, Cancelled }
+    private enum Result { Success, VersionTwo, BadReady, WrongProof, ExpiredProof, LegacyAlpn, Cancelled }
 
     private sealed class TestClock : TimeProvider
     {

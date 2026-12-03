@@ -54,6 +54,11 @@ internal object PairingWire {
     const val MAX_HOST_HELLO = 145
     const val MANUAL_ALPN = "storage-pairing/1"
     const val QR_ALPN = "storage-pairing-qr/1"
+    private const val MANUAL_ALPN_V2 = "storage-pairing/2"
+    private const val QR_ALPN_V2 = "storage-pairing-qr/2"
+
+    fun protocols(qr: Boolean): Array<String> =
+        if (qr) arrayOf(QR_ALPN_V2, QR_ALPN) else arrayOf(MANUAL_ALPN_V2, MANUAL_ALPN)
     private const val MAX_NAME_BYTES = 128
 
     private fun domain(label: String) = "$MANUAL_ALPN $label\u0000".toByteArray(Charsets.US_ASCII)

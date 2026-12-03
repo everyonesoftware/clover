@@ -1,6 +1,7 @@
 package com.everyonesoftware.storage.service.pairing
 
 import java.net.InetAddress
+import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -46,6 +47,107 @@ class TrustedConnectionTlsTest {
 
     @Test fun unenrolledClientCertificateStopsFallback() = withCoordinator(false, reply, expectRequest = false) { port ->
         rejectsWithoutFallback { probe(port, host.pin) }
+    }
+
+    @Test fun androidResponderReturnsExactReplyAndEofWithBothTlsVersions() {
+        for (version in listOf("TLSv1.2", "TLSv1.3")) {
+            withAndroidResponder { port ->
+                androidResponderClient(port, host, TrustedConnection.ALPN, version) { tls ->
+                    tls.outputStream.write(reply)
+                    assertArrayEquals(reply, tls.inputStream.readNBytes(17))
+                    assertEquals(-1, tls.inputStream.read())
+                }
+            }
+        }
+    }
+
+    @Test fun androidResponderNeverRepliesToWrongNetworkOrRetiredTrust() {
+        val checked = java.util.concurrent.atomic.AtomicInteger()
+        val authorization: (() -> Unit) -> Unit = { checked.incrementAndGet(); throw ConnectionRejected() }
+        withAndroidResponder(authorization, succeeds = false) { port ->
+            androidResponderClient(port, host, TrustedConnection.ALPN, "TLSv1.2") { tls ->
+                tls.outputStream.write(reply.copyOf().also { it[16] = 0 })
+                assertEquals(-1, tls.inputStream.read())
+            }
+        }
+        assertEquals(0, checked.get())
+        withAndroidResponder(authorization, succeeds = false) { port ->
+            androidResponderClient(port, host, TrustedConnection.ALPN, "TLSv1.2") { tls ->
+                tls.outputStream.write(reply)
+                assertEquals(-1, tls.inputStream.read())
+            }
+        }
+        assertEquals(1, checked.get())
+    }
+
+    @Test fun androidResponderRejectsWrongCertificateAndEnrollmentAlpn() {
+        for ((identity, protocol) in listOf(client to TrustedConnection.ALPN, host to PairingWire.QR_ALPN)) {
+            withAndroidResponder(succeeds = false) { port ->
+                assertThrows(IOException::class.java) {
+                    androidResponderClient(port, identity, protocol, "TLSv1.2") { error("Unauthenticated handshake accepted") }
+                }
+            }
+        }
+    }
+
+    @Test fun enrollmentOffersOnlySelectedModeAndNegotiatesV2OrMatchingV1OnOneConnection() {
+        for (qr in listOf(false, true)) {
+            val stem = if (qr) "storage-pairing-qr/" else "storage-pairing/"
+            for (hostProtocols in listOf(arrayOf(stem + "2", stem + "1"), arrayOf(stem + "1"))) {
+                val ssl = SSLContext.getInstance("TLS").apply { init(arrayOf(host.manager), null, null) }
+                (ssl.serverSocketFactory.createServerSocket(0, 1, loopback) as SSLServerSocket).use { server ->
+                    server.soTimeout = 3_000
+                    val hostTask = FutureTask {
+                        (server.accept() as SSLSocket).use { tls ->
+                            tls.soTimeout = 3_000
+                            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = hostProtocols }
+                            tls.handshakeApplicationProtocolSelector = java.util.function.BiFunction { _, offered ->
+                                assertEquals(listOf(stem + "2", stem + "1"), offered)
+                                hostProtocols.firstOrNull { it in offered }
+                            }
+                            tls.startHandshake()
+                            assertEquals(hostProtocols.first(), tls.applicationProtocol)
+                        }
+                    }
+                    Thread(hostTask).apply { isDaemon = true; start() }
+                    val join = SSLContext.getInstance("TLS").apply { init(null, arrayOf(PairingCandidate(host.pin.unhex())), null) }
+                    (join.socketFactory.createSocket(loopback, server.localPort) as SSLSocket).use { tls ->
+                        tls.soTimeout = 3_000
+                        tls.sslParameters = tls.sslParameters.apply { applicationProtocols = PairingWire.protocols(qr) }
+                        tls.startHandshake()
+                        assertEquals(hostProtocols.first(), tls.applicationProtocol)
+                    }
+                    hostTask.get(4, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
+    private fun withAndroidResponder(authorize: (() -> Unit) -> Unit = { it() }, succeeds: Boolean = true, action: (Int) -> Unit) {
+        val responder = TrustedConnection.Responder(client.manager, client.certificate, PairingPeer("PC", host.pin, network))
+        ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 3_000
+            val task = FutureTask {
+                server.accept().use { socket ->
+                    if (succeeds) responder.respond(socket, authorize)
+                    else assertThrows(IOException::class.java) { responder.respond(socket, authorize) }
+                }
+            }
+            Thread(task).apply { isDaemon = true; start() }
+            try { action(server.localPort) } finally { task.get(4, TimeUnit.SECONDS) }
+        }
+    }
+
+    private fun androidResponderClient(port: Int, identity: Identity, alpn: String, version: String, action: (SSLSocket) -> Unit) {
+        val ssl = SSLContext.getInstance("TLS").apply { init(arrayOf(identity.manager), arrayOf(PairingCandidate(client.pin.unhex())), null) }
+        (ssl.socketFactory.createSocket(loopback, port) as SSLSocket).use { tls ->
+            tls.soTimeout = 3_000
+            tls.enabledProtocols = arrayOf(version)
+            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+            tls.startHandshake()
+            assertEquals(alpn, tls.applicationProtocol)
+            action(tls)
+        }
     }
 
     @Test fun fallbackAfterARealPreCertificateHandshakeTimeout() {

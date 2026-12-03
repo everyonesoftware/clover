@@ -4,9 +4,9 @@ Scope: Windows coordinator, Windows or Android 10+ joiner. This contract enrolls
 
 ## Entry paths
 
-- **Windows → Windows, LAN**: the host chooses **Add device**. A joiner can select a nearby host or type its local endpoint. UDP discovery is a hint and is available only with the default TCP port 48553. Use the original `storage-pairing/1` TLS ALPN.
+- **Windows → Windows, LAN**: the host chooses **Add device**. A joiner can select a nearby host or type its local endpoint. UDP discovery is a hint and is available only with the default TCP port 48553. Use the manual ALPN family.
 - **Windows → Android, scan**: the host chooses **Add Android phone**. The phone scans in Storage Service. A QR-only offer is not advertised over UDP, and it never accepts the manual-pairing ALPN.
-- **Windows → Android, manual LAN**: the host chooses **Add device**. The phone types the local endpoint. Use the original manual ALPN and the same comparison/approval screens. Unsuccessful QR parsing, authentication, or negotiation must not retry via the manual mode.
+- **Windows → Android, manual LAN**: the host chooses **Add device**. The phone types the local endpoint. Use the manual ALPN family and the same comparison/approval screens. Unsuccessful QR parsing, authentication, or negotiation must not retry via the manual mode.
 - **Windows → Windows or Android, Tailscale**: both sides explicitly select **Tailscale** for manual enrollment. The host listens on the selected Tailscale interface address, not all interfaces. The joiner enters the host's Tailscale IPv4 address. No LAN discovery, QR offer, or fallback to a LAN connection applies. Tailscale must already be connected and permit the joiner to reach the selected TCP port.
 
 ### Manual endpoints and network scope
@@ -14,7 +14,13 @@ Scope: Windows coordinator, Windows or Android 10+ joiner. This contract enrolls
 - Manual entry accepts a hostname or canonical IPv4 address, with an optional port (`host:48553`), or a Storage endpoint URL (`storage://host:48553`). A port can also be supplied separately and must agree if given in both places. Use TCP 48553 if omitted; explicit ports are decimal 1–65535. An endpoint is not a website: no HTTP(S), user info, paths, query, or fragment. IPv6 and arbitrary public Internet endpoints are outside this slice.
 - LAN requires a directly attached private or link-local IPv4 subnet on the selected connection. Tailscale requires a suitable local Tailscale connection and device IPv4 addresses in `100.64.0.0/10` excluding Tailscale's reserved services and ranges. An address in that block alone does not establish the route or authorize a device. Neither a hostname match, VPN reachability, nor a transport choice replaces the authenticated exchange and both user approvals.
 - Windows checks the selected Tailscale adapter. Android checks the active VPN source and tunnel route, not the VPN app's identity. Both accept only eligible canonical IPv4 literals in Tailscale mode, including in Storage endpoint URLs. Neither platform calls the system resolver for Tailscale pairing or trusted connection checks. LAN hostname entry is unchanged.
-- The manual endpoint and transport choice do not change framing or ALPN and do not add paths for catalog sync, file transfer, or application IPC.
+- The manual endpoint and transport choice do not change framing or the ALPN family and do not add paths for catalog sync, file transfer, or application IPC.
+
+### ALPN negotiation
+
+- Manual enrollment (including Windows nearby discovery): prefer `storage-pairing/2`, with `storage-pairing/1` as the legacy fallback.
+- QR enrollment: prefer `storage-pairing-qr/2`, with `storage-pairing-qr/1` as the legacy fallback.
+- Each side offers only the two versions for the selected entry path, in descending order. TLS negotiates the common version in that handshake; fallback does not mean a second connection, retry after a failed check, or switching between QR and manual. The discovery and QR payload versions, enrollment frames, proof and confirmation transcript are unchanged under v2. V1 ends at enrollment without automatic route setup.
 
 ## QR offer
 
@@ -28,7 +34,7 @@ The QR carries exactly the ASCII string `storage-pair-v1:<ipv4>:<fingerprint>:<n
 | expiry | Expiry expressed in decimal Unix seconds; at most the short enrollment window |
 | secret | 32 random bytes, 64 uppercase hexadecimal digits |
 
-Only `storage-pairing-qr/1` applies. Android verifies the enrolled candidate's certificate fingerprint during TLS, before sending the secret, and compares the coordinator UUID with HostHello. The host accepts at most one connection for the explicit offer. It closes the offer on cancellation, expiry, use or interrupted attempt. QR payloads and secrets must not be placed in logs, Binder outputs, saved instance state, screenshots used as evidence, or durable preferences. If the devices are on different networks or inbound pairing is blocked, a correct QR code does not provide reachability.
+Only the QR ALPN family applies. Android verifies the candidate's certificate fingerprint during TLS, before sending the secret, and compares the coordinator UUID with HostHello. The host accepts at most one connection for the explicit offer. It closes the offer on cancellation, expiry, use or interrupted attempt. QR payloads and secrets must not be placed in logs, Binder outputs, saved instance state, screenshots used as evidence, or durable preferences. If the devices are on different networks or inbound pairing is blocked, a correct QR code does not provide reachability.
 
 ## Encrypted exchange
 
@@ -36,8 +42,14 @@ The authoritative manual wire implementation is `apps/windows/Storage.Service/Pa
 
 Both service UIs identify the peer and require an explicit positive decision after the person compares the codes. A mismatch or cancellation before both decisions must not enroll either device. The devices save independently, with the host acknowledging its save before the joiner saves. A lost completion acknowledgment after one save can leave one-sided state; surface that as unconfirmed, not a successful completion or a guaranteed rollback. Compare both device lists before retrying the same pairing. Do not auto-replay an uncertain enrollment.
 
+## After enrollment
+
+Only v2 can start automatic route setup, after the joiner's `JoinSaved` acknowledgment. See [trusted connections](device-connections.md) for the separate check protocol and the v2 Ready/Done exchange. Completing Ready/Done with zero verified routes is not the same as an incomplete exchange. Neither result revokes trust or grants application access.
+
+Android's automatic LAN probe uses a verified on-link Wi-Fi/Ethernet Network and source address; it omits a route it cannot verify. Its automatic inbound LAN listener is temporary and closes after the exchange or on abort. To let Windows check a phone later, explicitly open **Open LAN listener** for the already paired coordinator in Android Storage Service and enter that PC's LAN IPv4 address. The check-only listener exposes the phone's verified LAN IPv4 on TCP 48555 for up to 60 seconds while the screen stays open; it closes on cancellation, expiry, or loss of the path or enrollment. If Android cannot enforce the exact address and ingress interface binding, no listener is offered. This action is not enrollment and does not modify trust or save a route on the phone. Windows can add the displayed endpoint using a trusted check against the phone's existing enrolled identity.
+
 ## Acceptance
 
-- Run old Windows/manual cases unchanged, plus valid and wrong/expired QR proof tests and Android pin/network mismatch tests. Verify no trust is saved merely on scanning or on one approval.
+- Run old Windows/manual cases unchanged, plus valid and wrong/expired QR proof tests and Android pin/network mismatch tests. Check that v2 is preferred and that matching v1-only peers still enroll without Ready/Done. Verify no trust is saved merely on scanning or on one approval.
 - Open the actual service screens. Exercise the QR path and manual fallback, deny camera permission, cancel/mismatch, and verify the paired-device record survives restart. Keep a C# loopback-host/Android emulator result distinct from an installed Windows host and physical-camera acceptance.
 - With a Windows coordinator and a Windows or Android joiner on different physical networks, exercise Tailscale IPv4 with default and custom ports, disconnected VPN, denied reachability, and the wrong network selection. Verify both reject MagicDNS without a lookup. Check both device lists after restart; keep simulated network evidence distinct from installed two-device tailnet acceptance.

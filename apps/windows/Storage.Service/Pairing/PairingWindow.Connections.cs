@@ -6,20 +6,20 @@ namespace Storage.Service.Pairing;
 internal sealed partial class PairingWindow
 {
     private const int ConnectionLanList = 205, ConnectionTailscaleList = 206;
-    private bool hostingConnections;
+    private PairedDevice? connectionPeer;
 
     private static string ModeLabel(PairingMode mode) => mode == PairingMode.Lan ? "LAN" : "Tailscale";
 
     private void ShowConnectionModes(bool host)
     {
-        if (attempt is not null || !running()) return;
+        if (attempt is not null || !running() || connectionPeer is null) return;
         Page(host ? "Trusted listener" : "Add connection", host
             ? "Open a temporary listener for already paired devices. No new device can enroll here."
-            : "Choose the route the coordinator opened. The endpoint is saved only after a trusted check succeeds.");
+            : "Open a temporary trusted listener on the other device first. Choose the same connection type here.");
         Button("Manual LAN", 24, 125, 124, () => ShowManual(host, PairingMode.Lan, trusted: true));
         Button("Tailscale", 160, 125, 124, () => ShowManual(host, PairingMode.Tailscale, trusted: true));
         if (host) Button("LAN and Tailscale", 296, 125, 162, ShowDualListener);
-        Button("Back", 24, 370, 100, () => { if (host) ShowDevices(); else ShowSavedConnections(); });
+        Button("Back", 24, 370, 100, () => ShowConnectionDevice());
         FocusFirstButton();
     }
 
@@ -81,75 +81,19 @@ internal sealed partial class PairingWindow
         StartConnectionOperation(endpoints.Count == 2 ? "Only previously paired devices can check these endpoints."
             : "Only previously paired devices can check this endpoint.", async (ct, ready) =>
         {
-            await pairing.HostConnectionsAsync(endpoints, port, ready, ct).ConfigureAwait(false);
+            var peer = connectionPeer ?? throw new IOException("No paired device selected.");
+            await pairing.HostConnectionsAsync(peer, endpoints, port, ready, ct).ConfigureAwait(false);
             return endpoints.Count == 2 ? "Trusted listeners closed." : "Trusted listener closed.";
         }, endpoints, port);
 
-    private void ShowSavedConnections(string? notice = null)
-    {
-        Page("Saved connections", "Check reachability to your paired coordinator. A successful check is not ongoing online status.");
-        nint coordinator = Label("Reading saved connections…", 120, 29);
-        nint list = ListBox(155, 107, NearbyList);
-        nint status = Label(notice ?? "", 280, 82);
-        var routes = new List<ConnectionRoute>();
-        nint add = Button("Add connection", 24, 370, 132, () => ShowConnectionModes(host: false));
-        nint test = Button("Test connections", 166, 370, 132, () => StartConnectionOperation("Checking saved connections…", async (ct, _) =>
-        {
-            var success = await pairing.TestRoutesAsync(ct).ConfigureAwait(false);
-            return $"Check succeeded over {ModeLabel(success.Mode)} ({success.Host}:{success.Port}).";
-        }));
-        nint remove = Button("Remove route", 308, 370, 116, () =>
-        {
-            int selected = (int)SendMessage(list, 0x0188, 0, 0);
-            if (selected < 0 || selected >= routes.Count) return;
-            var route = routes[selected];
-            StartConnectionOperation("Removing the selected route…", async (ct, _) =>
-            {
-                await pairing.RemoveRouteAsync(route, ct).ConfigureAwait(false);
-                return $"Removed the {ModeLabel(route.Mode)} route. Device trust was not changed.";
-            });
-        });
-        foreach (var button in new[] { add, test, remove }) EnableWindow(button, false);
-        Focus(Button("Back", 434, 370, 60, () => ShowDevices()));
-        _ = LoadConnectionsAsync(generation, coordinator, list, status, add, test, remove, routes, notice);
-    }
-
-    private async Task LoadConnectionsAsync(int page, nint coordinator, nint list, nint status, nint add, nint test, nint remove,
-        List<ConnectionRoute> displayed, string? notice)
-    {
-        try
-        {
-            var saved = await Task.Run(pairing.ListRoutes).ConfigureAwait(false);
-            post(() =>
-            {
-                if (!Current(page)) return;
-                SetWindowText(coordinator, $"Coordinator: {saved.Coordinator.Name}");
-                foreach (var route in saved.Routes.OrderBy(route => route.Mode))
-                    if (SendText(list, 0x0180, 0, $"{ModeLabel(route.Mode)} · {route.Host}:{route.Port}") >= 0) displayed.Add(route);
-                EnableWindow(add, true);
-                EnableWindow(test, displayed.Count > 0);
-                EnableWindow(remove, displayed.Count > 0);
-                if (displayed.Count > 0) SendMessage(list, 0x0186, 0, 0);
-                SetWindowText(status, notice ?? (displayed.Count == 0 ? "No routes saved. Add a connection to get started."
-                    : "Testing prefers LAN. Tailscale is tried only after a transport failure. Adding the same type replaces it after verification."));
-            });
-        }
-        catch
-        {
-            post(() =>
-            {
-                if (!Current(page)) return;
-                SetWindowText(coordinator, "Saved connections unavailable");
-                SetWindowText(status, "Couldn't read saved connections for your paired coordinator. No trust was changed.");
-            });
-        }
-    }
+    private void ShowConnectionDevice(string? notice = null) => ShowDevices(notice, connectionPeer);
 
     private void StartConnectionOperation(string progress, Func<CancellationToken, Action, Task<string>> run,
         IReadOnlyList<PairingEndpoint>? host = null, int port = 0)
     {
         if (attempt is not null || !running()) return;
-        Page(host is null ? "Saved connections" : "Trusted listener", progress);
+        Page(host is null ? "Checking routes" : "Trusted listener", progress);
+        var peer = connectionPeer;
         nint status = 0;
         bool dual = host?.Count == 2;
         if (host is not null)
@@ -169,11 +113,11 @@ internal sealed partial class PairingWindow
             if (status != 0) SetWindowText(status, dual ? "Closing both listeners…" : "Closing listener…");
         });
         Focus(close);
-        _ = CompleteConnectionOperationAsync(generation, operation, status, run, host is not null, dual);
+        _ = CompleteConnectionOperationAsync(generation, operation, status, run, host is not null, dual, peer);
     }
 
     private async Task CompleteConnectionOperationAsync(int page, CancellationTokenSource operation, nint status,
-        Func<CancellationToken, Action, Task<string>> run, bool host, bool dual)
+        Func<CancellationToken, Action, Task<string>> run, bool host, bool dual, PairedDevice? peer)
     {
         string notice;
         try
@@ -206,8 +150,7 @@ internal sealed partial class PairingWindow
             attempt = null;
             operation.Dispose();
             if (hwnd == 0 || !running()) return;
-            if (Current(page) && !host) ShowSavedConnections(notice);
-            else ShowDevices(notice);
+            ShowDevices(notice, Current(page) ? peer : null);
         });
     }
 }

@@ -24,7 +24,8 @@ internal object JoinExchange {
     /** Streams are usable here only after the outer transport verifies mutual TLS and ALPN. */
     fun run(input: InputStream, output: OutputStream, hostPin: ByteArray, localPin: ByteArray,
         localName: String, offer: PairingOffer?, expectedNetwork: PairingPeer?, cancellation: PairingCancellation,
-        confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> Unit): PairingPeer {
+        confirm: (PairingChallenge) -> Boolean, afterSaved: ((PairingPeer) -> Unit)? = null,
+        save: (PairingPeer) -> Unit): PairingPeer {
         with(PairingWire) {
             cancellation.check()
             if (MessageDigest.isEqual(hostPin, localPin)) throw IOException("Cannot pair a device with itself.")
@@ -56,6 +57,10 @@ internal object JoinExchange {
             val peer = PairingPeer(name, hostPin.hex(), network)
             approve(input, output, PairingChallenge(name, code(transcript, hostNonce, nonce)), peer,
                 cancellation, confirm, save)
+            // JoinSaved is already on the wire; an optional route failure cannot undo trust.
+            try { afterSaved?.invoke(peer) }
+            catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+            catch (_: Exception) { }
             return peer
         }
     }
@@ -86,6 +91,7 @@ internal object JoinExchange {
                 save(peer)
                 cancellation.check()
                 PairingWire.write(output, PairingWire.JOIN_SAVED)
+                cancellation.markEnrollmentConfirmed()
             } catch (e: PairingDeclined) {
                 throw e
             } catch (e: IOException) {
@@ -118,6 +124,9 @@ internal class PairingWork<T>(name: String, executor: Executor? = null, action: 
 
 // Single-use capability. Close the raw socket (not SSLSocket) to interrupt even a blocked handshake.
 internal class PairingCancellation {
+    @Volatile var confirmedEnrollment = false
+        private set
+    fun markEnrollmentConfirmed() { confirmedEnrollment = true }
     private val socket = AtomicReference<Socket?>()
     private val activeChild = AtomicReference<PairingCancellation?>()
     private val started = AtomicBoolean()
@@ -160,6 +169,12 @@ internal class PairingCancellation {
         get(CompletableFuture.anyOf(future, stopped))
         check()
         return get(future)
+    }
+
+    fun awaitUntil(future: CompletableFuture<*>, remainingMs: Long) {
+        try { CompletableFuture.anyOf(future, stopped).get(remainingMs.coerceAtLeast(0), TimeUnit.MILLISECONDS) }
+        catch (_: java.util.concurrent.TimeoutException) { }
+        check()
     }
 
     fun <T> withChild(work: (PairingCancellation) -> T): T {

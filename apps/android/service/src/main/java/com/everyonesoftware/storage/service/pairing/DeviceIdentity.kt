@@ -20,15 +20,17 @@ internal class DeviceIdentity private constructor(val certificate: X509Certifica
 
     // An empty/unrelated accepted-issuer list is normal for this enrollment protocol.
     // There is only one local TLS identity, selected for RSA client authentication.
-    fun keyManager(): X509KeyManager = object : X509KeyManager {
+    fun keyManager(serveChecks: Boolean = false): X509KeyManager = object : X509KeyManager {
         override fun getClientAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
             if (keyType == "RSA") arrayOf(alias) else null
         override fun chooseClientAlias(keyType: Array<out String>?, issuers: Array<out Principal>?, socket: Socket?): String? =
             if (keyType?.contains("RSA") == true) alias else null
         override fun getCertificateChain(name: String?): Array<X509Certificate>? = if (name == alias) arrayOf(certificate) else null
         override fun getPrivateKey(name: String?): PrivateKey? = if (name == alias) key else null
-        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? = null
-        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? = null
+        override fun getServerAliases(keyType: String?, issuers: Array<out Principal>?): Array<String>? =
+            if (serveChecks && keyType == "RSA") arrayOf(alias) else null
+        override fun chooseServerAlias(keyType: String?, issuers: Array<out Principal>?, socket: Socket?): String? =
+            if (serveChecks && keyType == "RSA") alias else null
     }
 
     companion object {

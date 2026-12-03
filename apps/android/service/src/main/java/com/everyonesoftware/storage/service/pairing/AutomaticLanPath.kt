@@ -1,0 +1,105 @@
+package com.everyonesoftware.storage.service.pairing
+
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import android.net.RouteInfo
+import android.os.Build
+import android.system.Os
+import androidx.annotation.RequiresApi
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.CompletableFuture
+
+internal fun <Scope : Any, T> withAutomaticLanPath(socket: Socket, selected: Scope,
+    readScope: () -> Scope?, bindNetwork: (Scope, Socket) -> Unit, cancellation: PairingCancellation,
+    verification: ConnectionVerification, exchange: (() -> Unit) -> T): T {
+    fun verifyPath() {
+        cancellation.check()
+        if (readScope() != selected) throw verification.interrupted()
+    }
+    verifyPath()
+    try { bindNetwork(selected, socket) }
+    catch (_: IOException) { cancellation.check(); throw verification.interrupted() }
+    catch (_: SecurityException) { cancellation.check(); throw verification.interrupted() }
+    verifyPath()
+    return exchange(::verifyPath).also { verifyPath() }
+}
+
+/** The same exact on-link proof is required for automatic egress and LAN listener ingress. */
+internal class AutomaticLanPath(private val connectivity: ConnectivityManager, private val vpn: PairingVpn) {
+    data class Scope(val network: Network, val device: String, val index: Int, val local: InetAddress, val prefix: Int,
+        val routes: Set<RouteInfo>)
+
+    @Suppress("DEPRECATION") // API 29: a non-default Wi-Fi/Ethernet network may be selected.
+    @RequiresApi(29)
+    fun select(remote: InetAddress): Scope? = try {
+        if (vpn.lanDestinationCaptured(remote)) null else connectivity.allNetworks.flatMap { network ->
+            val caps = connectivity.getNetworkCapabilities(network)
+            if (caps?.eligible() != true) emptyList() else {
+                connectivity.getLinkProperties(network)?.let { candidates(network, it, remote) }.orEmpty()
+            }
+        }.singleOrNull()
+    } catch (_: Exception) { null }
+
+    @RequiresApi(29)
+    fun <T> bind(remote: InetAddress, socket: Socket, cancellation: PairingCancellation,
+        verification: ConnectionVerification, exchange: (InetAddress, () -> Unit) -> T): T {
+        val selected = select(remote) ?: throw verification.interrupted()
+        val callbackReady = CompletableFuture<Unit>()
+        fun pathLost() = cancellation.networkLost(verification.interrupted())
+        val callback = object : ConnectivityManager.NetworkCallback() {
+            override fun onLost(network: Network) { if (network == selected.network) pathLost() }
+            override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
+                if (network == selected.network) {
+                    if (blocked) pathLost() else callbackReady.complete(Unit)
+                }
+            }
+            override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
+                if (network == selected.network && !capabilities.eligible()) pathLost()
+            }
+            override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
+                if (network == selected.network && (runCatching { candidates(network, link, remote).singleOrNull() }
+                        .getOrNull() != selected)) pathLost()
+            }
+        }
+        val request = NetworkRequest.Builder()
+            .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+            .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
+        try { connectivity.registerNetworkCallback(request, callback) }
+        catch (_: RuntimeException) { cancellation.check(); throw verification.interrupted() }
+        try {
+            // Wait for initial capabilities, link properties and blocked status before egress.
+            // If the selected network cannot be observed, the probe deadline omits the route.
+            cancellation.await(callbackReady)
+            return withAutomaticLanPath(socket, selected, { select(remote) }, { scope, raw -> scope.network.bindSocket(raw) },
+                cancellation, verification) { check -> exchange(selected.local, check) }
+        } finally {
+            connectivity.unregisterNetworkCallback(callback)
+        }
+    }
+
+    private fun NetworkCapabilities.eligible() = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&
+        !hasTransport(NetworkCapabilities.TRANSPORT_VPN) &&
+        (hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
+
+    @RequiresApi(29)
+    private fun candidates(network: Network, link: LinkProperties, remote: InetAddress): List<Scope> {
+        val device = link.interfaceName ?: return emptyList()
+        val index = Os.if_nametoindex(device)
+        if (index <= 0) return emptyList()
+        val matching = link.routes.filter { it.destination.contains(remote) }
+        val longest = matching.maxOfOrNull { it.destination.prefixLength } ?: return emptyList()
+        val best = matching.filter { it.destination.prefixLength == longest }.toSet()
+        if (best.any { it.`interface` != device || it.hasGateway() ||
+                (Build.VERSION.SDK_INT >= 33 && it.type != RouteInfo.RTN_UNICAST) }) return emptyList()
+        return link.linkAddresses.mapNotNull { address ->
+            if (longest < address.prefixLength || !PairingLan.contains(address.address, address.prefixLength, remote)) null
+            else Scope(network, device, index, address.address, address.prefixLength, best)
+        }
+    }
+}

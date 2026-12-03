@@ -42,6 +42,25 @@ class PairingExchangeTest {
         assertEquals(network, peer.networkId)
     }
 
+    @Test fun qrRouteSetupStartsOnlyAfterJoinSavedAndCannotUndoPairing() = connected { client, host ->
+        val durable = AtomicBoolean()
+        val entered = AtomicBoolean()
+        val peer = exchange(client, offer, confirm = { true }, save = { durable.set(true) }, afterSaved = {
+            assertTrue(durable.get())
+            assertEquals(0x52, client.getInputStream().read())
+            entered.set(true)
+            throw IOException("route setup failed")
+        }, host = {
+            introduce(host, expectsProof = true)
+            PairingWire.read(host.getInputStream(), PairingWire.JOIN_APPROVED)
+            PairingWire.write(host.getOutputStream(), PairingWire.HOST_SAVED)
+            PairingWire.read(host.getInputStream(), PairingWire.JOIN_SAVED)
+            host.getOutputStream().write(0x52)
+        })
+        assertTrue(entered.get())
+        assertEquals(network, peer.networkId)
+    }
+
     @Test fun rejectsWrongNetworkBeforeJoinHelloAndOfferProof() = connected { client, host ->
         val error = assertThrows(IOException::class.java) {
             exchange(client, PairingOffer(hostPin, UUID.randomUUID(), Long.MAX_VALUE, secret.copyOf()),
@@ -156,6 +175,21 @@ class PairingExchangeTest {
         assertThrows(IOException::class.java) { PairingTrustRecord.read(ByteArrayInputStream(encoded + 0.toByte()), joinPin) }
     }
 
+    @Test fun newTrustSnapshotRoundTripsGenerationWithoutChangingPeerAndReadsOldTrust() {
+        val peer = PairingPeer("Windows", hostPin.hex(), network)
+        val generation = UUID.randomUUID()
+        fun roundTrip(generation: UUID?): PairingEnrollment? {
+            val bytes = ByteArrayOutputStream().also { PairingTrustRecord.write(it, joinPin, peer, generation) }
+            return PairingTrustRecord.readEnrollment(ByteArrayInputStream(bytes.toByteArray()), joinPin)
+        }
+        assertEquals(PairingEnrollment(peer, joinPin.hex(), generation), roundTrip(generation))
+        assertEquals(PairingEnrollment(peer, joinPin.hex(), null), roundTrip(null))
+        assertNotEquals(roundTrip(generation), roundTrip(UUID.randomUUID()))
+        val retired = ByteArrayOutputStream().also { PairingTrustRecord.writeRetired(it, joinPin) }.toByteArray()
+        assertNull(PairingTrustRecord.readEnrollment(ByteArrayInputStream(retired), joinPin))
+        assertThrows(IOException::class.java) { PairingTrustRecord.readEnrollment(ByteArrayInputStream(retired), hostPin) }
+    }
+
     private fun introduce(host: Socket, expectsProof: Boolean = false) {
         val input = host.getInputStream()
         val output = host.getOutputStream()
@@ -172,13 +206,13 @@ class PairingExchangeTest {
 
     private fun exchange(client: Socket, offer: PairingOffer? = null, confirm: (PairingChallenge) -> Boolean,
         save: (PairingPeer) -> Unit, cancellation: PairingCancellation = PairingCancellation(),
-        known: PairingPeer? = null, host: () -> Unit): PairingPeer {
+        known: PairingPeer? = null, afterSaved: ((PairingPeer) -> Unit)? = null, host: () -> Unit): PairingPeer {
         val thread = FutureTask { host() }
         Thread(thread).apply { isDaemon = true; start() }
         try {
             return cancellation.run(client) {
                 JoinExchange.run(client.getInputStream(), client.getOutputStream(), hostPin, joinPin, "Android",
-                    offer, known, cancellation, confirm, save)
+                    offer, known, cancellation, confirm, afterSaved, save)
             }
         } finally {
             client.close()
