@@ -7,8 +7,8 @@ Choose your platform. Each platform keeps its newest verified manifest-backed pu
 
 | Platform | Version | Download | Status |
 | --- | --- | --- | --- |
-| Windows x64 | 0.1.39 | [Installer (.exe)](https://github.com/everyonesoftware/storage/releases/download/v0.1.39/StorageWindows-0.1.39-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/storage/releases/download/v0.1.39/StorageWindows-0.1.39-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
-| Android | 0.1.37 | [Service APK](https://github.com/everyonesoftware/storage/releases/download/v0.1.37/Storage-Service-0.1.37.apk) · [Browser APK](https://github.com/everyonesoftware/storage/releases/download/v0.1.37/Storage-Browser-0.1.37.apk) · [SHA-256](https://github.com/everyonesoftware/storage/releases/download/v0.1.37/Storage-android-SHA256SUMS) | Install Service first, then Browser. Signed with the Storage release key. |
+| Windows x64 | 0.1.41 | [Installer (.exe)](https://github.com/everyonesoftware/storage/releases/download/v0.1.41/StorageWindows-0.1.41-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/storage/releases/download/v0.1.41/StorageWindows-0.1.41-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
+| Android | 0.1.41 | [Service APK](https://github.com/everyonesoftware/storage/releases/download/v0.1.41/Storage-Service-0.1.41.apk) · [Browser APK](https://github.com/everyonesoftware/storage/releases/download/v0.1.41/Storage-Browser-0.1.41.apk) · [SHA-256](https://github.com/everyonesoftware/storage/releases/download/v0.1.41/Storage-android-SHA256SUMS) | Install Service first, then Browser. Signed with the Storage release key. |
 
 Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.
 <!-- current-downloads:end -->
