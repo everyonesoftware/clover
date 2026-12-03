@@ -1,26 +1,178 @@
-<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-              HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
-              VerticalScrollBarVisibility="Auto" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
-  <StackPanel Padding="16,12" Spacing="6">
-    <Grid ColumnSpacing="8">
-      <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*" />
-        <ColumnDefinition Width="Auto" />
-      </Grid.ColumnDefinitions>
-      <StackPanel>
-        <TextBlock Text="Storage Service" FontSize="18" FontWeight="SemiBold" />
-        <TextBlock x:Name="Status" Text="Stopped" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
-                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
-      </StackPanel>
-      <Button x:Name="Browse" Grid.Column="1" Content="Browse" VerticalAlignment="Top"
-              ToolTipService.ToolTip="Open Storage Browser" />
-    </Grid>
-    <Border Height="1" Margin="0,2" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
-    <Button x:Name="StartStop" Content="Start service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
-    <Button x:Name="Restart" Content="Restart service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
-    <Button x:Name="Devices" Content="Devices" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
-    <ToggleSwitch x:Name="Startup" Header="Launch on Startup" MinWidth="0" />
-    <Button x:Name="Quit" Content="Quit Storage Service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
-  </StackPanel>
-</ScrollViewer>
+<Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+      xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" RequestedTheme="Dark">
+  <Grid.Resources>
+    <ResourceDictionary>
+      <ResourceDictionary.ThemeDictionaries>
+        <ResourceDictionary x:Key="Default">
+          <SolidColorBrush x:Key="TrayBackground" Color="#202C35" />
+          <SolidColorBrush x:Key="TrayText" Color="#EAF3F8" />
+          <SolidColorBrush x:Key="TrayDivider" Color="#40505B" />
+          <SolidColorBrush x:Key="TrayRunning" Color="#9ECFB6" />
+          <SolidColorBrush x:Key="TrayError" Color="#EFB779" />
+          <SolidColorBrush x:Key="TrayTransition" Color="#B5CFE2" />
+          <SolidColorBrush x:Key="TrayStopped" Color="#A4B7C5" />
+
+          <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#34434E" />
+          <SolidColorBrush x:Key="SubtleButtonBackgroundPressed" Color="#40505B" />
+          <StaticResource x:Key="SubtleButtonForeground" ResourceKey="TrayText" />
+          <StaticResource x:Key="SubtleButtonForegroundPointerOver" ResourceKey="TrayText" />
+          <StaticResource x:Key="SubtleButtonForegroundPressed" ResourceKey="TrayText" />
+          <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="TrayStopped" />
+
+          <SolidColorBrush x:Key="AccentButtonBackground" Color="#2A4645" />
+          <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#365855" />
+          <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#2A4645" />
+          <SolidColorBrush x:Key="AccentButtonForeground" Color="#E0F7EE" />
+          <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="AccentButtonForeground" />
+          <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="AccentButtonForeground" />
+          <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#4F726A" />
+          <StaticResource x:Key="AccentButtonBorderBrushPointerOver" ResourceKey="AccentButtonBorderBrush" />
+
+          <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#A8DFC5" />
+          <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#BDEAD4" />
+          <SolidColorBrush x:Key="ToggleSwitchFillOnPressed" Color="#9ECFB6" />
+          <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="#183C31" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="ToggleSwitchKnobFillOn" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="ToggleSwitchKnobFillOn" />
+          <SolidColorBrush x:Key="ToggleSwitchFillOff" Color="#273744" />
+          <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="#8BA3B0" />
+          <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="#B2C6D0" />
+        </ResourceDictionary>
+        <ResourceDictionary x:Key="HighContrast">
+          <SolidColorBrush x:Key="TrayBackground" Color="{ThemeResource SystemColorWindowColor}" />
+          <SolidColorBrush x:Key="TrayText" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <SolidColorBrush x:Key="TrayDivider" Color="{ThemeResource SystemColorWindowTextColor}" />
+          <StaticResource x:Key="TrayRunning" ResourceKey="TrayText" />
+          <StaticResource x:Key="TrayError" ResourceKey="TrayText" />
+          <StaticResource x:Key="TrayTransition" ResourceKey="TrayText" />
+          <StaticResource x:Key="TrayStopped" ResourceKey="TrayText" />
+
+          <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
+          <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />
+          <SolidColorBrush x:Key="SubtleButtonForeground" Color="{ThemeResource SystemColorButtonTextColor}" />
+          <SolidColorBrush x:Key="SubtleButtonForegroundPointerOver" Color="{ThemeResource SystemColorHighlightTextColor}" />
+          <StaticResource x:Key="SubtleButtonForegroundPressed" ResourceKey="SubtleButtonForegroundPointerOver" />
+          <SolidColorBrush x:Key="SubtleButtonForegroundDisabled" Color="{ThemeResource SystemColorGrayTextColor}" />
+
+          <SolidColorBrush x:Key="AccentButtonBackground" Color="{ThemeResource SystemColorButtonFaceColor}" />
+          <StaticResource x:Key="AccentButtonBackgroundPointerOver" ResourceKey="SubtleButtonBackgroundPointerOver" />
+          <StaticResource x:Key="AccentButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />
+          <StaticResource x:Key="AccentButtonForeground" ResourceKey="SubtleButtonForeground" />
+          <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="SubtleButtonForegroundPointerOver" />
+          <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="SubtleButtonForegroundPointerOver" />
+          <StaticResource x:Key="AccentButtonBorderBrush" ResourceKey="SubtleButtonForeground" />
+          <StaticResource x:Key="AccentButtonBorderBrushPointerOver" ResourceKey="SubtleButtonForegroundPointerOver" />
+
+          <StaticResource x:Key="ToggleSwitchFillOn" ResourceKey="SubtleButtonBackgroundPointerOver" />
+          <StaticResource x:Key="ToggleSwitchFillOnPointerOver" ResourceKey="AccentButtonBackground" />
+          <StaticResource x:Key="ToggleSwitchFillOnPressed" ResourceKey="AccentButtonBackground" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOn" ResourceKey="SubtleButtonForegroundPointerOver" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="SubtleButtonForeground" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="SubtleButtonForeground" />
+          <StaticResource x:Key="ToggleSwitchFillOff" ResourceKey="AccentButtonBackground" />
+          <StaticResource x:Key="ToggleSwitchStrokeOff" ResourceKey="SubtleButtonForeground" />
+          <StaticResource x:Key="ToggleSwitchKnobFillOff" ResourceKey="SubtleButtonForeground" />
+        </ResourceDictionary>
+      </ResourceDictionary.ThemeDictionaries>
+      <Style x:Key="RunningStatus" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{ThemeResource TrayRunning}" />
+      </Style>
+      <Style x:Key="ErrorStatus" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{ThemeResource TrayError}" />
+      </Style>
+      <Style x:Key="TransitionStatus" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{ThemeResource TrayTransition}" />
+      </Style>
+      <Style x:Key="StoppedStatus" TargetType="TextBlock">
+        <Setter Property="Foreground" Value="{ThemeResource TrayStopped}" />
+      </Style>
+      <Style x:Key="TrayAction" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}">
+        <Setter Property="HorizontalAlignment" Value="Stretch" />
+        <Setter Property="HorizontalContentAlignment" Value="Left" />
+        <Setter Property="MinHeight" Value="36" />
+        <Setter Property="Padding" Value="12,4" />
+      </Style>
+      <Style TargetType="FontIcon">
+        <Setter Property="FontFamily" Value="Segoe MDL2 Assets" />
+        <Setter Property="FontSize" Value="16" />
+        <Setter Property="Width" Value="20" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+      </Style>
+    </ResourceDictionary>
+  </Grid.Resources>
+  <Border Background="{ThemeResource TrayBackground}" IsHitTestVisible="False" />
+  <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+    <StackPanel Padding="14,12" Spacing="6">
+      <Grid ColumnSpacing="8">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <Image Width="22" Height="22" Margin="3,0,0,0" Source="ms-appx:///Assets/Storage.ico"
+               IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
+        <StackPanel Grid.Column="1">
+          <TextBlock Text="Storage Service" FontWeight="SemiBold" TextWrapping="Wrap"
+                     Foreground="{ThemeResource TrayText}" />
+          <Grid ColumnSpacing="6">
+            <Grid.ColumnDefinitions>
+              <ColumnDefinition Width="Auto" />
+              <ColumnDefinition Width="*" />
+            </Grid.ColumnDefinitions>
+            <Ellipse Width="8" Height="8" Margin="0,5,0,0" VerticalAlignment="Top"
+                     Fill="{Binding Foreground, ElementName=Status}" IsHitTestVisible="False"
+                     AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock x:Name="Status" Text="Stopped" Grid.Column="1" TextWrapping="Wrap"
+                       Style="{StaticResource StoppedStatus}" AutomationProperties.LiveSetting="Polite" />
+          </Grid>
+        </StackPanel>
+        <Button x:Name="Browse" Grid.Column="2" AutomationProperties.Name="Browse"
+                ToolTipService.ToolTip="Open Storage Browser" Style="{StaticResource AccentButtonStyle}"
+                Padding="8,5" BorderThickness="1" CornerRadius="5" VerticalAlignment="Center">
+          <StackPanel Orientation="Horizontal" Spacing="5">
+            <FontIcon Glyph="&#xE838;" AutomationProperties.AccessibilityView="Raw" />
+            <TextBlock Text="Browse" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+      </Grid>
+      <Border Height="1" Margin="0,2" Background="{ThemeResource TrayDivider}" />
+      <Button x:Name="StartStop" Style="{StaticResource TrayAction}" AutomationProperties.Name="Start service">
+        <StackPanel Orientation="Horizontal" Spacing="10">
+          <FontIcon x:Name="StartStopGlyph" Glyph="&#xE768;" AutomationProperties.AccessibilityView="Raw" />
+          <TextBlock x:Name="StartStopLabel" Text="Start service" VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+      <Button x:Name="Restart" Style="{StaticResource TrayAction}" AutomationProperties.Name="Restart service">
+        <StackPanel Orientation="Horizontal" Spacing="10">
+          <FontIcon Glyph="&#xE72C;" AutomationProperties.AccessibilityView="Raw" />
+          <TextBlock Text="Restart service" VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+      <Button x:Name="Devices" Style="{StaticResource TrayAction}" AutomationProperties.Name="Devices">
+        <StackPanel Orientation="Horizontal" Spacing="10">
+          <FontIcon Glyph="&#xE772;" AutomationProperties.AccessibilityView="Raw" />
+          <TextBlock Text="Devices" VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+      <Grid Padding="12,0" ColumnSpacing="10" MinHeight="36">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="Auto" />
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
+        </Grid.ColumnDefinitions>
+        <FontIcon Glyph="&#xE898;" Foreground="{ThemeResource TrayText}" AutomationProperties.AccessibilityView="Raw" />
+        <TextBlock Grid.Column="1" Text="Launch on Startup" Foreground="{ThemeResource TrayText}"
+                   VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.AccessibilityView="Raw" />
+        <ToggleSwitch x:Name="Startup" Grid.Column="2" AutomationProperties.Name="Launch on Startup"
+                      MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
+      </Grid>
+      <Border Height="1" Margin="0,2" Background="{ThemeResource TrayDivider}" />
+      <Button x:Name="Quit" Style="{StaticResource TrayAction}" AutomationProperties.Name="Quit Storage Service">
+        <StackPanel Orientation="Horizontal" Spacing="10">
+          <FontIcon Glyph="&#xE7E8;" AutomationProperties.AccessibilityView="Raw" />
+          <TextBlock Text="Quit Storage Service" VerticalAlignment="Center" />
+        </StackPanel>
+      </Button>
+    </StackPanel>
+  </ScrollViewer>
+</Grid>

@@ -88,9 +88,46 @@ test('the regular Windows harness executes portable lifecycle and Browser activa
 test('header shortcut labels the Browse button without adding a helper row', () => {
   const xaml = read('apps/windows/Storage.Service/TrayPopup.xaml');
   assert.match(xaml, /Text="Storage Service"/);
-  assert.match(xaml, /<Button x:Name="Browse"[^>]+Content="Browse"[^>]+ToolTipService.ToolTip="Open Storage Browser"/);
+  assert.match(xaml, /<Button x:Name="Browse"[^>]+AutomationProperties.Name="Browse"[^>]+ToolTipService.ToolTip="Open Storage Browser"/);
   assert.match(xaml, /<TextBlock x:Name="Status" Text="Stopped"/);
   assert.doesNotMatch(xaml, /Text="Status"|x:Name="Error"/);
+});
+
+test('the tray restores its slate palette, command icons and group separators with native controls', () => {
+  const output = powershell(`
+    $ErrorActionPreference='Stop'
+    $dir='./apps/windows/Storage.Service'
+    [xml]$markup=Get-Content "$dir/TrayPopup.xaml" -Raw
+    $ns=[System.Xml.XmlNamespaceManager]::new($markup.NameTable)
+    $ns.AddNamespace('ui',$markup.DocumentElement.NamespaceURI)
+    $ns.AddNamespace('x','http://schemas.microsoft.com/winfx/2006/xaml')
+    function Require($path) {
+      if (-not $markup.SelectSingleNode($path,$ns)) { throw "Missing tray presentation: $path" }
+    }
+    Require '/ui:Grid[@RequestedTheme="Dark"]'
+    foreach ($brush in @{
+      TrayBackground='#202C35'; TrayDivider='#40505B'; TrayRunning='#9ECFB6'; TrayError='#EFB779';
+      TrayTransition='#B5CFE2'; TrayStopped='#A4B7C5'; AccentButtonBackground='#2A4645'; ToggleSwitchFillOn='#A8DFC5'
+    }.GetEnumerator()) {
+      Require "//ui:ResourceDictionary[@x:Key='Default']/ui:SolidColorBrush[@x:Key='$($brush.Key)' and @Color='$($brush.Value)']"
+    }
+    Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:SolidColorBrush[@x:Key="TrayBackground" and @Color="{ThemeResource SystemColorWindowColor}"]'
+    Require '//ui:Image[@Source="ms-appx:///Assets/Storage.ico"]'
+    Require '//ui:Ellipse[@Fill="{Binding Foreground, ElementName=Status}"]'
+    foreach ($button in 'Browse','StartStop','Restart','Devices','Quit') {
+      Require "//ui:Button[@x:Name='$button']//ui:FontIcon[@Glyph and @AutomationProperties.AccessibilityView='Raw']"
+    }
+    Require '//ui:ToggleSwitch[@x:Name="Startup" and @AutomationProperties.Name="Launch on Startup"]/parent::ui:Grid/ui:FontIcon'
+    Require '//ui:Border[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="StartStop"]'
+    Require '//ui:Border[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
+    Write-Output 'TRAY_APPEARANCE_PARSED'
+  `);
+  assert.match(output, /TRAY_APPEARANCE_PARSED/);
+  const native = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
+  assert.match(native, /view\.StartStopGlyph\.Glyph = running \? "\\uE71A" : "\\uE768"/);
+  assert.match(native, /view\.StartStopLabel\.Text = running \? "Stop service" : "Start service"/);
+  assert.match(native, /AutomationProperties\.SetName\(view\.StartStop, view\.StartStopLabel\.Text\)/);
+  assert.doesNotMatch(native, /view\.StartStop\.Content\s*=/);
 });
 
 test('OS session shutdown drains within its handler rather than posting an asynchronous quit', () => {

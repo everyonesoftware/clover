@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
@@ -83,6 +84,8 @@ internal sealed class NativeTrayWindow : IDisposable
         internal TextBlock Status { get; }
         internal Button Browse { get; }
         internal Button StartStop { get; }
+        internal FontIcon StartStopGlyph { get; }
+        internal TextBlock StartStopLabel { get; }
         internal Button Restart { get; }
         internal Button Devices { get; }
         internal ToggleSwitch Startup { get; }
@@ -97,6 +100,8 @@ internal sealed class NativeTrayWindow : IDisposable
             Status = Control<TextBlock>("Status");
             Browse = Control<Button>("Browse");
             StartStop = Control<Button>("StartStop");
+            StartStopGlyph = Control<FontIcon>("StartStopGlyph");
+            StartStopLabel = Control<TextBlock>("StartStopLabel");
             Restart = Control<Button>("Restart");
             Devices = Control<Button>("Devices");
             Startup = Control<ToggleSwitch>("Startup");
@@ -157,17 +162,24 @@ internal sealed class NativeTrayWindow : IDisposable
     {
         var status = controller.Status;
         if (status != TrayStatus.Running) pairingWindow.Close();
-        string text = status switch
+        (string text, string statusStyle) = status switch
         {
-            TrayStatus.Running => "Running", TrayStatus.Starting => "Starting…", TrayStatus.Stopping => "Stopping…",
-            TrayStatus.Error => "Error", _ => "Stopped"
+            TrayStatus.Running => ("Running", "RunningStatus"),
+            TrayStatus.Starting => ("Starting…", "TransitionStatus"),
+            TrayStatus.Stopping => ("Stopping…", "TransitionStatus"),
+            TrayStatus.Error => ("Error", "ErrorStatus"),
+            _ => ("Stopped", "StoppedStatus")
         };
         if (popup is { } view)
         {
             string? failure = uiError ?? controller.Error ?? startupError;
             view.Status.Text = failure is null ? text : text + " — " + failure.Replace('\r', ' ').Replace('\n', ' ');
+            view.Status.Style = (Style)view.Root.Resources[statusStyle];
             bool enabled = !quitting && !operationPending && status is not (TrayStatus.Starting or TrayStatus.Stopping);
-            view.StartStop.Content = status == TrayStatus.Running ? "Stop service" : "Start service";
+            bool running = status == TrayStatus.Running;
+            view.StartStopLabel.Text = running ? "Stop service" : "Start service";
+            view.StartStopGlyph.Glyph = running ? "\uE71A" : "\uE768";
+            AutomationProperties.SetName(view.StartStop, view.StartStopLabel.Text);
             view.StartStop.IsEnabled = enabled;
             view.Restart.IsEnabled = view.Devices.IsEnabled = enabled && status == TrayStatus.Running;
             view.Quit.IsEnabled = view.Browse.IsEnabled = !quitting;
