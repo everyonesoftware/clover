@@ -20,16 +20,17 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
         lock (stateGate) { status = value; error = failure; }
         Changed?.Invoke();
     }
+    // WM_ENDSESSION and final cleanup can wait on the STA without pumping its dispatcher.
     public Task<bool> StartAsync() => ActAsync(async () =>
     {
         if (Status == TrayStatus.Running) return;
-        await StopCoreAsync();
-        if (disposalFailure is null) await StartCoreAsync();
+        await StopCoreAsync().ConfigureAwait(false);
+        if (disposalFailure is null) await StartCoreAsync().ConfigureAwait(false);
     });
     private async Task<bool> ActAsync(Func<Task> action)
     {
-        if (Volatile.Read(ref quitting) != 0 || !await gate.WaitAsync(0)) return false;
-        try { if (Volatile.Read(ref quitting) != 0) return false; await action(); return true; }
+        if (Volatile.Read(ref quitting) != 0 || !await gate.WaitAsync(0).ConfigureAwait(false)) return false;
+        try { if (Volatile.Read(ref quitting) != 0) return false; await action().ConfigureAwait(false); return true; }
         finally { gate.Release(); }
     }
     private async Task StartCoreAsync()
@@ -44,10 +45,10 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
         }
         var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         running = ObserveAsync(Task.Run(() => runner(() => ready.TrySetResult(), token)), token);
-        await Task.WhenAny(ready.Task, running);
+        await Task.WhenAny(ready.Task, running).ConfigureAwait(false);
         if (running.IsCompleted)
         {
-            await running;
+            await running.ConfigureAwait(false);
         }
         else
         {
@@ -58,7 +59,7 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
     private async Task ObserveAsync(Task task, CancellationToken token)
     {
         string? failure = null;
-        try { await task; if (!token.IsCancellationRequested) failure = "Service listener exited unexpectedly."; }
+        try { await task.ConfigureAwait(false); if (!token.IsCancellationRequested) failure = "Service listener exited unexpectedly."; }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e)
         {
@@ -68,12 +69,16 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
         if (failure is not null) Report(TrayStatus.Error, failure);
     }
     public Task<bool> StopAsync() => ActAsync(StopCoreAsync);
-    public Task<bool> RestartAsync() => ActAsync(async () => { await StopCoreAsync(); if (disposalFailure is null) await StartCoreAsync(); });
+    public Task<bool> RestartAsync() => ActAsync(async () =>
+    {
+        await StopCoreAsync().ConfigureAwait(false);
+        if (disposalFailure is null) await StartCoreAsync().ConfigureAwait(false);
+    });
     private async Task StopCoreAsync()
     {
         Report(TrayStatus.Stopping);
         lock (cancellationGate) cancellation?.Cancel();
-        try { if (running is not null) await running; }
+        try { if (running is not null) await running.ConfigureAwait(false); }
         catch (OperationCanceledException) when (cancellation!.IsCancellationRequested) { }
         catch (Exception e) { Report(TrayStatus.Error, e.Message); }
         lock (cancellationGate) { cancellation?.Dispose(); cancellation = null; }
@@ -85,8 +90,8 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
     {
         Interlocked.Exchange(ref quitting, 1);
         lock (cancellationGate) cancellation?.Cancel();
-        await gate.WaitAsync();
-        try { await StopCoreAsync(); } finally { gate.Release(); }
+        await gate.WaitAsync().ConfigureAwait(false);
+        try { await StopCoreAsync().ConfigureAwait(false); } finally { gate.Release(); }
     }
     public bool EndSession(TimeSpan budget)
     {

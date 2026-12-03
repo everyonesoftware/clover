@@ -1,4 +1,5 @@
 using Storage.Service;
+using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Win32;
@@ -22,6 +23,10 @@ public static class TrayTestSuite
         Console.WriteLine("PASS QuitCancelsStartupAndAwaitsDisposal");
         await SessionEndDrainsBeforeReturning();
         Console.WriteLine("PASS SessionEndDrainsBeforeReturning");
+        SessionEndDrainsWithoutPumpingContext(whileStarting: false);
+        Console.WriteLine("PASS SessionEndDrainsWithoutPumpingContext (running)");
+        SessionEndDrainsWithoutPumpingContext(whileStarting: true);
+        Console.WriteLine("PASS SessionEndDrainsWithoutPumpingContext (starting)");
         await SessionEndHasABoundedDeadline();
         Console.WriteLine("PASS SessionEndHasABoundedDeadline");
         await RunnerFaultIsObservedWithoutAnotherAction();
@@ -130,6 +135,56 @@ public static class TrayTestSuite
         release.SetResult();
         Check(await boundary && disposed && controller.Status == TrayStatus.Stopped, "OS session handler drains before returning success");
     }
+    private static void SessionEndDrainsWithoutPumpingContext(bool whileStarting)
+    {
+        var budget = TimeSpan.FromSeconds(2);
+        var context = new QueuedSynchronizationContext();
+        var previous = SynchronizationContext.Current;
+        bool disposed = false;
+        var controller = new TrayController(async (ready, token) =>
+        {
+            if (!whileStarting) ready();
+            try { await Task.Delay(Timeout.Infinite, token); }
+            finally { disposed = true; }
+        });
+
+        SynchronizationContext.SetSynchronizationContext(context);
+        try
+        {
+            var start = controller.StartAsync();
+            if (!whileStarting) context.PumpUntil(start, budget);
+            Check(controller.Status == (whileStarting ? TrayStatus.Starting : TrayStatus.Running), "service reached the requested pre-shutdown state");
+
+            // Like WM_ENDSESSION, this blocks the same thread that started the controller.
+            Check(controller.EndSession(budget) && disposed && controller.Status == TrayStatus.Stopped,
+                $"Session end from {(whileStarting ? "Starting" : "Running")} must drain without pumping the UI context");
+            Check(start.Wait(budget) && start.Result, "session end must also release the startup action");
+        }
+        finally
+        {
+            // Pump only for cleanup so a failing test can release captured continuations.
+            try { context.PumpUntil(controller.QuitAsync(), budget); }
+            finally { SynchronizationContext.SetSynchronizationContext(previous); }
+        }
+    }
+
+    private sealed class QueuedSynchronizationContext : SynchronizationContext
+    {
+        private readonly ConcurrentQueue<(SendOrPostCallback Callback, object? State)> pending = new();
+        public override void Post(SendOrPostCallback callback, object? state) => pending.Enqueue((callback, state));
+
+        public void PumpUntil(Task task, TimeSpan budget)
+        {
+            if (!SpinWait.SpinUntil(() =>
+                {
+                    if (task.IsCompleted) return true;
+                    if (pending.TryDequeue(out var work)) work.Callback(work.State);
+                    return task.IsCompleted;
+                }, budget)) throw new TimeoutException("Timed out pumping the test synchronization context");
+            task.GetAwaiter().GetResult();
+        }
+    }
+
     private static async Task SessionEndHasABoundedDeadline()
     {
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -149,20 +204,12 @@ public static class TrayTestSuite
     }
     private static void NativeStructuresMatchWindowsAbi()
     {
-        // Win64 layout: DRAWITEMSTRUCT contains itemID between CtlID and itemAction.
         if (IntPtr.Size == 8)
         {
-            Check(Marshal.SizeOf<TrayWin32.DrawItem>() == 64, "DRAWITEMSTRUCT size must match native Windows");
-            Check(Marshal.OffsetOf<TrayWin32.DrawItem>("DC") == 32, "DRAWITEMSTRUCT hDC offset");
-            Check(Marshal.SizeOf<TrayWin32.NotifyHeader>() == 24, "NMHDR size");
-            Check(Marshal.OffsetOf<TrayWin32.NotifyHeader>("Code") == 16, "NMHDR code offset");
-            Check(Marshal.SizeOf<TrayWin32.CustomDraw>() == 80, "NMCUSTOMDRAW size");
-            Check(Marshal.OffsetOf<TrayWin32.CustomDraw>("DC") == 32, "NMCUSTOMDRAW hdc offset");
-            Check(Marshal.OffsetOf<TrayWin32.CustomDraw>("State") == 64, "NMCUSTOMDRAW uItemState offset");
             Check(Marshal.SizeOf<TrayWin32.NotifyIcon>() == 976, "NOTIFYICONDATAW v4 size");
+            Check(Marshal.OffsetOf<TrayWin32.NotifyIcon>(nameof(TrayWin32.NotifyIcon.Version)) == 816, "NOTIFYICONDATAW uVersion offset");
+            Check(Marshal.SizeOf<TrayWin32.IconIdentifier>() == 40, "NOTIFYICONIDENTIFIER size");
             Check(Marshal.SizeOf<TrayWin32.WindowClass>() == 80, "WNDCLASSEXW size");
-            Check(Marshal.SizeOf<TrayWin32.ToolInfo>() == 72, "TOOLINFOW size");
-            Check(Marshal.SizeOf<TrayWin32.Message>() == 48, "MSG size");
         }
     }
     private static async Task DisposalFailurePreventsReplacement()
@@ -192,7 +239,7 @@ public static class TrayTestSuite
     {
         var work = new TrayBounds(-1920, -120, 1920, 1080);
         var bounds = TrayPolicy.Place(-5, 955, 144, work);
-        Check(bounds.Width == 456 && bounds.Height == 376, "304x251 popup fits the additional startup row at 150 percent DPI");
+        Check(bounds.Width == 480 && bounds.Height == 465, "WinUI popup scales its 320x310 viewport at 150 percent DPI");
         Check(bounds.X >= work.X && bounds.Y >= work.Y && bounds.X + bounds.Width <= 0 && bounds.Y + bounds.Height <= 960, "popup remains inside workarea");
         var small = TrayPolicy.Place(0, 0, 192, new(0, 0, 200, 100));
         Check(small == new TrayBounds(0, 0, 200, 100), "small workarea clamps dimensions and origin");

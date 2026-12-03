@@ -29,7 +29,7 @@ LAN requires both devices on the same direct private or link-local IPv4 subnet. 
 2. On a joined Windows PC, open **Devices → Saved connections → Add connection**. Choose the same transport, then select the local adapter and enter the coordinator's address and port as in manual enrollment. **Verify and save** authenticates against the existing pairing and saves one endpoint per transport. Replacing an endpoint requires a successful check; **Remove route** only removes the selected local preference.
 3. **Test connections** prefers LAN and tries a saved Tailscale route only after LAN transport unavailability or a timeout before the peer certificate is received. It stops on cancellation, invalid Tailscale input, identity/network mismatch, or an invalid authenticated reply. If a saved Tailscale route uses a hostname, remove it or verify and save the coordinator's Tailscale IPv4 address to replace it. The reported transport is a check result, not live status. Saved routes are local and do not enable replication or Browser access.
 
-Portable tests exercise the listener and TLS on loopback and the Devices handlers with Win32 stand-ins. The Windows x64 build does not verify native UI, Schannel, DPAPI, live adapter/firewall behavior or real tailnet connectivity. Two-device native verification, including an Android joiner, remains separate.
+Portable tests exercise the listener and TLS on loopback and the Devices controller independently of its WinUI view. The Windows x64 compile check does not verify native UI, Schannel, DPAPI, live adapter/firewall behavior or real tailnet connectivity. Two-device native verification, including an Android joiner, remains separate.
 
 ## Security and authorization (important)
 
@@ -70,18 +70,20 @@ Independent commands:
 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 /opt/data/tools/dotnet/dotnet run \
   --project apps/windows/Storage.Tests -- "$PWD/artifacts/native/linux-x64/libstorage_core.so"
 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 /opt/data/tools/dotnet/dotnet build \
-  apps/windows/Storage.Service/Storage.Service.csproj -r win-x64 --self-contained true
+  apps/windows/Storage.Service/Storage.Service.csproj \
+  -p:OutputType=Library -p:WindowsAppSDKSelfContained=false -p:SelfContained=false \
+  -p:PrepareForRunDependsOn=CopyFilesToOutputDirectory
 DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1 /opt/data/tools/dotnet/dotnet build \
   apps/windows/Storage.Browser/Storage.Browser.csproj \
   -p:OutputType=Library -p:WindowsAppSDKSelfContained=false -p:SelfContained=false \
   -p:PrepareForRunDependsOn=CopyFilesToOutputDirectory
 ```
 
-The last command is a **C# compile-only gate**, not an executable/deployment. The override bypasses Linux-incompatible MRT/PRI work only for that invocation. Native Windows defaults retain self-contained WinUI/runtime and **PRI generation enabled**; `resources.pri` is required at publish. Theme resources are merged on launch, not prematurely in the `Application` constructor.
+Both builds are **C# compile-only gates**, not deployable executables. The overrides bypass Linux-incompatible manifest and PRI tooling only for those invocations. Native Windows defaults retain self-contained WinUI/runtime and **PRI generation enabled**; both Browser and Service require their own `resources.pri` at publish. Theme resources are merged on launch, not prematurely in the `Application` constructor.
 
 ### Windows application icon
 
-The approved **Folder + engine** family uses the existing teal folder for Browser and two pale storage bays on the same teal tile for Service. Each executable embeds its own `Assets/Storage.ico`, with 16–256 px images for taskbar and high-DPI sizes. Browser applies its folder through `AppWindow.SetIcon` and uses the matching generated `Assets/Storage.png` in the title bar, empty state and About panel. Service uses its engine ICO for the notification area, popup/header and window class. Both runtime ICOs and the Browser PNG are copied on build/publish and required by installer payload validation. WinUI gets exactly one Content item per asset to avoid duplicate PRI entries. Storage-bay dots are fixed artwork, not live service-health indicators.
+The approved **Folder + engine** family uses the existing teal folder for Browser and two pale storage bays on the same teal tile for Service. Each executable embeds its own `Assets/Storage.ico`, with 16–256 px images for taskbar and high-DPI sizes. Browser applies its folder through `AppWindow.SetIcon` and uses the matching generated `Assets/Storage.png` in the title bar, empty state and About panel. The Service uses its engine ICO for the notification area and Devices window. Both runtime ICOs and the Browser PNG are copied on build/publish and required by installer payload validation. WinUI gets exactly one Content item per asset to avoid duplicate PRI entries. Storage-bay dots are fixed artwork, not live service-health indicators.
 
 Regenerate Browser's ICO/PNG with `node scripts/generate-windows-icons.mjs` and Service's ICO with `node scripts/generate-windows-icons.mjs --application service`. The dependency-free generator reads each Android application's corresponding `ic_storage.xml` and rejects unsupported artwork changes rather than silently producing stale icons. `node --test tests/windows-release.test.mjs tests/windows-tray.test.mjs` checks deterministic regeneration, decodes every ICO size, distinguishes folder/engine pixels and protects executable/window/publish wiring. Actual taskbar/tray appearance and existing pinned-shortcut behavior still require native Windows verification after installing the changed build.
 
@@ -107,7 +109,8 @@ apps/windows/artifacts/Browser/
   Storage.Browser.exe / .dll and self-contained .NET/WinUI payload
   resources.pri
   Service/
-    Storage.Service.exe / .dll and self-contained .NET payload
+    Storage.Service.exe / .dll and self-contained .NET/WinUI payload
+    resources.pri
     storage_core.dll
 ```
 
@@ -133,7 +136,7 @@ $dll = (Get-FileHash ([IO.Path]::ChangeExtension($browser, '.dll')) -Algorithm S
 
 ### Background service and tray controls
 
-The native tray popup shows the Storage icon and service state in the header, with a folder-icon **Browse** button that opens Storage Browser. Below are **Stop service / Start service**, **Restart service**, **Launch on Startup** with a right-aligned switch, and **Quit Storage Service**. There is no explanatory footer. Startup does not open a console or popup; left/right tray activation opens the controls.
+Explorer hosts the Storage engine icon in the notification area. Left click, right click, or keyboard activation opens the Service’s WinUI 3 popup, with service status, **Browse**, **Start/Stop service**, **Restart service**, **Devices**, **Launch on Startup**, and **Quit Storage Service**. Starting the Service does not open a console or popup. The separate Devices window uses WinUI controls for pairing and connection management; **Delete device** is in the selected device’s overflow menu and requires explicit confirmation.
 
 - **Stop** cancels active service sessions, waits for the engine to be released, and retains the tray host so **Start** remains available. **Restart** completes that shutdown before reopening the same repository. Transitions reject overlapping lifecycle actions; failures remain visible and retryable rather than reporting a false Running state.
 - **Quit** asks for confirmation, stops the service and removes the icon. The existing installation-scoped `--stop` command and Velopack update/uninstall hooks exit the entire tray host without a confirmation prompt. Neither path deletes repository or approval data.
@@ -142,7 +145,7 @@ The native tray popup shows the Storage icon and service state in the header, wi
 - The header shortcut opens only the bundled `../Storage.Browser.exe`. A repeated launch activates the existing Browser rather than opening another window. Closing Browser leaves the service running. Launching from the tray does not silently restart a stopped service; start it explicitly from the tray and refresh Browser.
 - First-party consent and pinned development enrollment remain service-owned. Launching at sign-in neither opens Browser nor changes its grant. Unpackaged installed bundles still require explicit approval. This is a user-session background app, not a LocalSystem Windows service, and it does not start before sign-in.
 
-Portable lifecycle/activation tests run through `Storage.Tests`; on Windows that harness also tests startup toggling in a disposable registry key. The installer smoke checks that installation does not opt in and that uninstall removes a seeded registration. `tests/windows-tray.test.mjs` protects packaging and CI wiring, including the GUI PE subsystem and required service icon. On an unlocked Windows desktop, exercise the tray checkbox with mouse and keyboard, sign out and back in with it on and off, and check the actual tray appearance at high DPI. These native interactions are not established by the compile or installer smoke.
+Portable lifecycle/activation tests run through `Storage.Tests`; on Windows that harness also tests startup toggling in a disposable registry key. The installer smoke checks that installation does not opt in and that uninstall removes a seeded registration. `tests/windows-tray.test.mjs` protects packaging and CI wiring, including the GUI PE subsystem and required service icon. On an unlocked Windows desktop, check tray mouse/keyboard activation, focus and dismissal, both startup switch states, and placement on monitors with different DPI. In Devices, open the overflow by mouse and keyboard and check that **Delete device** is unobscured, Escape or Cancel leaves the pairing intact, and explicit confirmation removes only the intended disposable test pairing. These interactions are not established by the compile or installer smoke.
 
 On a **clean, committed native Windows checkout** (not this unborn local checkout):
 

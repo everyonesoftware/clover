@@ -1,0 +1,26 @@
+<ScrollViewer xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+              HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
+              VerticalScrollBarVisibility="Auto" Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+  <StackPanel Padding="16,12" Spacing="6">
+    <Grid ColumnSpacing="8">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+      <StackPanel>
+        <TextBlock Text="Storage Service" FontSize="18" FontWeight="SemiBold" />
+        <TextBlock x:Name="Status" Text="Stopped" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+      </StackPanel>
+      <Button x:Name="Browse" Grid.Column="1" Content="Browse" VerticalAlignment="Top"
+              ToolTipService.ToolTip="Open Storage Browser" />
+    </Grid>
+    <Border Height="1" Margin="0,2" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+    <Button x:Name="StartStop" Content="Start service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+    <Button x:Name="Restart" Content="Restart service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+    <Button x:Name="Devices" Content="Devices" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+    <ToggleSwitch x:Name="Startup" Header="Launch on Startup" MinWidth="0" />
+    <Button x:Name="Quit" Content="Quit Storage Service" HorizontalAlignment="Stretch" HorizontalContentAlignment="Left" />
+  </StackPanel>
+</ScrollViewer>

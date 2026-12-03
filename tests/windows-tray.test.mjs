@@ -62,6 +62,11 @@ test('Windows publish, install and development entrypoints require the tray icon
   assert.match(packager, /Assert-X64Pe \(Join-Path \$Directory \$name\) -RequireGui/);
   assert.match(read('apps/windows/build.ps1'), /"Service\/Assets\/Storage\.ico"/);
   assert.match(read('scripts/test-windows-installer.ps1'), /'current\/Service\/Assets\/Storage\.ico'/);
+  for (const payload of ['resources.pri', 'Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll']) {
+    assert.ok(packager.includes(`'Service/${payload}'`));
+    assert.ok(read('apps/windows/build.ps1').includes(`"Service/${payload}"`));
+    assert.ok(read('scripts/test-windows-installer.ps1').includes(`'current/Service/${payload}'`));
+  }
   const development = read('apps/windows/start-development.ps1');
   assert.doesNotMatch(development, /console service|Close its console|Ctrl\+C/);
   assert.match(development, /tray/);
@@ -81,15 +86,11 @@ test('the regular Windows harness executes portable lifecycle and Browser activa
 });
 
 test('header shortcut labels the Browse button without adding a helper row', () => {
-  const native = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
-  assert.ok(native.includes('Label("Storage Service", 105)'), 'header must use the approved Storage Service title');
-  assert.match(native, /AddButton\(101, BrowseLabel, PushButton\)/);
-  assert.match(native, /BrowseLabel = "Browse"/);
-  assert.match(native, /DrawText\(dc, BrowseLabel,/);
-  assert.match(native, /Text = "Open Storage Browser"/);
-  assert.match(native, /DrawFolder\(dc,/);
-  assert.ok(!native.includes('errorLabel'), 'error details belong in the status, not an always-reserved extra row');
-  assert.ok(!native.includes('"Status" :'), 'normal status must not introduce a redundant Status label');
+  const xaml = read('apps/windows/Storage.Service/TrayPopup.xaml');
+  assert.match(xaml, /Text="Storage Service"/);
+  assert.match(xaml, /<Button x:Name="Browse"[^>]+Content="Browse"[^>]+ToolTipService.ToolTip="Open Storage Browser"/);
+  assert.match(xaml, /<TextBlock x:Name="Status" Text="Stopped"/);
+  assert.doesNotMatch(xaml, /Text="Status"|x:Name="Error"/);
 });
 
 test('OS session shutdown drains within its handler rather than posting an asynchronous quit', () => {
@@ -98,23 +99,37 @@ test('OS session shutdown drains within its handler rather than posting an async
   assert.ok(native.includes('controller.EndSession(TimeSpan.FromSeconds(4))'), 'session handler must bound its service drain');
 });
 
-test('Startup draws as a switch while retaining native toggle semantics', () => {
-  const tray = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
-  assert.match(tray, /StartupLabel = "Launch on Startup"/);
-  assert.match(tray, /AddButton\(StartupId, StartupLabel, CheckBox\)/);
-  assert.match(tray, /DrawStartupSwitch\(draw\.DC, draw\.Rect, ReadStartupCheck\(\),/);
-  assert.match(tray, /int thumbLeft = check \? .* : /);
-  assert.match(tray, /Classes = ICC_STANDARD_CLASSES \| ICC_BAR_CLASSES/);
-  assert.match(read('apps/windows/Storage.Service/Storage.Service.csproj'), /<ApplicationManifest>app\.manifest<\/ApplicationManifest>/);
-  assert.match(read('apps/windows/Storage.Service/app.manifest'), /name="Microsoft\.Windows\.Common-Controls"\s+version="6\.0\.0\.0"/);
+test('production tray XAML parses and its names match typed bindings', () => {
+  const output = powershell(`
+    $ErrorActionPreference='Stop'
+    $dir='./apps/windows/Storage.Service'
+    [xml]$markup=Get-Content "$dir/TrayPopup.xaml" -Raw
+    $elements=@{}
+    $ns=[System.Xml.XmlNamespaceManager]::new($markup.NameTable)
+    $xamlNamespace='http://schemas.microsoft.com/winfx/2006/xaml'
+    $ns.AddNamespace('x',$xamlNamespace)
+    foreach($element in $markup.SelectNodes('//*[@x:Name]', $ns)) {
+      $name=$element.GetAttribute('Name',$xamlNamespace)
+      if ($elements.ContainsKey($name)) { throw "Duplicate control: $name" }
+      $elements.Add($name,$element.LocalName)
+    }
+    $code=Get-Content "$dir/NativeTrayWindow.cs" -Raw
+    $lookups=[regex]::Matches($code,'Control<([A-Za-z]+)>\u005c("([^"]+)"\u005c)')
+    if ($lookups.Count -eq 0 -or $lookups.Count -ne $elements.Count) { throw 'Missing typed control lookups' }
+    foreach($lookup in $lookups) {
+      if ($elements[$lookup.Groups[2].Value] -cne $lookup.Groups[1].Value) { throw "Wrong typed control: $lookup" }
+    }
+    Write-Output 'TRAY_XAML_PARSED'
+  `);
+  assert.match(output, /TRAY_XAML_PARSED/);
 });
 
 test('Startup persists the selected state and uninstall alone clears its registration', () => {
   const tray = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
   const browser = read('apps/windows/Storage.Browser/Program.cs');
-  assert.match(tray, /case StartupId:\s*SetStartup\(\)/);
-  assert.match(tray, /SendMessage\(buttons\[StartupId\], BM_GETCHECK, 0, 0\) == 1/);
-  assert.match(tray, /bool enabled = ReadStartupCheck\(\)/);
+  assert.match(tray, /view\.Startup\.Toggled \+= \(_, _\) => SetStartup\(view\.Startup\.IsOn\)/);
+  assert.match(tray, /if \(readingStartup \|\| quitting \|\| !startupAvailable\) return/);
+  assert.match(tray, /readingStartup = true;[\s\S]*view\.Startup\.IsOn = registeredForStartup;[\s\S]*finally \{ readingStartup = false; \}/);
   assert.match(tray, /WindowsStartup\.SetEnabled\(executable, enabled\)/);
   assert.match(tray, /ReadStartup\(writeError\);\s*Refresh\(\);/);
   assert.match(browser, /OnBeforeUninstallFastCallback[\s\S]+WindowsStartup\.Remove\(service\)[\s\S]+OnBeforeUpdateFastCallback/);
@@ -125,28 +140,15 @@ test('startup errors are refreshed on reopen and do not hide lifecycle errors', 
   const tray = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
   assert.match(tray, /failure = uiError \?\? controller\.Error \?\? startupError;/);
   assert.match(tray, /private void ReadStartup\(string\? writeError = null\)\s*\{\s*startupError = writeError;/);
-  assert.match(tray, /ApplyFonts\(\); Layout\(\); ReadStartup\(\); Refresh\(\);/);
+  assert.match(tray, /private void Show\(int x, int y\)[\s\S]+ReadStartup\(\); Refresh\(\);/);
   assert.match(tray, /catch \(Exception e\) when \(IsStartupError\(e\)\) \{ startupError \?\?= "Cannot read startup setting\."; \}/);
 });
 
 test('Devices routes through the native tray and closes when the service stops', () => {
   const tray = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
-  assert.match(tray, /AddButton\(DevicesId, "Devices"\)/);
-  assert.match(tray, /EnableWindow\(buttons\[DevicesId\], enabled && status == TrayStatus\.Running\)/);
-  assert.match(tray, /case DevicesId when !operationPending && controller\.Status == TrayStatus\.Running:/);
-  assert.match(tray, /pairingWindow\.HandleMessage\(ref message\)/);
+  assert.match(tray, /view\.Devices\.IsEnabled = enabled && status == TrayStatus\.Running/);
+  assert.match(tray, /if \(quitting \|\| operationPending \|\| controller\.Status != TrayStatus\.Running\) return;\s*try \{ pairingWindow\.Show\(anchor, icon\); Hide\(\); \}/);
   assert.match(tray, /if \(status != TrayStatus\.Running\) pairingWindow\.Close\(\)/);
   assert.match(tray, /operationPending = true;[^\n]*pairingWindow\.Close\(\)/);
   assert.match(tray, /quitting = true; pairingWindow\.Close\(\)/);
-});
-test('Android QR is an explicit Service action, separate from manual pairing', () => {
-  const source = read('apps/windows/Storage.Service/Pairing/PairingWindow.cs');
-  assert.match(source, /Button\("Add device"[^\n]+ShowHost/);
-  assert.match(source, /private void ShowHost\(\)[\s\S]*?Button\("Nearby LAN"[^\n]+StartPairing\(null\)/);
-  assert.match(source, /Button\("Add Android phone"[^\n]+ShowQrAddresses/);
-  assert.match(source, /pairing\.HostQrAsync\(qrAddress, DisplayQr, Confirm, operation\.Token\)/);
-  assert.match(source, /case 0x000f when window == hwnd && qr is not null/);
-  assert.match(source, /ShowWindow\(qrStatus, modules is null \? 5 : 0\)/);
-  assert.match(source, /private void Page\([\s\S]*?qr = null;/);
-  assert.match(source, /internal void Close\(\)[\s\S]*?qr = null;/);
 });

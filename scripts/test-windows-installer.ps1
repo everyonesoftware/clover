@@ -313,7 +313,7 @@ namespace StorageSmoke {
     $mutated=$true
     Invoke-Bounded $installer @('--silent','--installto',$installRoot,'--log',(Join-Path $evidence 'install.log')) 'install' 45
     if ($null -ne (Get-StartupRegistration)) { throw 'Installation enabled startup without user opt-in' }
-    foreach ($relative in @('Update.exe','current/resources.pri','current/Storage.Browser.exe','current/Assets/Storage.ico','current/Assets/Storage.png','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Service/Storage.Service.exe','current/Service/Assets/Storage.ico','current/Service/storage_core.dll','current/Service/coreclr.dll')) {
+    foreach ($relative in @('Update.exe','current/resources.pri','current/Storage.Browser.exe','current/Assets/Storage.ico','current/Assets/Storage.png','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Service/Storage.Service.exe','current/Service/Assets/Storage.ico','current/Service/storage_core.dll','current/Service/coreclr.dll','current/Service/resources.pri','current/Service/Microsoft.UI.Xaml.dll','current/Service/Microsoft.WindowsAppRuntime.dll')) {
         if ((Get-Item -LiteralPath (Join-Path $installRoot $relative)).Length -le 0) { throw "Empty installed payload: $relative" }
     }
     $registration=Get-ItemProperty -LiteralPath $registry

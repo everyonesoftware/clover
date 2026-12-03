@@ -1,0 +1,34 @@
+using System.Xml.Linq;
+using System.Text.RegularExpressions;
+
+internal static class DevicesXamlContract
+{
+    internal static void Check()
+    {
+        var path = Path.Combine(AppContext.BaseDirectory, "Devices.xaml");
+        if (!File.Exists(path)) throw new Exception("The Devices window must use embedded WinUI layout.");
+        var root = XDocument.Load(path).Root!;
+        XNamespace ui = "http://schemas.microsoft.com/winfx/2006/xaml/presentation";
+        XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
+        if (root.Name != ui + "Grid" || root.Attribute(x + "Class") is not null)
+            throw new Exception("Devices must use a runtime-loadable native WinUI Grid.");
+        var names = root.Descendants().Where(e => e.Attribute(x + "Name") is not null)
+            .ToDictionary(e => (string)e.Attribute(x + "Name")!, e => e.Name);
+        var view = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "PairingWindow.Appearance.cs"));
+        foreach (Match binding in Regex.Matches(view, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
+            RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
+        foreach (var name in new[] { "DeviceStatus", "DevicesCommands", "DetailActions", "Details", "DetailCommands", "WorkflowBody", "WorkflowCommands" })
+            RequireType(name, "StackPanel");
+        if (!view.Contains("new MenuFlyout()", StringComparison.Ordinal) ||
+            !view.Contains("button.Flyout = flyout", StringComparison.Ordinal) ||
+            !view.Contains("DefaultButton = ContentDialogButton.Close", StringComparison.Ordinal) ||
+            !view.Contains("confirming.ShowAsync() == ContentDialogResult.Primary", StringComparison.Ordinal))
+            throw new Exception("Delete must use native overflow and require Primary, with Cancel as the default.");
+
+        void RequireType(string name, string type)
+        {
+            if (!names.TryGetValue(name, out var actual) || actual != ui + type)
+                throw new Exception($"Expected native {type} for {name}.");
+        }
+    }
+}

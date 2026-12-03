@@ -20,6 +20,9 @@ internal sealed class PairingManager
     internal CancellationToken Token;
     internal volatile bool FailRead;
     internal (PairingEndpoint? Endpoint, int Port, string? Address)? Requested;
+    internal IPAddress? QrAddress;
+    internal Action<BitMatrix?>? DisplayQr;
+    internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmQr;
     internal IReadOnlyList<PairedDevice> Devices = [];
     internal readonly List<ConnectionRoute> Routes = [];
     internal readonly List<PairedDevice> RemovedDevices = [];
@@ -87,7 +90,14 @@ internal sealed class PairingManager
         return Completion.Task; // Let the test inject the outcome after the window requests cancellation.
     }
     internal Task HostQrAsync(IPAddress address, Action<BitMatrix?> display,
-        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => throw new NotSupportedException();
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct)
+    {
+        QrAddress = address;
+        DisplayQr = display;
+        ConfirmQr = confirm;
+        Token = ct;
+        return Completion.Task;
+    }
     internal Task JoinAsync(string address, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
         CancellationToken ct, PairingEndpoint? endpoint, int port)
     {

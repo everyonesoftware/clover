@@ -7,7 +7,7 @@ internal static class TrayPolicy
     internal const string WindowTitle = "Storage Service";
     internal const uint CallbackMessage = 0x8001;
     internal const uint IconId = 1;
-    internal const int Width = 304, Height = 251;
+    internal const int Width = 320, Height = 310;
     internal static (int Code, int Id, int X, int Y) Decode(nuint wParam, nint lParam) =>
         ((int)((nuint)lParam & 0xffff), (int)(((nuint)lParam >> 16) & 0xffff), unchecked((short)(wParam & 0xffff)), unchecked((short)((wParam >> 16) & 0xffff)));
     internal static TrayBounds Place(int anchorX, int anchorY, uint dpi, TrayBounds work)

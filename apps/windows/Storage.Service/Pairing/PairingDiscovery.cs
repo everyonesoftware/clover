@@ -79,7 +79,7 @@ internal static class PairingDiscovery
     internal static async Task AdvertiseAsync(string name, CancellationToken ct, PairingEndpoint? endpoint = null)
     {
         ct.ThrowIfCancellationRequested();
-        var scopes = endpoint is null ? PairingLanScope.Current() : [endpoint.Scope];
+        var scopes = endpoint is null ? PairingLanScope.Current() : new[] { endpoint.Scope };
         using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
         if (OperatingSystem.IsWindows()) socket.ExclusiveAddressUse = true;
         socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
@@ -193,7 +193,7 @@ internal static class PairingDiscovery
             {
                 if (!current.Any(e => PairingNetwork.SameEndpoint(e, selected)))
                     throw new PairingEndpointException("The selected adapter or address is no longer available.");
-                return [selected.Scope];
+                return new[] { selected.Scope };
             }
             if (mode != PairingMode.Lan) throw new PairingEndpointException("Select the local Tailscale adapter first.");
             return current.Select(e => e.Scope).ToArray();

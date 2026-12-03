@@ -6,10 +6,10 @@ Run from the repository root after sourcing `/opt/data/tools/storage-env.sh`:
 export DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1
 dotnet run --project apps/windows/Storage.Tray.Tests/Storage.Tray.Tests.csproj
 node --test apps/windows/Storage.Tray.Tests/native-contract.test.mjs
-dotnet build apps/windows/Storage.Tray.Tests/NativeCompile/NativeCompile.csproj -warnaserror
+dotnet build apps/windows/Storage.Service -p:OutputType=Library -p:WindowsAppSDKSelfContained=false -p:SelfContained=false -p:PrepareForRunDependsOn=CopyFilesToOutputDirectory -warnaserror
 ```
 
-`Storage.Tray.Tests.TrayTestSuite.Run(): Task` is public and is called by the normal Storage.Tests executable. It links the production portable controller, popup placement/activation policy and Win32 data layouts without creating Windows handles. NativeCompile links the complete Service and Client sources into a private library output, avoiding shared Service/Browser/test build outputs.
+`Storage.Tray.Tests.TrayTestSuite.Run(): Task` is public and is called by the normal Storage.Tests executable. It links the production portable controller, popup placement/activation policy and Shell data layouts without creating Windows handles. The actual Service project is compiled against the real WinUI references separately.
 
 ## Test-first record
 
@@ -25,17 +25,17 @@ Each new behavior was exercised failing before the corresponding implementation:
 - DPI/workarea placement: failed scaled-size assertion; passed after scale and workarea clamping.
 - Browser launch policy: failed fixed sibling assertion; passed after Service-layout validation and fixed sibling resolution.
 - Failed disposal: replacement was incorrectly started; passed after refusing replacement following a cleanup failure.
-- Win64 structures: DRAWITEMSTRUCT size failed; passed after preserving its itemID field and native HDC alignment.
+- The remaining Win64 Shell structures are checked for native size and notification version offset; no owner-drawn control structures are needed.
 
 The three Node checks were red for console OutputType, the missing native adapter, and the old non-STA startup/readiness wiring; they are source/integration guards, not native runtime tests.
 
 ## Native acceptance contract
 
-- Host/popup class: `Storage.Service.TrayHost`.
+- Hidden Shell receiver class: `Storage.Service.TrayHost`. The visible popup is a separate WinUI window excluded from window switchers.
 - Window title: `Storage Service` (initially hidden).
 - Notification callback: `WM_APP + 1` (`0x8001`); icon ID: `1`; `NOTIFYICON_VERSION_4`.
-- Native Button IDs/names: `101` Browse (tooltip: Open Storage Browser); `102` Start service / Stop service; `103` Restart service; `104` Quit Storage Service; `107` Launch on Startup (drawn as a switch, native auto-checkbox state).
-- Native Static IDs: `105` Storage Service title; `106` actual lifecycle status and any failure detail. The normal popup is 304 × 251 logical pixels; no extra Status/helper row is reserved.
+- The XAML declares stock Buttons for Browse (tooltip: Open Storage Browser), Start/Stop service, Restart service, Devices and Quit, plus a stock ToggleSwitch for Launch on Startup.
+- The status text reflects the actual lifecycle state and any failure. The popup is at most 320 × 310 logical pixels and its content can scroll when constrained; there is no extra status/helper row.
 - On Windows, verify the Browse button and Startup switch at 100% and a scaled DPI. Use mouse and keyboard to open Browser and toggle Startup both ways; check the actual registration after each toggle and reopen the menu to verify display state.
 - The real callback accepts NIN_SELECT, NIN_KEYSELECT and WM_CONTEXTMENU with the version-4 icon-ID packing. No test-only command-line activation exists.
 - Production shortcut resolves only the sibling `Storage.Browser.exe` from the Service layout and passes only `--from-tray`.

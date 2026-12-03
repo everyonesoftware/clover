@@ -1,9 +1,0 @@
-<Project Sdk="Microsoft.NET.Sdk">
-  <PropertyGroup><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems><InvariantGlobalization>true</InvariantGlobalization><AllowUnsafeBlocks>true</AllowUnsafeBlocks></PropertyGroup>
-  <ItemGroup>
-    <PackageReference Include="ZXing.Net" Version="0.16.11" />
-    <Compile Include="../../Storage.Service/*.cs" Link="Service/%(Filename)%(Extension)" />
-    <Compile Include="../../Storage.Service/Pairing/*.cs" Link="Service/Pairing/%(Filename)%(Extension)" />
-    <Compile Include="../../Storage.Client/*.cs" Link="Client/%(Filename)%(Extension)" />
-  </ItemGroup>
-</Project>

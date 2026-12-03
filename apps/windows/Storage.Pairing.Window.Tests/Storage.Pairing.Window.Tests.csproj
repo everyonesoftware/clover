@@ -7,7 +7,9 @@
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
-    <Compile Include="../Storage.Service/Pairing/PairingWindow*.cs" Link="%(Filename)%(Extension)" />
+    <None Include="../Storage.Service/Pairing/Devices.xaml" Link="Devices.xaml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Storage.Service/Pairing/PairingWindow.Appearance.cs" Link="PairingWindow.Appearance.cs" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Include="../Storage.Service/Pairing/PairingWindow.Controller.cs;../Storage.Service/Pairing/PairingWindow.View.cs;../Storage.Service/Pairing/PairingWindow.Devices.cs;../Storage.Service/Pairing/PairingWindow.Connections.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Storage.Service/Pairing/PairingDiscovery.cs" Link="PairingDiscovery.cs" />
     <Compile Include="../Storage.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Storage.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />

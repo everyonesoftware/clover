@@ -62,7 +62,7 @@ internal static class Program
             var stopRegistration = ThreadPool.RegisterWaitForSingleObject(stopEvent, (_, _) => tray.RequestQuit(), null, Timeout.Infinite, true);
             try
             {
-                return tray.Run();
+                return ServiceApplication.Run(tray);
             }
             finally
             {

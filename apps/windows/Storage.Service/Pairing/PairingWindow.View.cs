@@ -1,0 +1,41 @@
+using ZXing.Common;
+
+namespace Storage.Service.Pairing;
+
+// The controller owns navigation, operation lifetimes and identity. The view owns native controls.
+internal interface IPairingView
+{
+    void ShowDevices();
+    void ShowWorkflow(string title, string help);
+    void ClearDetails();
+    void Clear();
+    void ShowQr(BitMatrix? modules);
+    IPairingList Peers { get; }
+    IPairingControl PairAction(Action action);
+    IPairingControl DeviceActions(Action delete);
+    IPairingControl CloseDetails(Action action);
+    Task<bool> ConfirmDeletionAsync(string peerName);
+    IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
+    IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands);
+    IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
+    IPairingInput Edit(string name, int limit, string placeholder = "");
+}
+
+internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, DeviceCommands }
+internal enum PairingTextStyle { Normal, Heading, Code }
+internal interface IPairingControl
+{
+    bool Enabled { get; set; }
+    bool Visible { get; set; }
+    bool HasFocus { get; }
+    void Focus();
+}
+internal interface IPairingText : IPairingControl { string Text { get; set; } }
+internal interface IPairingInput { string Text { get; set; } }
+internal interface IPairingList : IPairingControl
+{
+    int SelectedIndex { get; set; }
+    void Add(string label);
+    void Clear();
+    event Action? SelectionChanged;
+}

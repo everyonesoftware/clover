@@ -47,7 +47,7 @@ internal sealed partial class PairingManager(string directory)
         var mode = endpoint?.Mode ?? PairingMode.Lan;
         if (endpoint is not null && !CurrentSelected(endpoint).Any(e => PairingNetwork.SameEndpoint(e, endpoint)))
             throw new PairingEndpointException("The selected adapter or address is no longer available.");
-        var local = endpoint is null ? PairingDiscovery.LocalAddresses() : [endpoint.Scope.Address];
+        var local = endpoint is null ? PairingDiscovery.LocalAddresses() : new[] { endpoint.Scope.Address };
         if (local.Count == 0) throw new IOException("No local IPv4 address is available. Connect to a local network and try again.");
         if (port is < 1 or > 65535 || (endpoint is null && port != PairingDiscovery.TcpPort))
             throw new PairingEndpointException("Choose an adapter and a valid TCP port for a manual offer.");
@@ -99,7 +99,7 @@ internal sealed partial class PairingManager(string directory)
         display(offer.Render());
         // Only this interface and one admitted TCP session; no UDP announcements and
         // no alternate ALPN on the active QR listener.
-        using var peer = await PairingDiscovery.AcceptLocalAsync(listener, [address], PairingLanScope.Current, token).ConfigureAwait(false);
+        using var peer = await PairingDiscovery.AcceptLocalAsync(listener, new[] { address }, PairingLanScope.Current, token).ConfigureAwait(false);
         listener.Stop();
         display(null);
         var setup = PrepareEnrollment(peer, identity);

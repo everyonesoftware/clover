@@ -1,1 +1,15 @@
-<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable></PropertyGroup><ItemGroup><ProjectReference Include="../Storage.Service/Storage.Service.csproj" /><ProjectReference Include="../Storage.Update.Tests/Storage.Update.Tests.csproj" /><ProjectReference Include="../Storage.Tray.Tests/Storage.Tray.Tests.csproj" /><ProjectReference Include="../Storage.Browser.Activation.Tests/Storage.Browser.Activation.Tests.csproj" /><None Include="../Storage.Browser/Shell.xaml" Link="BrowserSource/Shell.xaml" CopyToOutputDirectory="PreserveNewest" /><None Include="../Storage.Browser/MainWindow.cs" Link="BrowserSource/MainWindow.cs.txt" CopyToOutputDirectory="PreserveNewest" /></ItemGroup></Project>
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../Storage.Client/Storage.Client.csproj" />
+    <ProjectReference Include="../Storage.Update.Tests/Storage.Update.Tests.csproj" />
+    <ProjectReference Include="../Storage.Tray.Tests/Storage.Tray.Tests.csproj" />
+    <ProjectReference Include="../Storage.Browser.Activation.Tests/Storage.Browser.Activation.Tests.csproj" />
+    <Compile Include="../Storage.Service/AppAuthorization.cs;../Storage.Service/BundledBrowserConsent.cs;../Storage.Service/NativeCore.cs;../Storage.Service/PublicCommands.cs;../Storage.Service/ServiceSession.cs" Link="Service/%(Filename)%(Extension)" />
+    <None Include="../Storage.Browser/Shell.xaml" Link="BrowserSource/Shell.xaml" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../Storage.Browser/MainWindow.cs" Link="BrowserSource/MainWindow.cs.txt" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

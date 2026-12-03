@@ -2,19 +2,26 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const source = name => readFileSync(new URL(`../Storage.Service/${name}`, import.meta.url), 'utf8');
-test('service is a portable GUI apphost with its own engine installation icon', () => {
+test('service is a self-contained WinUI GUI apphost with its own engine icon and native resource index', () => {
   const project = source('Storage.Service.csproj');
   assert.match(project, /<OutputType>WinExe<\/OutputType>/);
-  assert.match(project, /<TargetFramework>net10\.0<\/TargetFramework>/);
+  assert.match(project, /<TargetFramework>net10\.0-windows10\.0\.19041\.0<\/TargetFramework>/);
+  assert.match(project, /<WindowsAppSDKSelfContained>true<\/WindowsAppSDKSelfContained>/);
+  assert.match(project, /<Copy SourceFiles="\$\(ProjectPriFullPath\)" DestinationFiles="\$\(PublishDir\)resources\.pri"/);
+  assert.match(project, /<EmbeddedResource Include="TrayPopup.xaml" LogicalName="Storage.Service.TrayPopup.xaml"/);
   assert.match(project, /<ApplicationIcon>Assets\/Storage.ico<\/ApplicationIcon>/);
   assert.match(project, /<Content Include="Assets\/Storage.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/);
   assert.doesNotMatch(project, /Storage.Browser\/Assets/);
 });
-test('native adapter binds accessible native buttons, Shell v4, Explorer recovery and keyboard navigation', () => {
+test('notification area opens a WinUI XAML popup instead of painting Win32 controls', () => {
   const native = source('NativeTrayWindow.cs');
-  for (const name of ['Browse', 'Open Storage Browser', 'Start service', 'Stop service', 'Restart service', 'Quit Storage Service']) assert.ok(native.includes(name), name);
-  for (const api of ['Shell_NotifyIcon', 'TaskbarCreated', 'IsDialogMessage', 'GetMonitorInfo', 'WM_DPICHANGED', 'DrawFocusRect', 'TTM_ADDTOOL', 'NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(native.includes(api), api);
-  assert.match(native, /CreateWindowEx\([^\n]*"Button"/);
+  assert.doesNotMatch(native, /CreateWindowEx\([^\n]*"Button"|DrawFocusRect|TTM_ADDTOOL|NM_CUSTOMDRAW/);
+  const xaml = source('TrayPopup.xaml');
+  for (const name of ['Browse', 'Open Storage Browser', 'Start service', 'Restart service', 'Devices', 'Quit Storage Service']) assert.ok(xaml.includes(name), name);
+  assert.match(xaml, /<ToggleSwitch[^>]+Launch on Startup/);
+  for (const api of ['Shell_NotifyIcon', 'TaskbarCreated', 'GetMonitorInfo', 'NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(native.includes(api), api);
+  assert.match(native, /WindowActivationState\.Deactivated/);
+  assert.match(native, /VirtualKey\.Escape/);
   assert.match(native, /ArgumentList\.Add\("--from-tray"\)/);
   assert.match(native, /UseShellExecute = false/);
   assert.doesNotMatch(native, /WebView|Windows\.Forms|WM_LBUTTONUP/);

@@ -1,162 +1,374 @@
-using System.Runtime.InteropServices;
-using static Storage.Service.TrayWin32;
+using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Automation;
+using Microsoft.UI.Xaml.Automation.Peers;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.Media;
+using Microsoft.UI.Xaml.Media.Imaging;
+using ZXing.Common;
 
 namespace Storage.Service.Pairing;
 
 internal sealed partial class PairingWindow
 {
-    private static uint Color(byte r, byte g, byte b) => (uint)(r | (g << 8) | (b << 16));
-    private static readonly uint Slate = Color(32, 44, 53), SlateText = Color(234, 243, 248),
-        Muted = Color(164, 183, 197), Mint = Color(168, 223, 197), Divider = Color(64, 80, 91),
-        Selection = Color(42, 67, 78), Pressed = Color(52, 67, 78),
-        DangerText = Color(244, 192, 185), DangerEdge = Color(120, 83, 80);
-    private nint deviceBackground;
-    private bool highContrast;
-    private enum DeviceGlyph { None, Pair, More, Close, Text, Danger }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct HighContrast { internal uint Size, Flags; internal nint Scheme; }
-
-    [DllImport("user32.dll", EntryPoint = "SystemParametersInfoW")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool ReadSystemParameters(uint action, uint size, ref HighContrast settings, uint flags);
-
-    private void ReadDevicePalette()
+    private sealed class DevicesView : IPairingView
     {
-        var settings = new HighContrast { Size = (uint)Marshal.SizeOf<HighContrast>() };
-        highContrast = OperatingSystem.IsWindows() &&
-            (!ReadSystemParameters(0x0042, settings.Size, ref settings, 0) || (settings.Flags & 1) != 0);
-        if (deviceBackground == 0) deviceBackground = CreateSolidBrush(Slate);
-        int dark = highContrast ? 0 : 1;
-        DwmSetWindowAttribute(hwnd, 20, ref dark, 4);
-    }
+        private Grid? root;
+        private XamlRoot? xamlRoot;
+        private ViewList? peers;
+        private MenuFlyout? menu;
+        private bool menuOpen;
+        private ContentDialog? dialog;
+        private BitMatrix? qr;
+        private int qrPixelPitch;
 
-    private void PaintDevicesBackground(nint dc)
-    {
-        if (!GetClientRect(hwnd, out var client)) return;
-        FillRect(dc, ref client, highContrast ? GetSysColorBrush(5) : deviceBackground);
-        var divider = new Rect(Px(182), Px(19), Px(182) + Math.Max(1, Px(1)), Px(309));
-        if (highContrast) FillRect(dc, ref divider, GetSysColorBrush(8));
-        else PaintFill(dc, ref divider, Divider);
-    }
+        internal bool HasOpenPopup => menuOpen || dialog is not null;
+        public IPairingList Peers => peers ?? throw new InvalidOperationException("The Devices view is not open.");
 
-    private nint IconButton(string accessibleName, DeviceGlyph glyph, int x, Action action) =>
-        Add("Button", accessibleName, x, 18, 32, 34, 0x0001000b, click: action, glyph: glyph); // WS_TABSTOP | BS_OWNERDRAW
-
-    private void ResizeDeviceRows() => SendMessage(deviceList, 0x01a0, 0, Px(40)); // LB_SETITEMHEIGHT
-
-    private bool DrawDeviceControl(DrawItem draw)
-    {
-        if (devicesPage is not { } page) return false;
-        bool selected = (draw.State & 0x0001) != 0, focused = (draw.State & 0x0010) != 0;
-        bool disabled = (draw.State & 0x0004) != 0;
-        if (draw.Hwnd == deviceList)
+        internal Grid Attach()
         {
-            PaintFill(draw.DC, ref draw.Rect, selected
-                ? highContrast ? GetSysColor(13) : Selection
-                : highContrast ? GetSysColor(5) : Slate);
-            if (draw.ItemId < page.Peers.Count)
-            {
-                uint ink = highContrast ? GetSysColor(selected ? 14 : 8) : SlateText;
-                int iconX = draw.Rect.Left + Px(15), iconY = (draw.Rect.Top + draw.Rect.Bottom) / 2;
-                PaintDeviceIcon(draw.DC, iconX, iconY, highContrast ? ink : Mint);
-                var name = new Rect(draw.Rect.Left + Px(33), draw.Rect.Top, draw.Rect.Right - Px(5), draw.Rect.Bottom);
-                PaintText(draw.DC, page.Peers[(int)draw.ItemId].Name, ref name, ink);
-            }
+            using var resource = typeof(PairingWindow).Assembly.GetManifestResourceStream("Storage.Service.Pairing.Devices.xaml")
+                ?? throw new InvalidOperationException("The Devices layout is missing.");
+            using var reader = new StreamReader(resource);
+            var layout = root = (Grid)XamlReader.Load(reader.ReadToEnd());
+            peers = new ViewList(C<ListView>("PeerList"), deviceRows: true);
+            layout.Loaded += OnLoaded;
+            return layout;
         }
-        else
+
+        internal void Detach()
         {
-            var button = controls.Find(control => control.Handle == draw.Hwnd && control.Glyph != DeviceGlyph.None);
-            if (button is null) return false;
-            PaintFill(draw.DC, ref draw.Rect, highContrast ? GetSysColor(selected ? 13 : 5) : selected ? Pressed : Slate);
-            uint ink = highContrast ? GetSysColor(disabled ? 17 : selected ? 14 : 8)
-                : disabled ? Divider : button.Glyph == DeviceGlyph.Pair || selected || focused ? Mint : Muted;
-            if (button.Glyph is DeviceGlyph.Text or DeviceGlyph.Danger)
+            if (root is null) return;
+            Clear();
+            root.Loaded -= OnLoaded;
+            if (xamlRoot is not null) xamlRoot.Changed -= OnRasterizationChanged;
+            xamlRoot = null;
+            root = null;
+            peers = null;
+        }
+
+        private void OnLoaded(object sender, RoutedEventArgs args)
+        {
+            if (!ReferenceEquals(sender, root) || root?.XamlRoot is not { } loaded || ReferenceEquals(xamlRoot, loaded)) return;
+            if (xamlRoot is not null) xamlRoot.Changed -= OnRasterizationChanged;
+            xamlRoot = loaded;
+            xamlRoot.Changed += OnRasterizationChanged;
+            RenderQr();
+        }
+
+        private T C<T>(string name) where T : FrameworkElement =>
+            (T)(root?.FindName(name) ?? throw new InvalidOperationException("Missing Devices control: " + name));
+
+        public void ShowDevices()
+        {
+            Clear();
+            C<ScrollViewer>("WorkflowSection").Visibility = Visibility.Collapsed;
+            C<Grid>("DevicesSection").Visibility = Visibility.Visible;
+        }
+
+        public void ShowWorkflow(string title, string help)
+        {
+            Clear();
+            C<TextBlock>("WorkflowTitle").Text = title;
+            C<TextBlock>("WorkflowHelp").Text = help;
+            C<Grid>("DevicesSection").Visibility = Visibility.Collapsed;
+            var workflow = C<ScrollViewer>("WorkflowSection");
+            workflow.Visibility = Visibility.Visible;
+            workflow.ChangeView(null, 0, null, disableAnimation: true);
+        }
+
+        public void Clear()
+        {
+            if (root is null) return;
+            var closing = dialog;
+            dialog = null;
+            closing?.Hide();
+            ClearDetails();
+            ShowQr(null);
+            peers?.ResetPeerList();
+            var actions = C<StackPanel>("PairActions").Children;
+            while (actions.Count > 1) actions.RemoveAt(actions.Count - 1);
+            foreach (string name in new[] { "DeviceStatus", "DevicesCommands", "WorkflowBody", "WorkflowCommands" })
+                C<StackPanel>(name).Children.Clear();
+        }
+
+        public void ClearDetails()
+        {
+            var retiring = menu;
+            menu = null;
+            menuOpen = false;
+            retiring?.Hide();
+            C<TextBlock>("PeerTitle").Text = "";
+            C<TextBlock>("PeerTitle").Visibility = Visibility.Collapsed;
+            foreach (string name in new[] { "Details", "DetailActions", "DetailCommands" })
+                C<StackPanel>(name).Children.Clear();
+        }
+
+        public IPairingControl PairAction(Action action)
+        {
+            var button = IconButton("Pair a device", "\uE710");
+            button.Click += (_, _) => action();
+            C<StackPanel>("PairActions").Children.Add(button);
+            return new ViewControl(button);
+        }
+
+        public IPairingControl DeviceActions(Action delete)
+        {
+            var button = IconButton("More device actions", "\uE712");
+            var flyout = menu = new MenuFlyout();
+            var item = new MenuFlyoutItem { Text = "Delete device", Icon = new SymbolIcon(Symbol.Delete) };
+            item.Click += (_, _) => { if (ReferenceEquals(menu, flyout)) delete(); };
+            flyout.Items.Add(item);
+            flyout.Opening += (_, _) => { if (ReferenceEquals(menu, flyout)) menuOpen = true; };
+            flyout.Closed += (_, _) => { if (ReferenceEquals(menu, flyout)) menuOpen = false; };
+            button.Flyout = flyout;
+            C<StackPanel>("DetailActions").Children.Add(button);
+            return new ViewControl(button);
+        }
+
+        public IPairingControl CloseDetails(Action action)
+        {
+            var button = IconButton("Close device details", "\uE711");
+            button.Click += (_, _) => action();
+            C<StackPanel>("DetailActions").Children.Add(button);
+            return new ViewControl(button);
+        }
+
+        public async Task<bool> ConfirmDeletionAsync(string peerName)
+        {
+            if (root?.XamlRoot is not { } current || dialog is not null) return false;
+            var confirming = new ContentDialog
             {
-                bool danger = button.Glyph == DeviceGlyph.Danger;
-                uint edge = highContrast ? ink : danger ? DangerEdge : Divider;
-                nint pen = CreatePen(0, Math.Max(1, Px(1)), edge);
-                if (pen != 0)
+                XamlRoot = current,
+                Title = $"Remove {peerName}?",
+                Content = new TextBlock
                 {
-                    nint oldPen = SelectObject(draw.DC, pen), oldBrush = SelectObject(draw.DC, GetStockObject(5));
-                    RoundRect(draw.DC, draw.Rect.Left, draw.Rect.Top, draw.Rect.Right, draw.Rect.Bottom, Px(7), Px(7));
-                    SelectObject(draw.DC, oldBrush);
-                    SelectObject(draw.DC, oldPen);
-                    DeleteObject(pen);
-                }
-                var label = new Rect(draw.Rect.Left + Px(6), draw.Rect.Top, draw.Rect.Right - Px(6), draw.Rect.Bottom);
-                PaintText(draw.DC, button.Text, ref label, highContrast ? ink : disabled ? Muted : danger ? DangerText : SlateText, center: true);
-            }
-            else PaintGlyph(draw.DC, (draw.Rect.Left + draw.Rect.Right) / 2, (draw.Rect.Top + draw.Rect.Bottom) / 2, button.Glyph, ink);
-        }
-        if (focused && (draw.State & 0x0200) == 0) DrawFocusRect(draw.DC, ref draw.Rect); // ODS_NOFOCUSRECT
-        return true;
-    }
-
-    private void PaintText(nint dc, string text, ref Rect rect, uint ink, bool center = false)
-    {
-        nint oldFont = SelectObject(dc, bodyFont);
-        SetTextColor(dc, ink);
-        SetBkMode(dc, 1); // TRANSPARENT
-        DrawText(dc, text, -1, ref rect, 0x8824u | (center ? 1u : 0)); // ellipsis, no prefix, single line, vertically centered
-        SelectObject(dc, oldFont);
-    }
-
-    private void PaintDeviceIcon(nint dc, int x, int y, uint ink)
-    {
-        // The pairing record carries no platform hint. Use a generic device glyph.
-        nint pen = CreatePen(0, Math.Max(1, Px(1)), ink);
-        if (pen == 0) return;
-        nint oldPen = SelectObject(dc, pen), oldBrush = SelectObject(dc, GetStockObject(5)); // NULL_BRUSH
-        RoundRect(dc, x - Px(7), y - Px(7), x + Px(8), y + Px(8), Px(3), Px(3));
-        Stroke(dc, x - Px(2), y + Px(4), x + Px(3), y + Px(4));
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(pen);
-    }
-
-    private void PaintGlyph(nint dc, int x, int y, DeviceGlyph glyph, uint ink)
-    {
-        int reach = Px(6);
-        if (glyph == DeviceGlyph.More)
-        {
-            int dot = Math.Max(1, Px(2));
-            for (int i = -1; i <= 1; i++)
+                    Text = "This PC will forget the pairing and remove its saved routes to this device. No files will be deleted. To connect again, pair the devices again.",
+                    TextWrapping = TextWrapping.Wrap
+                },
+                CloseButtonText = "Cancel",
+                PrimaryButtonText = "Delete device",
+                DefaultButton = ContentDialogButton.Close
+            };
+            if (menuOpen) menu?.Hide();
+            dialog = confirming;
+            try
             {
-                int left = x + i * Px(5) - dot / 2;
-                var rect = new Rect(left, y - dot / 2, left + dot, y - dot / 2 + dot);
-                PaintFill(dc, ref rect, ink);
+                return await confirming.ShowAsync() == ContentDialogResult.Primary && ReferenceEquals(dialog, confirming);
             }
-            return;
+            finally { if (ReferenceEquals(dialog, confirming)) dialog = null; }
         }
-        nint pen = CreatePen(0, Math.Max(1, Px(2)), ink);
-        if (pen == 0) return;
-        nint old = SelectObject(dc, pen);
-        if (glyph == DeviceGlyph.Pair)
-        {
-            Stroke(dc, x - reach, y, x + reach + 1, y);
-            Stroke(dc, x, y - reach, x, y + reach + 1);
-        }
-        else
-        {
-            Stroke(dc, x - reach, y - reach, x + reach + 1, y + reach + 1);
-            Stroke(dc, x - reach, y + reach, x + reach + 1, y - reach - 1);
-        }
-        SelectObject(dc, old);
-        DeleteObject(pen);
-    }
 
-    private static void Stroke(nint dc, int x1, int y1, int x2, int y2)
-    {
-        MoveToEx(dc, x1, y1, 0);
-        LineTo(dc, x2, y2);
-    }
+        public IPairingText Label(string text, PairingArea area, PairingTextStyle style)
+        {
+            if (area == PairingArea.Detail && style == PairingTextStyle.Heading)
+                return new ViewText(C<TextBlock>("PeerTitle"), text);
+            var label = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            if (style == PairingTextStyle.Code)
+            {
+                label.FontFamily = new FontFamily("Consolas");
+                label.FontSize = 38;
+            }
+            if (area == PairingArea.DeviceStatus) AutomationProperties.SetLiveSetting(label, AutomationLiveSetting.Polite);
+            Panel(area).Children.Add(label);
+            return new ViewText(label, text);
+        }
 
-    private static void PaintFill(nint dc, ref Rect rect, uint color)
-    {
-        nint brush = CreateSolidBrush(color);
-        if (brush == 0) return;
-        FillRect(dc, ref rect, brush);
-        DeleteObject(brush);
+        public IPairingControl Button(string text, Action action, PairingArea area)
+        {
+            var button = new Button { Content = text };
+            button.Click += (_, _) => action();
+            Panel(area).Children.Add(button);
+            return new ViewControl(button);
+        }
+
+        public IPairingList List(string name, double height, PairingArea area)
+        {
+            var panel = Panel(area);
+            var heading = new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap };
+            var list = new ListView { Height = height, SelectionMode = ListViewSelectionMode.Single };
+            AutomationProperties.SetName(list, name);
+            panel.Children.Add(heading);
+            panel.Children.Add(list);
+            return new ViewList(list, heading);
+        }
+
+        public IPairingInput Edit(string name, int limit, string placeholder)
+        {
+            var edit = new TextBox { Header = name, PlaceholderText = placeholder, MaxLength = limit };
+            C<StackPanel>("WorkflowBody").Children.Add(edit);
+            return new ViewInput(edit);
+        }
+
+        private StackPanel Panel(PairingArea area) => C<StackPanel>(area switch
+        {
+            PairingArea.Body => "WorkflowBody",
+            PairingArea.Commands => "WorkflowCommands",
+            PairingArea.Detail => "Details",
+            PairingArea.DetailCommands => "DetailCommands",
+            PairingArea.DeviceStatus => "DeviceStatus",
+            PairingArea.DeviceCommands => "DevicesCommands",
+            _ => throw new ArgumentOutOfRangeException(nameof(area))
+        });
+
+        public void ShowQr(BitMatrix? modules)
+        {
+            qr = modules;
+            qrPixelPitch = 0;
+            RenderQr();
+        }
+
+        private void OnRasterizationChanged(XamlRoot sender, XamlRootChangedEventArgs args) => RenderQr();
+
+        private void RenderQr()
+        {
+            var image = C<Image>("PairingQr");
+            if (qr is not { } modules)
+            {
+                image.Source = null;
+                image.Visibility = Visibility.Collapsed;
+                return;
+            }
+            // Render whole device pixels per module, preserving the encoder's white quiet zone.
+            double scale = xamlRoot?.RasterizationScale ?? 1;
+            int pitch = Math.Max(1, (int)(240 * scale) / modules.Width);
+            int width = pitch * modules.Width, height = pitch * modules.Height;
+            if (pitch != qrPixelPitch)
+            {
+                var bitmap = new WriteableBitmap(width, height);
+                var row = new byte[width * 4];
+                using (var pixels = bitmap.PixelBuffer.AsStream())
+                {
+                    for (int y = 0; y < modules.Height; y++)
+                    {
+                        for (int x = 0; x < width; x++)
+                        {
+                            byte value = modules[x / pitch, y] ? (byte)0 : (byte)255;
+                            int offset = x * 4;
+                            row[offset] = row[offset + 1] = row[offset + 2] = value;
+                            row[offset + 3] = 255;
+                        }
+                        for (int repeat = 0; repeat < pitch; repeat++) pixels.Write(row);
+                    }
+                }
+                bitmap.Invalidate();
+                image.Source = bitmap;
+                qrPixelPitch = pitch;
+            }
+            image.Width = width / scale;
+            image.Height = height / scale;
+            image.Visibility = Visibility.Visible;
+        }
+
+        private static Button IconButton(string name, string glyph)
+        {
+            var button = new Button
+            {
+                Content = Icon(glyph),
+                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                BorderThickness = new Thickness(0),
+                MinWidth = 36,
+                MinHeight = 36,
+                Padding = new Thickness(6)
+            };
+            AutomationProperties.SetName(button, name);
+            ToolTipService.SetToolTip(button, name);
+            return button;
+        }
+
+        private static FontIcon Icon(string glyph)
+        {
+            var icon = new FontIcon { Glyph = glyph, FontSize = 16 };
+            AutomationProperties.SetAccessibilityView(icon, AccessibilityView.Raw);
+            return icon;
+        }
+
+        private class ViewControl(FrameworkElement element) : IPairingControl
+        {
+            public bool Enabled
+            {
+                get => element is not Control control || control.IsEnabled;
+                set { if (element is Control control) control.IsEnabled = value; }
+            }
+            public virtual bool Visible
+            {
+                get => element.Visibility == Visibility.Visible;
+                set => element.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+            }
+            public bool HasFocus => element is Control { FocusState: not FocusState.Unfocused };
+            public void Focus()
+            {
+                if (element is not Control control) return;
+                if (control.IsLoaded) control.Focus(FocusState.Programmatic);
+                else
+                {
+                    void OnLoaded(object sender, RoutedEventArgs args)
+                    {
+                        control.Loaded -= OnLoaded;
+                        if (control.IsEnabled && control.Visibility == Visibility.Visible) control.Focus(FocusState.Programmatic);
+                    }
+                    control.Loaded += OnLoaded;
+                }
+            }
+        }
+
+        private sealed class ViewText : ViewControl, IPairingText
+        {
+            private readonly TextBlock label;
+            internal ViewText(TextBlock label, string text) : base(label)
+            {
+                this.label = label;
+                Text = text;
+            }
+            public string Text { get => label.Text; set { label.Text = value; Visible = value.Length != 0; } }
+        }
+
+        private sealed class ViewInput(TextBox edit) : IPairingInput { public string Text { get => edit.Text; set => edit.Text = value; } }
+
+        private sealed class ViewList : ViewControl, IPairingList
+        {
+            private readonly ListView list;
+            private readonly TextBlock? heading;
+            private readonly bool deviceRows;
+            internal ViewList(ListView list, TextBlock? heading = null, bool deviceRows = false) : base(list)
+            {
+                this.list = list;
+                this.heading = heading;
+                this.deviceRows = deviceRows;
+                list.SelectionChanged += (_, _) => SelectionChanged?.Invoke();
+            }
+            public override bool Visible
+            {
+                get => base.Visible;
+                set
+                {
+                    base.Visible = value;
+                    if (heading is not null) heading.Visibility = value ? Visibility.Visible : Visibility.Collapsed;
+                }
+            }
+            public int SelectedIndex { get => list.SelectedIndex; set => list.SelectedIndex = value; }
+            public event Action? SelectionChanged;
+            public void Clear() => list.Items.Clear();
+            internal void ResetPeerList()
+            {
+                SelectionChanged = null;
+                Clear();
+            }
+            public void Add(string label)
+            {
+                if (!deviceRows) { list.Items.Add(label); return; }
+                var row = new Grid { ColumnSpacing = 8 };
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                row.Children.Add(Icon("\uE770"));
+                var name = new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+                Grid.SetColumn(name, 1);
+                row.Children.Add(name);
+                var item = new ListViewItem { Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch };
+                AutomationProperties.SetName(item, label);
+                list.Items.Add(item);
+            }
+        }
     }
 }

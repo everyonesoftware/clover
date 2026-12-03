@@ -1,55 +1,48 @@
-using static Storage.Service.TrayWin32;
-
 namespace Storage.Service.Pairing;
 
-internal sealed partial class PairingWindow
+internal sealed partial class PairingWindowController
 {
-    private const int DetailLeft = 197, DetailWidth = 296;
-    private nint deviceList;
     private DevicesPage? devicesPage;
-    private Action? dismissDeviceAction;
 
-    private sealed class DevicesPage(int generation, nint status)
+    private sealed class DevicesPage(int generation, IPairingText status, IPairingList list)
     {
         internal int Generation { get; } = generation;
-        internal nint Status { get; } = status;
-        internal List<PairedDevice> Peers { get; } = [];
-        internal List<nint> Detail { get; } = [];
-        internal bool CanHost { get; set; }
+        internal IPairingText Status { get; } = status;
+        internal IPairingList List { get; } = list;
+        internal IReadOnlyList<PairedDevice> Peers { get; set; } = Array.Empty<PairedDevice>();
         internal PairedDevice? Selected { get; set; }
         internal bool Confirming { get; set; }
         internal int DetailVersion { get; set; }
-        internal nint More { get; set; }
-        internal nint RouteList { get; set; }
     }
 
     private void ShowDevices(string? notice = null, PairedDevice? select = null)
     {
         ResetPage();
+        view.ShowDevices();
         connectionPeer = null;
         if (pairingUncertain) notice = UncertainNotice;
-        Add("Static", "Paired devices", 24, 26, 114, 28, 0x80);
-        // Keep actual list strings for MSAA/UIA. Only the row paint is custom.
-        deviceList = Add("ListBox", "", 24, 62, 146, 247, 0x00210151, DeviceList);
-        ResizeDeviceRows(); // LBS_OWNERDRAWFIXED | LBS_HASSTRINGS, in addition to the standard styles.
-        EnableWindow(deviceList, false);
-        nint status = Label(notice ?? "Loading paired devices…", 318, 49);
-        var page = devicesPage = new DevicesPage(generation, status);
-        nint join = Button("Join a network", 24, 370, 122, ShowJoin);
-        ShowWindow(join, 0);
-        EnableWindow(join, false);
-        nint refresh = Button("Refresh", 412, 370, 81, () => ShowDevices(notice, page.Selected));
-        RenderDevice(page, null);
-        if (attempt is not null)
+        var list = view.Peers;
+        list.Enabled = false;
+        var status = view.Label(notice ?? "Loading paired devices…", PairingArea.DeviceStatus);
+        var page = devicesPage = new DevicesPage(generation, status, list);
+        var join = Button("Join a network", ShowJoin, PairingArea.DeviceCommands);
+        join.Visible = join.Enabled = false;
+        var refresh = Button("Refresh", () => ShowDevices(notice, page.Selected), PairingArea.DeviceCommands);
+        list.SelectionChanged += () =>
         {
-            // Existing protocol work may be completing even after Close or Cancel.
-            SetWindowText(status, "Finishing the previous operation…");
-        }
-        Focus(refresh);
+            if (!Current(page.Generation) || page.Confirming || attempt is not null) return;
+            int index = list.SelectedIndex;
+            var peer = index >= 0 && index < page.Peers.Count ? page.Peers[index] : null;
+            if (!ReferenceEquals(page.Selected, peer)) RenderDevice(page, peer);
+        };
+        RenderDevice(page, null);
+        if (attempt is not null) status.Text = "Finishing the previous operation…";
+        refresh.Focus();
         _ = LoadDevicesAsync(page, join, refresh, notice, select);
     }
 
-    private async Task LoadDevicesAsync(DevicesPage page, nint join, nint refresh, string? notice, PairedDevice? select)
+    private async Task LoadDevicesAsync(DevicesPage page, IPairingControl join, IPairingControl refresh,
+        string? notice, PairedDevice? select)
     {
         try
         {
@@ -57,25 +50,18 @@ internal sealed partial class PairingWindow
             post(() =>
             {
                 if (!Current(page.Generation)) return;
-                foreach (var device in devices)
-                    if (SendText(deviceList, 0x0180, 0, device.Name) >= 0) page.Peers.Add(device);
-                InvalidateRect(deviceList, 0, true);
+                page.Peers = devices;
+                foreach (var device in devices) page.List.Add(device.Name);
                 if (attempt is not null) return;
-                page.CanHost = !devices.Any(d => d.IsCoordinator);
-                bool hasPeers = page.Peers.Count > 0;
-                EnableWindow(deviceList, hasPeers);
-                bool canJoin = devices.Count == 0;
-                ShowWindow(join, canJoin ? 5 : 0);
-                EnableWindow(join, canJoin);
-                nint pair = page.CanHost ? IconButton("Pair a device", DeviceGlyph.Pair, 138, ShowPairingChoices) : 0;
-                SetWindowText(page.Status, notice ?? (canJoin ? "No paired devices yet." : ""));
-                int index = select is null ? -1 : page.Peers.FindIndex(peer => SameDevice(peer, select));
-                if (index >= 0)
-                {
-                    SendMessage(deviceList, 0x0186, (nuint)index, 0);
-                    RenderDevice(page, page.Peers[index]);
-                }
-                if (GetFocus() == refresh) Focus(hasPeers ? deviceList : pair != 0 ? pair : refresh);
+                bool hasPeers = devices.Count > 0;
+                page.List.Enabled = hasPeers;
+                join.Visible = join.Enabled = !hasPeers;
+                var pair = devices.Any(d => d.IsCoordinator) ? null : view.PairAction(OnCurrentPage(ShowPairingChoices));
+                page.Status.Text = notice ?? (!hasPeers ? "No paired devices yet." : "");
+                if (select is not null)
+                    for (int index = 0; index < devices.Count; index++)
+                        if (SameDevice(devices[index], select)) { page.List.SelectedIndex = index; break; }
+                if (refresh.HasFocus) (hasPeers ? page.List : pair ?? refresh).Focus();
             });
         }
         catch
@@ -83,8 +69,8 @@ internal sealed partial class PairingWindow
             post(() =>
             {
                 if (Current(page.Generation) && attempt is null)
-                    SetWindowText(page.Status, pairingUncertain ? $"Couldn't read paired devices.\r\n{UncertainNotice}"
-                        : "Couldn't read the paired devices. Refresh to try again.");
+                    page.Status.Text = pairingUncertain ? $"Couldn't read paired devices.\r\n{UncertainNotice}"
+                        : "Couldn't read the paired devices. Refresh to try again.";
             });
         }
     }
@@ -92,100 +78,54 @@ internal sealed partial class PairingWindow
     private static bool SameDevice(PairedDevice first, PairedDevice second) =>
         first.Fingerprint == second.Fingerprint && first.NetworkId == second.NetworkId && first.IsCoordinator == second.IsCoordinator;
 
-    private void SelectDevice()
-    {
-        if (devicesPage is not { Confirming: false } page || attempt is not null) return;
-        int index = (int)SendMessage(deviceList, 0x0188, 0, 0); // LB_GETCURSEL
-        var peer = index >= 0 && index < page.Peers.Count ? page.Peers[index] : null;
-        if (!ReferenceEquals(page.Selected, peer)) RenderDevice(page, peer);
-    }
+    private bool CurrentDetail(DevicesPage page, PairedDevice peer, int version) =>
+        Current(page.Generation) && ReferenceEquals(devicesPage, page) && page.DetailVersion == version &&
+        ReferenceEquals(page.Selected, peer) && attempt is null;
 
     private void RenderDevice(DevicesPage page, PairedDevice? peer)
     {
-        ClearDeviceDetail(page);
+        page.DetailVersion++;
         page.Selected = peer;
+        view.ClearDetails();
         if (peer is null)
         {
-            page.Detail.Add(DetailLabel("No device selected.", 28, 32));
+            view.Label("No device selected.", PairingArea.Detail);
             return;
         }
 
-        page.Detail.Add(Add("Static", peer.Name, DetailLeft, 24, 221, 32, 0x4080, font: 3)); // SS_ENDELLIPSIS | SS_NOPREFIX
-        page.Detail.Add(DetailLabel($"Routes from {Environment.MachineName} to {peer.Name}", 63, 53));
-        page.More = IconButton("More device actions", DeviceGlyph.More, 425, () => ToggleDeviceActions(page, peer));
-        page.Detail.Add(page.More);
-        page.Detail.Add(IconButton("Close device details", DeviceGlyph.Close, 461, () =>
-        {
-            SendMessage(deviceList, 0x0186, unchecked((nuint)(-1)), 0);
-            Focus(deviceList);
-            RenderDevice(page, null);
-        }));
-        ShowDeviceRoutes(page, peer);
-    }
-
-    private void ClearDeviceDetail(DevicesPage page)
-    {
-        foreach (nint child in page.Detail)
-        {
-            controls.RemoveAll(control => control.Handle == child);
-            DestroyWindow(child);
-        }
-        page.Detail.Clear();
-        page.DetailVersion++;
-        page.Confirming = false;
-        page.More = 0;
-        page.RouteList = 0;
-        dismissDeviceAction = null;
-    }
-
-    private void ToggleDeviceActions(DevicesPage page, PairedDevice peer)
-    {
-        if (!Current(page.Generation) || !ReferenceEquals(page.Selected, peer)) return;
-        if (dismissDeviceAction is { } dismiss) { dismiss(); return; }
-        nint entry = Button("Delete device", 351, 55, 142, () => ConfirmDeviceDeletion(page, peer), destructive: true);
-        SetWindowPos(entry, 0, 0, 0, 0, 0, 0x0013); // HWND_TOP | SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOMOVE
-        page.Detail.Add(entry);
-        dismissDeviceAction = () =>
-        {
-            dismissDeviceAction = null;
-            page.Detail.Remove(entry);
-            controls.RemoveAll(control => control.Handle == entry);
-            DestroyWindow(entry);
-            Focus(page.More);
-        };
-        Focus(entry);
-    }
-
-    private void ConfirmDeviceDeletion(DevicesPage page, PairedDevice peer)
-    {
-        if (!Current(page.Generation) || !ReferenceEquals(page.Selected, peer) || attempt is not null) return;
-        ClearDeviceDetail(page);
-        page.Confirming = true;
         int version = page.DetailVersion;
-        var enabled = controls.Where(control => IsWindowEnabled(control.Handle)).Select(control => control.Handle).ToArray();
-        foreach (nint control in enabled) EnableWindow(control, false);
-        bool StillConfirming() => Current(page.Generation) && page.Confirming && page.DetailVersion == version &&
-            ReferenceEquals(page.Selected, peer) && attempt is null;
-        void Cancel()
+        view.Label(peer.Name, PairingArea.Detail, PairingTextStyle.Heading);
+        view.Label($"Routes from {Environment.MachineName} to {peer.Name}", PairingArea.Detail);
+        IPairingControl? more = null;
+        more = view.DeviceActions(() =>
         {
-            if (!StillConfirming()) return;
-            foreach (nint control in enabled) EnableWindow(control, true);
-            RenderDevice(page, peer);
-            Focus(page.More);
-        }
-        page.Detail.Add(DetailLabel($"Remove {peer.Name}?", 26, 63));
-        page.Detail.Add(DetailLabel("This PC will forget the pairing and remove its saved routes to this device. No files will be deleted. To connect again, pair the devices again.", 96, 121));
-        nint cancel = Button("Cancel", DetailLeft, 231, 93, Cancel);
-        page.Detail.Add(cancel);
-        page.Detail.Add(Button("Delete device", DetailLeft + 103, 231, 131, () =>
+            if (CurrentDetail(page, peer, version) && !page.Confirming)
+                _ = ConfirmDeviceDeletionAsync(page, peer, version, more!);
+        });
+        view.CloseDetails(() =>
         {
-            if (!StillConfirming()) return;
+            if (!CurrentDetail(page, peer, version) || page.Confirming) return;
+            page.List.SelectedIndex = -1;
+            page.List.Focus();
+        });
+        ShowDeviceRoutes(page, peer, version);
+    }
+
+    private async Task ConfirmDeviceDeletionAsync(DevicesPage page, PairedDevice peer, int version, IPairingControl more)
+    {
+        page.Confirming = true;
+        bool approved;
+        try { approved = await view.ConfirmDeletionAsync(peer.Name).ConfigureAwait(false); }
+        catch { approved = false; }
+        post(() =>
+        {
+            if (!CurrentDetail(page, peer, version) || !page.Confirming) return;
+            page.Confirming = false;
+            if (!approved) { more.Focus(); return; }
             var operation = attempt = new CancellationTokenSource();
             Page("Deleting device…", $"Removing the pairing with {peer.Name} from this PC.");
             _ = DeleteDeviceAsync(generation, peer, operation);
-        }, destructive: true));
-        dismissDeviceAction = Cancel;
-        Focus(cancel);
+        });
     }
 
     private async Task DeleteDeviceAsync(int page, PairedDevice peer, CancellationTokenSource operation)
@@ -204,40 +144,44 @@ internal sealed partial class PairingWindow
             operation.Dispose();
             if (!ReferenceEquals(attempt, operation)) return;
             attempt = null;
-            if (hwnd != 0 && running()) ShowDevices(notice, Current(page) && !removed ? peer : null);
+            if (open && running()) ShowDevices(notice, Current(page) && !removed ? peer : null);
         });
     }
 
-    private nint DetailLabel(string text, int y, int height) => Add("Static", text, DetailLeft, y, DetailWidth, height, 0x80);
-
-    private void ShowDeviceRoutes(DevicesPage page, PairedDevice peer)
+    private void ShowDeviceRoutes(DevicesPage page, PairedDevice peer, int version)
     {
-        nint list = page.RouteList = Add("ListBox", "", DetailLeft, 200, DetailWidth, 62, 0x00210100, NearbyList);
-        ShowWindow(list, 0);
-        EnableWindow(list, false);
-        page.Detail.Add(list);
-        nint status = DetailLabel("Reading routes…", 156, 42);
-        page.Detail.Add(status);
+        var status = view.Label("Reading routes…", PairingArea.Detail);
+        var list = view.List("Saved routes", 100, PairingArea.Detail);
+        list.Visible = list.Enabled = false;
         var displayed = new List<ConnectionRoute>();
         bool canAdd = false;
-        nint add = Button("Add connection", DetailLeft, 119, 133, () =>
+        bool CanAct() => CurrentDetail(page, peer, version) && !page.Confirming;
+        var add = Button("Add connection", () =>
         {
-            if (!canAdd || !Current(page.Generation) || page.Confirming || !ReferenceEquals(page.Selected, peer)) return;
+            if (!CanAct() || !canAdd) return;
             connectionPeer = peer;
             ShowConnectionModes(host: false);
-        });
-        nint test = Button("Test connections", DetailLeft + 141, 119, 141, () =>
+        }, PairingArea.DetailCommands);
+        var test = Button("Test connections", () =>
         {
+            if (!CanAct() || displayed.Count == 0) return;
             connectionPeer = peer;
             StartConnectionOperation("Checking saved connections…", async (ct, _) =>
             {
                 var success = await pairing.TestRoutesAsync(peer, ct).ConfigureAwait(false);
                 return $"Verified {success.Host}:{success.Port}.";
             });
-        });
-        nint remove = Button("Remove route", DetailLeft, 268, 115, () =>
+        }, PairingArea.DetailCommands);
+        var listen = Button("Open trusted listener", () =>
         {
-            int index = (int)SendMessage(list, 0x0188, 0, 0);
+            if (!CanAct()) return;
+            connectionPeer = peer;
+            ShowConnectionModes(host: true);
+        }, PairingArea.DetailCommands);
+        var remove = Button("Remove route", () =>
+        {
+            if (!CanAct()) return;
+            int index = list.SelectedIndex;
             if (index < 0 || index >= displayed.Count) return;
             var route = displayed[index];
             connectionPeer = peer;
@@ -246,16 +190,8 @@ internal sealed partial class PairingWindow
                 await pairing.RemoveRouteAsync(peer, route, ct).ConfigureAwait(false);
                 return "";
             });
-        });
-        nint listen = Button("Open trusted listener", DetailLeft + 124, 268, 158, () =>
-        {
-            connectionPeer = peer;
-            ShowConnectionModes(host: true);
-        });
-        page.Detail.AddRange([add, test, remove, listen]);
-        ShowWindow(remove, 0);
-        foreach (nint button in new[] { add, test, remove }) EnableWindow(button, false);
-        int version = page.DetailVersion;
+        }, PairingArea.DetailCommands);
+        remove.Visible = add.Enabled = test.Enabled = remove.Enabled = false;
         _ = LoadAsync();
 
         async Task LoadAsync()
@@ -265,27 +201,23 @@ internal sealed partial class PairingWindow
             catch { /* The peer or local state may have changed; do not present stale routes. */ }
             post(() =>
             {
-                if (!Current(page.Generation) || page.DetailVersion != version) return;
+                if (!CurrentDetail(page, peer, version)) return;
                 if (saved is null)
                 {
-                    SetWindowText(status, "Couldn't read routes for this device. Refresh to try again.");
+                    status.Text = "Couldn't read routes for this device. Refresh to try again.";
                     return;
                 }
                 foreach (var route in saved.Routes.OrderBy(route => route.Mode))
-                    if (SendText(list, 0x0180, 0, $"{route.Host}:{route.Port}") >= 0) displayed.Add(route);
-                canAdd = saved.CanAdd;
-                EnableWindow(add, canAdd);
-                EnableWindow(test, displayed.Count > 0);
-                EnableWindow(remove, displayed.Count > 0);
-                if (displayed.Count > 0)
                 {
-                    EnableWindow(list, true);
-                    SendMessage(list, 0x0186, 0, 0);
-                    ShowWindow(list, 5);
-                    ShowWindow(remove, 5);
+                    list.Add($"{ModeLabel(route.Mode)} · {route.Host}:{route.Port}");
+                    displayed.Add(route);
                 }
-                SetWindowText(status, !canAdd ? "Delete this pairing and pair again with current versions to add routes."
-                    : displayed.Count == 0 ? "No routes from this PC." : "");
+                canAdd = saved.CanAdd;
+                add.Enabled = canAdd;
+                test.Enabled = remove.Enabled = list.Enabled = list.Visible = remove.Visible = displayed.Count > 0;
+                if (displayed.Count > 0) list.SelectedIndex = 0;
+                status.Text = !canAdd ? "Delete this pairing and pair again with current versions to add routes."
+                    : displayed.Count == 0 ? "No routes from this PC." : "";
             });
         }
     }

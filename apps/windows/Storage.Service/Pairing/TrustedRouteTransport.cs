@@ -53,7 +53,7 @@ internal static class TrustedRouteTransport
             {
                 if (!current.Any(endpoint => PairingNetwork.SameEndpoint(endpoint, selected)))
                     throw new ConnectionUnavailableException("The selected adapter or address is no longer available.");
-                return [selected.Scope];
+                return new[] { selected.Scope };
             }
             if (current.Count == 0 || (route.Mode == PairingMode.Tailscale && current.Count != 1))
                 throw new ConnectionUnavailableException(route.Mode == PairingMode.Lan ? "No LAN adapter is available."
