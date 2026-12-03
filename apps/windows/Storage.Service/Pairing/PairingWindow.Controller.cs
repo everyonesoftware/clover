@@ -39,8 +39,8 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         devicesPage = null;
     }
 
-    private IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands) =>
-        view.Button(text, OnCurrentPage(action), area);
+    private IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false) =>
+        view.Button(text, OnCurrentPage(action), area, primary);
 
     private Action OnCurrentPage(Action action)
     {

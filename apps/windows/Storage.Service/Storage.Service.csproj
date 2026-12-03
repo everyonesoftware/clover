@@ -24,6 +24,7 @@
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
     <ProjectReference Include="../Storage.Client/Storage.Client.csproj" />
     <EmbeddedResource Include="TrayPopup.xaml" LogicalName="Storage.Service.TrayPopup.xaml" />
+    <EmbeddedResource Include="ServiceTheme.xaml" LogicalName="Storage.Service.ServiceTheme.xaml" />
     <EmbeddedResource Include="Pairing/Devices.xaml" LogicalName="Storage.Service.Pairing.Devices.xaml" />
     <Content Remove="Assets/Storage.ico" />
     <None Remove="Assets/Storage.ico" />

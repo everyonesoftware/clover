@@ -40,6 +40,10 @@ public sealed partial class ServiceApplication : Application, IXamlMetadataProvi
         try
         {
             Resources.MergedDictionaries.Add(new XamlControlsResources());
+            using var theme = typeof(ServiceApplication).Assembly.GetManifestResourceStream("Storage.Service.ServiceTheme.xaml")
+                ?? throw new InvalidOperationException("The Storage Service theme is missing.");
+            using var reader = new StreamReader(theme);
+            Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Load(reader.ReadToEnd()));
             tray.Initialize();
         }
         catch (Exception error)

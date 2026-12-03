@@ -16,7 +16,7 @@ internal interface IPairingView
     IPairingControl CloseDetails(Action action);
     Task<bool> ConfirmDeletionAsync(string peerName);
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
-    IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands);
+    IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false);
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
     IPairingInput Edit(string name, int limit, string placeholder = "");
 }

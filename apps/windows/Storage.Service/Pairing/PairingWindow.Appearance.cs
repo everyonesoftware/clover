@@ -1,4 +1,6 @@
 using System.Runtime.InteropServices.WindowsRuntime;
+using Microsoft.UI.System;
+using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Automation.Peers;
@@ -35,6 +37,46 @@ internal sealed partial class PairingWindow
             peers = new ViewList(C<ListView>("PeerList"), deviceRows: true);
             layout.Loaded += OnLoaded;
             return layout;
+        }
+
+        internal void ThemeTitleBar(Window window, Grid layout)
+        {
+            if (!AppWindowTitleBar.IsCustomizationSupported()) return;
+            var heading = C<TextBlock>("DevicesHeading");
+            var title = window.AppWindow.TitleBar;
+            var theme = ThemeSettings.CreateForWindowId(window.AppWindow.Id);
+            var dispatcher = layout.DispatcherQueue;
+            void Apply()
+            {
+                if (!ReferenceEquals(root, layout) || !layout.IsLoaded) return;
+                if (theme.HighContrast)
+                {
+                    title.ResetToDefault();
+                }
+                else if (layout.Background is SolidColorBrush background && heading.Foreground is SolidColorBrush foreground)
+                {
+                    title.BackgroundColor = title.InactiveBackgroundColor = background.Color;
+                    title.ButtonBackgroundColor = title.ButtonInactiveBackgroundColor = background.Color;
+                    title.ForegroundColor = title.ButtonForegroundColor = foreground.Color;
+                    var text = foreground.Color;
+                    var surface = background.Color;
+                    var inactiveText = Microsoft.UI.ColorHelper.FromArgb(255,
+                        (byte)((3 * text.R + surface.R) / 4),
+                        (byte)((3 * text.G + surface.G) / 4),
+                        (byte)((3 * text.B + surface.B) / 4));
+                    title.InactiveForegroundColor = title.ButtonInactiveForegroundColor = inactiveText;
+                }
+            }
+            void OnLoaded(object sender, RoutedEventArgs args) => Apply();
+            void OnThemeChanged(ThemeSettings sender, object args) => dispatcher.TryEnqueue(Apply);
+            layout.Loaded += OnLoaded;
+            theme.Changed += OnThemeChanged;
+            window.Closed += (_, _) =>
+            {
+                theme.Changed -= OnThemeChanged;
+                layout.Loaded -= OnLoaded;
+            };
+            Apply();
         }
 
         internal void Detach()
@@ -141,6 +183,7 @@ internal sealed partial class PairingWindow
             var confirming = new ContentDialog
             {
                 XamlRoot = current,
+                RequestedTheme = root.RequestedTheme,
                 Title = $"Remove {peerName}?",
                 Content = new TextBlock
                 {
@@ -164,7 +207,7 @@ internal sealed partial class PairingWindow
         {
             if (area == PairingArea.Detail && style == PairingTextStyle.Heading)
                 return new ViewText(C<TextBlock>("PeerTitle"), text);
-            var label = new TextBlock { TextWrapping = TextWrapping.Wrap };
+            var label = new TextBlock { TextWrapping = TextWrapping.Wrap, Style = ServiceStyle("ServiceLabel") };
             if (style == PairingTextStyle.Code)
             {
                 label.FontFamily = new FontFamily("Consolas");
@@ -175,9 +218,13 @@ internal sealed partial class PairingWindow
             return new ViewText(label, text);
         }
 
-        public IPairingControl Button(string text, Action action, PairingArea area)
+        public IPairingControl Button(string text, Action action, PairingArea area, bool primary)
         {
-            var button = new Button { Content = text };
+            var button = new Button
+            {
+                Content = text,
+                Style = ServiceStyle(primary ? "ServicePrimaryButton" : "ServiceSecondaryButton")
+            };
             button.Click += (_, _) => action();
             Panel(area).Children.Add(button);
             return new ViewControl(button);
@@ -186,7 +233,7 @@ internal sealed partial class PairingWindow
         public IPairingList List(string name, double height, PairingArea area)
         {
             var panel = Panel(area);
-            var heading = new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap };
+            var heading = new TextBlock { Text = name, TextWrapping = TextWrapping.Wrap, Style = ServiceStyle("ServiceLabel") };
             var list = new ListView { Height = height, SelectionMode = ListViewSelectionMode.Single };
             AutomationProperties.SetName(list, name);
             panel.Children.Add(heading);
@@ -266,7 +313,7 @@ internal sealed partial class PairingWindow
             var button = new Button
             {
                 Content = Icon(glyph),
-                Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
+                Style = ServiceStyle("ServiceSecondaryButton"),
                 BorderThickness = new Thickness(0),
                 MinWidth = 36,
                 MinHeight = 36,
@@ -276,6 +323,8 @@ internal sealed partial class PairingWindow
             ToolTipService.SetToolTip(button, name);
             return button;
         }
+
+        private static Style ServiceStyle(string key) => (Style)Application.Current.Resources[key];
 
         private static FontIcon Icon(string glyph)
         {

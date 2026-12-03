@@ -105,6 +105,8 @@ test('the tray restores its slate palette, command icons and group separators wi
       if (-not $markup.SelectSingleNode($path,$ns)) { throw "Missing tray presentation: $path" }
     }
     Require '/ui:Grid[@RequestedTheme="Dark"]'
+    $tray = $markup
+    [xml]$markup=Get-Content "$dir/ServiceTheme.xaml" -Raw
     foreach ($brush in @{
       TrayBackground='#202C35'; TrayDivider='#40505B'; TrayRunning='#9ECFB6'; TrayError='#EFB779';
       TrayTransition='#B5CFE2'; TrayStopped='#A4B7C5'; AccentButtonBackground='#2A4645'; ToggleSwitchFillOn='#A8DFC5'
@@ -112,6 +114,12 @@ test('the tray restores its slate palette, command icons and group separators wi
       Require "//ui:ResourceDictionary[@x:Key='Default']/ui:SolidColorBrush[@x:Key='$($brush.Key)' and @Color='$($brush.Value)']"
     }
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:SolidColorBrush[@x:Key="TrayBackground" and @Color="{ThemeResource SystemColorWindowColor}"]'
+    Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:SolidColorBrush[@x:Key="TrayText" and @Color="{ThemeResource SystemColorWindowTextColor}"]'
+    Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:StaticResource[@x:Key="ListViewItemBackgroundSelected" and @ResourceKey="SubtleButtonBackgroundPointerOver"]'
+    Require '//ui:Style[@x:Key="ServicePrimaryButton" and @BasedOn="{StaticResource AccentButtonStyle}"]'
+    $markup = $tray
+    Require '/ui:Grid/ui:Border[@Background="{ThemeResource TrayBackground}"]'
+    Require '//ui:Button[@x:Name="Browse" and @Style="{StaticResource ServicePrimaryButton}"]'
     Require '//ui:Image[@Source="ms-appx:///Assets/Storage.ico"]'
     Require '//ui:Ellipse[@Fill="{Binding Foreground, ElementName=Status}"]'
     foreach ($button in 'Browse','StartStop','Restart','Devices','Quit') {
@@ -123,6 +131,8 @@ test('the tray restores its slate palette, command icons and group separators wi
     Write-Output 'TRAY_APPEARANCE_PARSED'
   `);
   assert.match(output, /TRAY_APPEARANCE_PARSED/);
+  const app = read('apps/windows/Storage.Service/ServiceApplication.cs');
+  assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Storage\.Service\.ServiceTheme\.xaml[\s\S]*?Resources\.MergedDictionaries\.Add\(\(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\)\);\s*tray\.Initialize\(\)/);
   const native = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
   assert.match(native, /view\.StartStopGlyph\.Glyph = running \? "\\uE71A" : "\\uE768"/);
   assert.match(native, /view\.StartStopLabel\.Text = running \? "Stop service" : "Start service"/);

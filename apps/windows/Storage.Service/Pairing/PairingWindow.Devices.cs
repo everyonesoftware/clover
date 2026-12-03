@@ -25,7 +25,7 @@ internal sealed partial class PairingWindowController
         list.Enabled = false;
         var status = view.Label(notice ?? "Loading paired devices…", PairingArea.DeviceStatus);
         var page = devicesPage = new DevicesPage(generation, status, list);
-        var join = Button("Join a network", ShowJoin, PairingArea.DeviceCommands);
+        var join = Button("Join a network", ShowJoin, PairingArea.DeviceCommands, primary: true);
         join.Visible = join.Enabled = false;
         var refresh = Button("Refresh", () => ShowDevices(notice, page.Selected), PairingArea.DeviceCommands);
         list.SelectionChanged += () =>

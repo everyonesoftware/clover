@@ -12,9 +12,17 @@ internal static class DevicesXamlContract
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
         if (root.Name != ui + "Grid" || root.Attribute(x + "Class") is not null)
             throw new Exception("Devices must use a runtime-loadable native WinUI Grid.");
+        if ((string?)root.Attribute("RequestedTheme") != "Dark" ||
+            (string?)root.Attribute("Background") != "{ThemeResource TrayBackground}")
+            throw new Exception("Devices must use the tray's dark surface instead of the Windows page background.");
+        if (!root.Descendants(ui + "Border").Any(e => (string?)e.Attribute("Background") == "{ThemeResource TrayDivider}"))
+            throw new Exception("The Devices split-pane divider must use the tray palette.");
         var names = root.Descendants().Where(e => e.Attribute(x + "Name") is not null)
             .ToDictionary(e => (string)e.Attribute(x + "Name")!, e => e.Name);
         var view = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "PairingWindow.Appearance.cs"));
+        if (!view.Contains("title.InactiveForegroundColor = title.ButtonInactiveForegroundColor = inactiveText;", StringComparison.Ordinal) ||
+            !view.Contains("title.ResetToDefault();", StringComparison.Ordinal))
+            throw new Exception("Devices captions must distinguish inactive windows and defer to Windows in high contrast.");
         foreach (Match binding in Regex.Matches(view, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
             RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
         foreach (var name in new[] { "DeviceStatus", "DevicesCommands", "DetailActions", "Details", "DetailCommands", "WorkflowBody", "WorkflowCommands" })

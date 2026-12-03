@@ -1,6 +1,6 @@
 <Grid xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-      Background="{ThemeResource ApplicationPageBackgroundThemeBrush}">
+      RequestedTheme="Dark" Background="{ThemeResource TrayBackground}">
   <Grid x:Name="DevicesSection" Padding="20" RowSpacing="12" ColumnSpacing="16">
     <Grid.RowDefinitions>
       <RowDefinition Height="*" />
@@ -18,13 +18,14 @@
         <RowDefinition Height="*" />
       </Grid.RowDefinitions>
       <StackPanel x:Name="PairActions" Orientation="Horizontal" Spacing="6">
-        <TextBlock Text="Paired devices" FontWeight="SemiBold" VerticalAlignment="Center"
+        <TextBlock x:Name="DevicesHeading" Text="Paired devices" FontWeight="SemiBold" VerticalAlignment="Center"
+                   Foreground="{ThemeResource TrayText}"
                    AutomationProperties.HeadingLevel="Level1" />
       </StackPanel>
       <ListView x:Name="PeerList" Grid.Row="1" SelectionMode="Single" IsItemClickEnabled="False"
                 AutomationProperties.Name="Paired devices" />
     </Grid>
-    <Border Grid.Column="1" Background="{ThemeResource DividerStrokeColorDefaultBrush}" />
+    <Border Grid.Column="1" Background="{ThemeResource TrayDivider}" />
     <ScrollViewer Grid.Column="2" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
                   HorizontalContentAlignment="Stretch">
       <StackPanel Spacing="10">
@@ -34,6 +35,7 @@
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
           <TextBlock x:Name="PeerTitle" FontSize="22" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                     Style="{StaticResource ServiceLabel}"
                      VerticalAlignment="Center" AutomationProperties.HeadingLevel="Level2" Visibility="Collapsed" />
           <StackPanel x:Name="DetailActions" Grid.Column="1" Orientation="Horizontal" Spacing="4" />
         </Grid>
@@ -49,8 +51,9 @@
                 HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
     <StackPanel Spacing="12">
       <TextBlock x:Name="WorkflowTitle" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"
+                 Style="{StaticResource ServiceLabel}"
                  AutomationProperties.HeadingLevel="Level1" />
-      <TextBlock x:Name="WorkflowHelp" TextWrapping="Wrap" />
+      <TextBlock x:Name="WorkflowHelp" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
       <StackPanel x:Name="WorkflowBody" Spacing="8" />
       <Image x:Name="PairingQr" Visibility="Collapsed" HorizontalAlignment="Center"
              AutomationProperties.Name="One-time pairing QR code" />

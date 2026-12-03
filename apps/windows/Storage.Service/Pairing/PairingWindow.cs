@@ -45,6 +45,7 @@ internal sealed partial class PairingWindow : IDisposable
         {
             var root = view.Attach();
             next.Content = root;
+            view.ThemeTitleBar(next, root);
             root.KeyDown += (_, key) =>
             {
                 // Native flyout/dialog own Escape while open. Never route it to the underlying window.

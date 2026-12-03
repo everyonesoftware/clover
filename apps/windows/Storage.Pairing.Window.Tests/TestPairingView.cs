@@ -73,7 +73,7 @@ internal sealed class TestPairingView : IPairingView
 
     public IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal) =>
         Add(new TestControl(this, text, area));
-    public IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands) =>
+    public IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false) =>
         Add(new TestControl(this, text, area, action));
     public IPairingList List(string name, double height, PairingArea area = PairingArea.Body) => Add(new TestList(this, name, area));
     public IPairingInput Edit(string name, int limit, string placeholder = "")

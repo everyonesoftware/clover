@@ -20,7 +20,7 @@ for (const relative of [
   if (bytes.readUInt16LE(0) !== 0x5a4d || bytes.readUInt32LE(offset) !== 0x4550 || bytes.readUInt16LE(offset + 4) !== 0x8664) throw new Error(`Invalid x64 PE: ${relative}`);
   if (relative.endsWith('Browser.dll') && !bytes.includes(Buffer.from('Storage.Browser.Shell.xaml'))) throw new Error('Embedded runtime shell missing.');
   if (relative.endsWith('Service.dll')) {
-    for (const resource of ['Storage.Service.TrayPopup.xaml', 'Storage.Service.Pairing.Devices.xaml']) {
+    for (const resource of ['Storage.Service.TrayPopup.xaml', 'Storage.Service.Pairing.Devices.xaml', 'Storage.Service.ServiceTheme.xaml']) {
       if (!bytes.includes(Buffer.from(resource))) throw new Error(`Missing embedded resource: ${resource}`);
     }
   }
