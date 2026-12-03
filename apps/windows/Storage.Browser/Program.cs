@@ -56,5 +56,6 @@ public sealed partial class StorageApplication : Application, Microsoft.UI.Xaml.
         window.Closed += (_, _) => activation.Dispose();
         window.Activate();
         activation.Attach(action => { _ = window.DispatcherQueue.TryEnqueue(() => action()); }, window.ActivateFromExistingLaunch);
+        _ = window.CheckForUpdatesOnStartupAsync();
     }
 }

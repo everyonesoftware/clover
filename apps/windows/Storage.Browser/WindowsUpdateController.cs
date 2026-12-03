@@ -13,14 +13,15 @@ public interface IWindowsUpdateBackend
 public enum WindowsUpdatePhase { Idle, Checking, Current, Available, Downloading, Verifying, Ready, Restarting, Error, NotInstalled }
 public sealed record WindowsUpdateStatus(WindowsUpdatePhase Phase, string Message, Version? Version = null, int Progress = 0);
 
-/// <summary>Only explicit user actions check, download or apply. No app credentials or repository access.</summary>
+/// <summary>Startup discovers an offer; download and apply require explicit actions.</summary>
 public sealed class WindowsUpdateController(IWindowsUpdateBackend backend, Func<Task> prepareRestart) : IDisposable
 {
     private readonly Func<Task> prepareRestart = prepareRestart;
     private readonly CancellationTokenSource lifetime = new();
     private int busy;
+    private int startupRequested;
     private bool disposed;
-    public WindowsUpdateStatus Status { get; private set; } = new(WindowsUpdatePhase.Idle, "Check for Windows updates when you choose.");
+    public WindowsUpdateStatus Status { get; private set; } = new(WindowsUpdatePhase.Idle, "");
     public event Action<WindowsUpdateStatus>? Changed;
 
     private void Set(WindowsUpdateStatus status)
@@ -30,25 +31,36 @@ public sealed class WindowsUpdateController(IWindowsUpdateBackend backend, Func<
         Changed?.Invoke(status);
     }
 
-    public async Task CheckAsync()
+    public Task CheckOnStartupAsync() => Interlocked.Exchange(ref startupRequested, 1) == 0
+        ? CheckAsync(background: true) : Task.CompletedTask;
+
+    public Task CheckAsync() => CheckAsync(background: false);
+
+    private async Task CheckAsync(bool background)
     {
         if (disposed || Interlocked.CompareExchange(ref busy, 1, 0) != 0) return;
         try
         {
             if (Status.Phase is WindowsUpdatePhase.Ready or WindowsUpdatePhase.Restarting) return;
-            if (!backend.IsInstalled)
-            {
-                Set(new(WindowsUpdatePhase.NotInstalled, "Install Storage using the Windows installer to enable in-app updates. Loose development builds cannot update."));
-                return;
-            }
             Set(new(WindowsUpdatePhase.Checking, "Checking Windows releases…"));
-            var version = await backend.CheckAsync();
-            Set(version is not null && version > backend.CurrentVersion
-                ? new(WindowsUpdatePhase.Available, "", version)
-                : new(WindowsUpdatePhase.Current, "No newer Windows version is available."));
+            // Claim the gate before deferring even the lazy installer lookup.
+            Set(await (background ? Task.Run(DiscoverAsync) : DiscoverAsync()));
         }
         catch { Set(new(WindowsUpdatePhase.Error, "Could not check for updates. Check your connection or try again later; GitHub may be unavailable or rate-limiting requests.")); }
         finally { Interlocked.Exchange(ref busy, 0); }
+    }
+
+    private async Task<WindowsUpdateStatus> DiscoverAsync()
+    {
+        var token = lifetime.Token;
+        token.ThrowIfCancellationRequested();
+        if (!backend.IsInstalled)
+            return new(WindowsUpdatePhase.NotInstalled, "Install Storage using the Windows installer to enable in-app updates. Loose development builds cannot update.");
+        token.ThrowIfCancellationRequested();
+        var version = await backend.CheckAsync();
+        return version is not null && version > backend.CurrentVersion
+            ? new(WindowsUpdatePhase.Available, "", version)
+            : new(WindowsUpdatePhase.Current, "No newer Windows version is available.");
     }
 
     public async Task DownloadAsync()

@@ -15,7 +15,7 @@
     <Button x:Name="ItemsNav" AutomationProperties.Name="All items" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal" Spacing="14"><FontIcon Glyph="&#xE80A;" FontSize="17"/><TextBlock Text="All items"/></StackPanel></Button>
     <Button x:Name="CollectionsNav" AutomationProperties.Name="Collections" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal" Spacing="14"><FontIcon Glyph="&#xE8F1;" FontSize="17"/><TextBlock Text="Collections"/></StackPanel></Button>
    </StackPanel>
-   <Button Grid.Row="2" x:Name="SettingsNav" AutomationProperties.Name="Settings" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal" Spacing="14"><FontIcon Glyph="&#xE713;" FontSize="17"/><TextBlock Text="Settings"/></StackPanel></Button>
+   <Button Grid.Row="2" x:Name="SettingsNav" AutomationProperties.Name="Settings" Style="{StaticResource Nav}"><StackPanel Orientation="Horizontal" Spacing="14"><Grid x:Name="SettingsIconHost"><FontIcon Glyph="&#xE713;" FontSize="17"/></Grid><TextBlock Text="Settings"/></StackPanel></Button>
   </Grid></Border>
   <Grid x:Name="WorkspaceContent" Grid.Column="1" Padding="28,22,28,26" RowSpacing="18"><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
    <Grid><StackPanel Spacing="6"><TextBlock x:Name="Heading" Text="All items" FontSize="28" FontWeight="SemiBold"/><TextBlock x:Name="Subtitle" Text="A place for what matters." Foreground="#A5B7C4" FontSize="13"/></StackPanel><Button x:Name="ImportButton" Content="＋  Import files" HorizontalAlignment="Right" VerticalAlignment="Center" Background="#246B80" BorderThickness="0" Padding="18,10"/></Grid>

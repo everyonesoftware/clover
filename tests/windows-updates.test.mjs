@@ -5,7 +5,7 @@ const root = new URL('../apps/windows/Storage.Browser/', import.meta.url);
 const read = path => fs.readFileSync(new URL(path, root), 'utf8');
 test('Settings uses the published shared package and one native update host without duplicate commands', () => {
   const xaml = read('Shell.xaml');
-  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.12\]"/);
+  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.13\]"/);
   assert.match(xaml, /<ContentControl[^>]*x:Name="UpdatesHost"[^>]*\/>/);
   assert.doesNotMatch(xaml, /x:Name="(?:CheckUpdates|DownloadUpdate|RestartUpdate|UpdateProgress|ApplicationVersion|UpdateStatus)"/);
   assert.doesNotMatch(xaml, /0\.1\.0|not connected to the release feed/);
@@ -89,4 +89,15 @@ test('startup autoapply stays disabled and exact bundled-service hooks survive',
   assert.match(program, /OnBeforeUninstallFastCallback\(_ =>\s*\{\s*try \{ Storage\.Client\.ServiceLifetime\.StopBundled\(service\); \}/);
   assert.match(program, /OnBeforeUpdateFastCallback\(_ => Storage\.Client\.ServiceLifetime\.StopBundled\(service\)\)/);
   assert.match(read('Storage.Browser.csproj'), /PackageReference Include="Velopack" Version="1.2.161"/);
+});
+test('the primary Browser launch starts update discovery after activation, without waiting for Settings or Service', () => {
+  assert.match(read('Program.cs'), /window\.Activate\(\);[\s\S]*?_ = window\.CheckForUpdatesOnStartupAsync\(\);/);
+  assert.match(read('MainWindow.cs'), /CheckForUpdatesOnStartupAsync\(\) => updates\.CheckOnStartupAsync\(\)/);
+  assert.match(read('WindowsUpdateSettings.cs'), /CheckOnStartupAsync\(\) => controller\.CheckOnStartupAsync\(\)/);
+});
+test('the existing Settings navigation button hosts the shared update indicator', () => {
+  const xaml = read('Shell.xaml');
+  assert.match(xaml, /<Button[^>]*x:Name="SettingsNav"[^>]*>[^]*?<Grid x:Name="SettingsIconHost">\s*<FontIcon[^>]*\/>\s*<\/Grid>[^]*?<\/Button>/);
+  assert.match(read('WindowsUpdateSettings.cs'), /panel\.AttachSettingsIndicator\(\(Button\)root\.FindName\("SettingsNav"\), \(Grid\)root\.FindName\("SettingsIconHost"\)\)/);
+  assert.match(read('MainWindow.cs'), /C<Button>\("SettingsNav"\)\.Click \+=.*SetPage\("settings"\)/);
 });

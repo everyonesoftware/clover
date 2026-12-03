@@ -125,6 +125,8 @@ public sealed partial class MainWindow : Window
         return Task.CompletedTask;
     }
 
+    internal Task CheckForUpdatesOnStartupAsync() => updates.CheckOnStartupAsync();
+
     internal void ActivateFromExistingLaunch()
     {
         // An activation wake-up is never permission to start or reconfigure the service.

@@ -1,4 +1,4 @@
-# User-initiated application updates
+# Application updates
 
 ## Scope and delivery
 
@@ -18,7 +18,7 @@ Implementation, compilation, emulator exercise, native Windows upgrade acceptanc
 
 ## Windows
 
-Use the pinned Velopack SDK and existing installer/package identity. Flow: **Check for updates → Download update** with progress → **Restart and install**. Keep startup auto-apply disabled. Only enable install after a verified download and explicit user action. Preserve the existing exact-bundled-service shutdown hooks and repository/consent locations. Uninstalled development builds must not claim that an update can be applied.
+Use the pinned Velopack SDK and existing installer/package identity. The installed Browser checks for an update once on launch, independently of the local Service, then shows the result in Settings’ shared Current Version panel. **Check for updates** remains available for a manual check or retry. **Download update** and **Restart and install** require separate explicit actions. Keep startup auto-apply disabled. Only enable install after a verified download. Preserve the existing exact-bundled-service shutdown hooks and repository/consent locations. Uninstalled development builds must not contact the feed or claim that an update can be applied.
 
 The public feed and full package already form part of Windows release output; Settings must use actual native update APIs rather than launch a browser to the installer. The installed version display must come from build/installation metadata, not the old hardcoded local-slice label.
 

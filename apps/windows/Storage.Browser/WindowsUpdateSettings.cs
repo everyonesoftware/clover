@@ -42,6 +42,7 @@ internal sealed class WindowsUpdateSettings : IDisposable
             ?? assembly.GetName().Version?.ToString() ?? "unknown";
         ((TextBlock)root.FindName("ApplicationBuild")).Text = build;
         panel = new WindowsUpdatesPanel("Storage", build.Split('+')[0]);
+        panel.AttachSettingsIndicator((Button)root.FindName("SettingsNav"), (Grid)root.FindName("SettingsIconHost"));
         ((ContentControl)root.FindName("UpdatesHost")).Content = panel.View;
         backend = new WindowsUpdateBackend();
         controller = new WindowsUpdateController(backend, prepareRestart);
@@ -55,6 +56,8 @@ internal sealed class WindowsUpdateSettings : IDisposable
         notes.Changed += OnNotesChanged;
         Render(controller.Status);
     }
+
+    internal Task CheckOnStartupAsync() => controller.CheckOnStartupAsync();
 
     private async void CheckClicked(object? sender, EventArgs e)
     {
