@@ -6,6 +6,9 @@ import android.app.Activity
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Canvas
+import android.graphics.Color
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
@@ -14,6 +17,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioButton
 import android.widget.TextView
+import androidx.core.view.WindowCompat
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
@@ -46,6 +50,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -58,10 +63,45 @@ class PairingActivityTest {
 
     @After fun restoreBackend() { PairingActivity.backendFactory = PairingActivity.productionBackend }
 
+    @Test fun devicesUsesTheStorageServicePalette() {
+        fixture(PairingBackend({ listOf(peer) }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("Fixture PC")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                val pixel = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                try {
+                    root.background.draw(Canvas(pixel))
+                    assertEquals(Color.parseColor("#202C35"), pixel.getPixel(0, 0))
+                } finally {
+                    pixel.recycle()
+                }
+                val title = root.views<TextView>().single { it.text.toString() == "Your devices" }
+                assertEquals(Color.parseColor("#EAF3F8"), title.currentTextColor)
+                val add = root.views<Button>().single { it.contentDescription == "Add connection" }
+                assertFalse(root.hasText("Test"))
+                assertSame(root.views<TextView>().single { it.text.toString() == "Saved connections" }.parent, add.parent)
+                assertEquals(Color.parseColor("#E0F7EE"), add.currentTextColor)
+                val fill = Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+                try {
+                    val canvas = Canvas(fill)
+                    canvas.translate(-add.width / 2f, -add.height / 2f)
+                    add.background.draw(canvas)
+                    assertEquals(Color.parseColor("#2A4645"), fill.getPixel(0, 0))
+                } finally {
+                    fill.recycle()
+                }
+                val systemBars = WindowCompat.getInsetsController(activity.window, root)
+                assertFalse(systemBars.isAppearanceLightStatusBars)
+                assertFalse(systemBars.isAppearanceLightNavigationBars)
+            }
+        }
+    }
+
     @Test fun pairedDeviceOffersAddingAConnectionWithoutPairingAgain() {
         fixture(PairingBackend({ listOf(peer) }) { _, _, _ -> error("Unexpected enrollment") })
         launch().use { scenario ->
-            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.awaitText("Fixture PC")
             scenario.onActivity { activity ->
                 assertFalse(activity.window.decorView.hasText("Enter address manually"))
                 assertFalse(activity.window.decorView.hasText("Scan QR code"))
@@ -74,12 +114,23 @@ class PairingActivityTest {
     }
 
     @Test fun launcherOffersCameraAndNativeManualEntry(): Unit = launch().use { scenario ->
-        scenario.awaitText("No paired Windows PC.")
+        scenario.awaitText("Pair your first PC")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
             assertTrue(root.hasText("Storage Service"))
             assertTrue(root.views<Button>().any { it.text.toString() == "Scan QR code" })
-            root.button("Enter address manually").performClick()
+            val add = root.button("Add")
+            val heading = root.views<TextView>().single { it.text.toString() == "Your devices" }
+            assertSame(heading.parent, add.parent)
+            assertEquals("Add device", add.contentDescription)
+            assertNotNull(add.compoundDrawablesRelative[0])
+        }
+        scenario.click("Add device")
+        waitFor { popupNode("Scan QR code") != null }
+        clickPopup("Enter address manually")
+        scenario.awaitText("Enter the PC’s address")
+        scenario.onActivity { activity ->
+            val root = activity.window.decorView
             val field = root.views<EditText>().first()
             assertEquals("", field.text.toString())
             for (invalid in listOf("", "https://PC.local", syntheticOffer())) {
@@ -99,6 +150,17 @@ class PairingActivityTest {
             cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
         }) { _, _, _ -> error("Unexpected enrollment") })
         launch().use { scenario ->
+            scenario.awaitText("Saved connections")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertFalse(root.hasText("Open LAN listener"))
+                assertTrue(root.hasText("Connection tools"))
+            }
+            scenario.click("Connection tools")
+            scenario.awaitText("Open LAN listener")
+            scenario.click("Connection tools")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("Open LAN listener")) }
+            scenario.click("Connection tools")
             scenario.click("Open LAN listener")
             scenario.onActivity { activity ->
                 activity.window.decorView.views<EditText>().single().setText("192.168.20.8")
@@ -106,7 +168,7 @@ class PairingActivityTest {
             scenario.click("Start listening")
             scenario.awaitText("LAN listener open at 192.168.20.9:48555 for up to 60 seconds.")
             scenario.click("Cancel")
-            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.awaitText("Fixture PC")
             scenario.awaitText("No saved connections.")
         }
     }
@@ -129,25 +191,94 @@ class PairingActivityTest {
                 saved.get().single()
             }) { _, _, _ -> error("Unexpected enrollment") })
         launch().use { scenario ->
-            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.awaitText("Fixture PC")
             scenario.click("Add connection")
             scenario.click("Tailscale")
             scenario.onActivity { activity ->
                 activity.window.decorView.views<EditText>().first().setText("storage://100.64.10.2:48888")
             }
             scenario.click("Save connection")
-            scenario.awaitText("Tailscale · 100.64.10.2:48888")
+            scenario.awaitText("100.64.10.2:48888")
             scenario.recreate()
-            scenario.awaitText("Tailscale · 100.64.10.2:48888")
-            scenario.click("Test connections")
+            scenario.awaitText("100.64.10.2:48888")
+            scenario.click("Test")
             scenario.awaitText("Couldn’t verify the paired PC and Storage network. No further routes were tried.")
             reject.set(false)
-            scenario.click("Test connections")
+            scenario.click("Test")
             scenario.awaitText("Verified via Tailscale · 100.64.10.2:48888.")
-            scenario.click("Remove Tailscale connection")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("Remove Tailscale connection")) }
+            scenario.click("Tailscale connection options")
+            clickPopup("Remove Tailscale connection")
+            clickPopup("Cancel")
+            assertEquals("100.64.10.2", saved.get().single().host)
+            scenario.click("Tailscale connection options")
+            clickPopup("Remove Tailscale connection")
+            clickPopup("Remove connection")
             scenario.awaitText("No saved connections.")
-            scenario.awaitText("Fixture PC · Paired Windows PC")
+            scenario.awaitText("Fixture PC")
             assertTrue(saved.get().isEmpty())
+        }
+    }
+
+    @Test fun deviceMenuConfirmsRemovalAndReturnsToFirstPairing() {
+        val peers = AtomicReference(listOf(peer))
+        val saved = SavedConnection(PairingMode.TAILSCALE, "100.64.0.24", 48553)
+        fixture(PairingBackend(list = { peers.get() }, routes = { listOf(saved) },
+            unpair = { selected -> assertEquals(peer, selected); peers.set(emptyList()) },
+            reopen = { _, _, _, _ -> error("Unexpected listener") }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("100.64.0.24:48553")
+            instrumentation.waitForIdleSync()
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertTrue(root.hasText("Paired Windows PC"))
+                assertFalse(root.hasText("Test connections"))
+                assertFalse(root.hasText("Add connection"))
+                val heading = root.views<TextView>().single { it.text.toString() == "Saved connections" }
+                val test = root.button("Test")
+                val add = root.views<Button>().single { it.contentDescription == "Add connection" }
+                assertEquals("Add", add.text)
+                assertSame(heading.parent, test.parent)
+                assertSame(heading.parent, add.parent)
+                assertEquals("Test connections", test.contentDescription)
+                assertEquals("Add connection", add.contentDescription)
+                val target = 48 * activity.resources.displayMetrics.density
+                for (action in listOf(test, add)) {
+                    assertNotNull(action.compoundDrawablesRelative[0])
+                    assertTrue(action.isEnabled)
+                    assertTrue(action.width >= target - 0.5f && action.height >= target - 0.5f)
+                    assertEquals(1, action.lineCount)
+                    assertTrue(kotlin.math.abs((heading.top + heading.bottom) - (action.top + action.bottom)) <= 2)
+                }
+                assertFalse(root.hasText("Remove pairing"))
+                assertFalse(root.hasText("Open LAN listener"))
+            }
+            if (InstrumentationRegistry.getArguments().getString("captureCompactList") == "true") {
+                val image = instrumentation.uiAutomation.takeScreenshot()
+                try {
+                    val directory = requireNotNull(instrumentation.targetContext.getExternalFilesDir(null))
+                    directory.resolve("compact-list-fixture.png").outputStream().use {
+                        assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it))
+                    }
+                } finally {
+                    image.recycle()
+                }
+            }
+            scenario.click("Add device")
+            waitFor { popupNode("This phone can pair with one Windows PC at a time. To pair a different PC, open the current PC’s menu and choose Remove pairing first.") != null }
+            clickPopup("OK")
+            scenario.click("Options for Fixture PC")
+            clickPopup("Remove pairing")
+            waitFor { popupNode("Remove pairing with Fixture PC?") != null }
+            clickPopup("Cancel")
+            assertEquals(listOf(peer), peers.get())
+            scenario.click("Options for Fixture PC")
+            clickPopup("Remove pairing")
+            waitFor { popupNode("Remove pairing with Fixture PC?") != null }
+            clickPopup("Remove pairing")
+            scenario.awaitText("Pair your first PC")
+            scenario.awaitText("Scan QR code")
+            assertTrue(peers.get().isEmpty())
         }
     }
 
@@ -241,7 +372,7 @@ class PairingActivityTest {
             }) { _, _, _ -> error("Unexpected enrollment") })
         try {
             launch().use { scenario ->
-                scenario.awaitText("Local network (LAN) · old-pc.local:48553")
+                scenario.awaitText("old-pc.local:48553")
                 scenario.click("Add connection")
                 scenario.onActivity { it.window.decorView.views<EditText>().first().setText(replacement.host) }
                 scenario.click("Save connection")
@@ -265,7 +396,7 @@ class PairingActivityTest {
         val requests = LinkedBlockingQueue<PairingTarget>()
         fixture(PairingBackend({ emptyList() }) { target, _, _ -> requests.add(target); throw IOException("Fixture") })
         launch().use { scenario ->
-            scenario.awaitText("No paired Windows PC.")
+            scenario.awaitText("Pair your first PC")
             scenario.click("Enter address manually")
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
@@ -337,9 +468,9 @@ class PairingActivityTest {
                 assertEquals(true, decisions.poll(10, TimeUnit.SECONDS))
                 complete.countDown()
                 scenario.awaitText("Device paired.")
-                scenario.awaitText("Fixture PC · Paired Windows PC")
+                scenario.awaitText("Fixture PC")
                 scenario.recreate()
-                scenario.awaitText("Fixture PC · Paired Windows PC")
+                scenario.awaitText("Fixture PC")
             }
         } finally { complete.countDown() }
     }
@@ -356,7 +487,7 @@ class PairingActivityTest {
             scenario.click("Codes don’t match")
             assertEquals(false, decisions.poll(10, TimeUnit.SECONDS))
             scenario.awaitText("Pairing was declined. No trust was added by this attempt.")
-            scenario.awaitText("No paired Windows PC.")
+            scenario.awaitText("Pair your first PC")
         }
     }
 
@@ -371,7 +502,7 @@ class PairingActivityTest {
             scenario.awaitText("Do these codes match?")
             scenario.recreate()
             assertEquals(false, decisions.poll(10, TimeUnit.SECONDS))
-            scenario.awaitText("No paired Windows PC.")
+            scenario.awaitText("Pair your first PC")
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 assertFalse(root.hasText("Do these codes match?"))
@@ -395,7 +526,7 @@ class PairingActivityTest {
             scenario.recreate()
             scenario.awaitText("Pairing could not be confirmed. Check the device lists on both devices before trying again.")
             scenario.click("Refresh paired devices")
-            scenario.awaitText("No paired Windows PC.")
+            scenario.awaitText("Pair your first PC")
             assertEquals("pc.local", requests.poll(10, TimeUnit.SECONDS))
             assertNull(requests.poll())
         }
@@ -407,8 +538,9 @@ class PairingActivityTest {
         assertEquals("Revoke camera before running this suite", PackageManager.PERMISSION_DENIED,
             context.checkSelfPermission(Manifest.permission.CAMERA))
         launch().use { scenario ->
-            scenario.awaitText("No paired Windows PC.")
-            scenario.click("Scan QR code")
+            scenario.awaitText("Pair your first PC")
+            scenario.click("Add device")
+            clickPopup("Scan QR code")
             val hasCamera = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
             if (hasCamera) {
                 val automation = instrumentation.uiAutomation
@@ -453,7 +585,7 @@ class PairingActivityTest {
     }
 
     private fun ActivityScenario<Activity>.enterAddress(address: String) {
-        awaitText("No paired Windows PC.")
+        awaitText("Pair your first PC")
         click("Enter address manually")
         onActivity { activity ->
             activity.window.decorView.views<EditText>().first().setText(address)
@@ -464,13 +596,24 @@ class PairingActivityTest {
     private fun ActivityScenario<Activity>.click(label: String) = waitFor {
         var clicked = false
         onActivity { activity ->
-            val button = activity.window.decorView.views<Button>().singleOrNull { it.text.toString() == label }
+            val button = activity.window.decorView.descendants().singleOrNull {
+                it.isClickable && ((it is Button && it.text.toString() == label) || it.contentDescription?.toString() == label)
+            }
             if (button?.isEnabled == true) {
                 clicked = true
                 button.performClick()
             }
         }
         clicked
+    }
+
+    private fun popupNode(label: String) = instrumentation.uiAutomation.rootInActiveWindow?.findNodes()
+        ?.firstOrNull { it.text?.toString()?.equals(label, ignoreCase = true) == true }
+
+    private fun clickPopup(label: String) = waitFor {
+        val node = popupNode(label) ?: return@waitFor false
+        generateSequence(node) { it.parent }.firstOrNull { it.isClickable }
+            ?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
     }
 
     private fun ActivityScenario<Activity>.awaitText(text: String) = waitFor {
