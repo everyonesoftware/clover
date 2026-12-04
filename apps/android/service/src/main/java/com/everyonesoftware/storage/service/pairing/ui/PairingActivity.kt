@@ -37,6 +37,7 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.everyonesoftware.storage.service.R
 import com.everyonesoftware.storage.service.pairing.AndroidPairing
+import com.everyonesoftware.storage.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.storage.service.pairing.ConnectionRejected
 import com.everyonesoftware.storage.service.pairing.ConnectionUnavailable
 import com.everyonesoftware.storage.service.pairing.PairingCancellation
@@ -49,6 +50,7 @@ import com.everyonesoftware.storage.service.pairing.PairingTarget
 import com.everyonesoftware.storage.service.pairing.PairingUncertain
 import com.everyonesoftware.storage.service.pairing.PairingOutcome
 import com.everyonesoftware.storage.service.pairing.SavedConnection
+import com.everyonesoftware.storage.service.pairing.TrustedConnection
 import java.io.IOException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
@@ -244,20 +246,23 @@ class PairingActivity : ComponentActivity() {
                 divider()
             }
         }
-        backend.reopen?.let { reopen ->
+        if (backend.reopen != null || backend.refresh != null) {
             divider(top = 8)
             val tools = deviceAction(R.string.connection_tools, R.drawable.ic_pairing_lan, disclosure = true) {}
             ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_collapsed))
-            var listener: Button? = null
+            val actions = mutableListOf<Button>()
             tools.setOnClickListener {
-                val current = listener
-                if (current == null) {
-                    listener = deviceAction(R.string.connection_listen) { listenerForm(peer, reopen) }
+                if (actions.isEmpty()) {
+                    if (backend.refresh != null) actions += deviceAction(R.string.connection_refresh) { manual(peer, refreshing = true) }
+                    if (backend.reopen != null) {
+                        actions += deviceAction(R.string.connection_listen) { listenerForm(peer, PairingMode.LAN) }
+                        actions += deviceAction(R.string.connection_listen_tailscale) { listenerForm(peer, PairingMode.TAILSCALE) }
+                    }
                     setDisclosureIcon(tools, expanded = true)
                     ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_expanded))
                 } else {
-                    content.removeView(current)
-                    listener = null
+                    actions.forEach(content::removeView)
+                    actions.clear()
                     setDisclosureIcon(tools, expanded = false)
                     ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_collapsed))
                 }
@@ -306,37 +311,54 @@ class PairingActivity : ComponentActivity() {
     private fun routeLabel(route: SavedConnection) = getString(R.string.connection_route,
         getString(routeMode(route)), route.host, route.port)
 
-    private fun listenerForm(peer: PairingPeer, reopen: (PairingPeer, String, PairingCancellation, (SavedConnection) -> Unit) -> Unit) {
-        layout(Page.LISTENER_FORM, R.string.connection_listen)
+    private fun listenerForm(peer: PairingPeer, mode: PairingMode) {
+        val reopen = backend.reopen ?: return
+        val tailscale = mode == PairingMode.TAILSCALE
+        layout(Page.LISTENER_FORM, if (tailscale) R.string.connection_listen_tailscale else R.string.connection_listen)
         text(getString(R.string.pairing_device, peer.name))
-        status(R.string.connection_listen_instructions)
+        status(if (tailscale) R.string.connection_listen_tailscale_instructions else R.string.connection_listen_instructions)
+        val addressError = if (tailscale) R.string.connection_listen_tailscale_address else R.string.connection_listen_address
         val field = EditText(this).apply {
-            setHint(R.string.connection_listen_address)
+            setHint(if (tailscale) R.string.connection_listen_tailscale_hint else R.string.connection_listen_lan_hint)
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_PHONE
             isSaveEnabled = false
         }
         content.addView(field, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        button(R.string.connection_listen_start) {
+        fun start(port: Int) {
             val host = field.text.toString().trim()
-            val address = runCatching { PairingTarget.manual(host, "", PairingMode.LAN).address }.getOrNull()
+            val address = runCatching { PairingTarget.manual(host, "", mode).address }.getOrNull()
             if (address?.hostAddress != host) {
-                field.error = getString(R.string.connection_listen_address)
-                return@button
+                field.error = getString(addressError)
+                return
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)
             connectionWorkWithStatus(R.string.connection_listen_opening) { cancel, update ->
                 try {
-                    reopen(peer, host, cancel) { route -> update(getString(R.string.connection_listen_ready, route.host, route.port)) }
-                    getString(R.string.connection_listen_closed)
+                    val result = reopen(peer, mode, host, port, cancel) { route ->
+                        update(getString(R.string.connection_listen_ready, getString(routeMode(route)), route.host, route.port))
+                    }
+                    result?.let(::refreshSummary) ?: getString(R.string.connection_listen_closed)
                 } catch (_: ConnectionUnavailable) {
                     cancel.check()
-                    getString(R.string.connection_listen_unavailable)
+                    getString(if (tailscale) R.string.connection_listen_tailscale_unavailable else R.string.connection_listen_unavailable)
                 }
             }
         }
+        button(R.string.connection_listen_refresh) { start(TrustedConnection.REFRESH_PORT) }
+        button(R.string.connection_listen_checks) { start(AutomaticRouteSetup.PORT) }
         button(R.string.pairing_cancel) { devices() }
     }
+
+    private fun refreshSummary(result: AutomaticRouteSetup.Exchange): String = getString(R.string.connection_refresh_result,
+        refreshStatus(result.status(PairingMode.LAN)), refreshStatus(result.status(PairingMode.TAILSCALE)))
+
+    private fun refreshStatus(status: AutomaticRouteSetup.Status) = getString(when (status) {
+        AutomaticRouteSetup.Status.NOT_OFFERED -> R.string.connection_refresh_not_offered
+        AutomaticRouteSetup.Status.UNAVAILABLE -> R.string.connection_refresh_unavailable
+        AutomaticRouteSetup.Status.AUTHENTICATION_REJECTED -> R.string.connection_refresh_rejected
+        AutomaticRouteSetup.Status.VERIFIED -> R.string.connection_refresh_saved
+    })
 
     private fun connectionWork(title: Int, cancellable: Boolean = true, operation: (PairingCancellation) -> String?) =
         connectionWorkWithStatus(title, cancellable) { cancel, _ -> operation(cancel) }
@@ -421,13 +443,15 @@ class PairingActivity : ComponentActivity() {
         camera.start()
     }
 
-    private fun manual(coordinator: PairingPeer? = null) {
+    private fun manual(coordinator: PairingPeer? = null, refreshing: Boolean = false) {
         if (coordinator == null) layout(Page.MANUAL, R.string.pairing_manual_title)
         else {
-            layout(Page.CONNECTION_FORM, R.string.connection_add)
+            layout(Page.CONNECTION_FORM, if (refreshing) R.string.connection_refresh else R.string.connection_add)
             text(getString(R.string.pairing_device, coordinator.name))
         }
         fun instructionsFor(tailscale: Boolean) = when {
+            refreshing && tailscale -> R.string.connection_refresh_tailscale_instructions
+            refreshing -> R.string.connection_refresh_instructions
             coordinator != null && tailscale -> R.string.connection_tailscale_instructions
             coordinator != null -> R.string.connection_lan_instructions
             tailscale -> R.string.pairing_tailscale_instructions
@@ -483,14 +507,24 @@ class PairingActivity : ComponentActivity() {
                 return
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)
-            if (coordinator == null) connect(target) else connectionWork(R.string.connection_testing) { cancel ->
+            if (refreshing && target.port == AutomaticRouteSetup.PORT) {
+                portField.error = getString(R.string.connection_refresh_port)
+                return
+            }
+            if (coordinator == null) connect(target) else if (refreshing) connectionWork(R.string.connection_refreshing) { cancel ->
+                refreshSummary(checkNotNull(backend.refresh)(coordinator, target, cancel))
+            } else connectionWork(R.string.connection_testing) { cancel ->
                 getString(R.string.connection_saved, routeLabel(backend.add(coordinator, target, cancel)))
             }
         }
         portField.setOnEditorActionListener { _, id, _ ->
             if (id == EditorInfo.IME_ACTION_GO) { submit(); true } else false
         }
-        button(if (coordinator == null) R.string.pairing_connect else R.string.connection_save, ::submit)
+        button(when {
+            coordinator == null -> R.string.pairing_connect
+            refreshing -> R.string.connection_refresh_start
+            else -> R.string.connection_save
+        }, ::submit)
         button(R.string.pairing_cancel) { devices() }
     }
 
@@ -787,12 +821,14 @@ class PairingActivity : ComponentActivity() {
             val pairing = AndroidPairing(context)
             PairingBackend(pairing::list, pairing::routes, pairing::addConnection,
                 pairing::removeConnection, pairing::checkConnection, pairing::removePairing, pairing::joinWithOutcome,
-                reopen = pairing::reopenTrustedLan, join = pairing::join)
+                reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, join = pairing::join)
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
         @Volatile internal var backendFactory = productionBackend
     }
 }
+
+private typealias ReopenListener = (PairingPeer, PairingMode, String, Int, PairingCancellation, (SavedConnection) -> Unit) -> AutomaticRouteSetup.Exchange?
 
 internal class PairingBackend(
     val list: () -> List<PairingPeer>,
@@ -802,6 +838,7 @@ internal class PairingBackend(
     val check: (PairingPeer, PairingCancellation) -> SavedConnection = { _, _ -> error("No check backend") },
     val unpair: ((PairingPeer) -> Unit)? = null,
     val joinWithOutcome: ((PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingOutcome)? = null,
-    val reopen: ((PairingPeer, String, PairingCancellation, (SavedConnection) -> Unit) -> Unit)? = null,
+    val reopen: ReopenListener? = null,
+    val refresh: ((PairingPeer, PairingTarget, PairingCancellation) -> AutomaticRouteSetup.Exchange)? = null,
     val join: (PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingPeer,
 )

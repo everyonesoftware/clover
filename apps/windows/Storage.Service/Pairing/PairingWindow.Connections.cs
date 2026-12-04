@@ -8,14 +8,15 @@ internal sealed partial class PairingWindowController
 
     private static string ModeLabel(PairingMode mode) => mode == PairingMode.Lan ? "LAN" : "Tailscale";
 
-    private void ShowConnectionModes(bool host)
+    private void ShowConnectionModes(bool host, bool refresh = false)
     {
         if (attempt is not null || !running() || connectionPeer is null) return;
-        Page(host ? "Trusted listener" : "Add connection", host
+        Page(host ? "Trusted listener" : refresh ? "Refresh routes" : "Add connection", host
             ? "Open a temporary listener for already paired devices. No new device can enroll here."
+            : refresh ? "Open a trusted listener on the other device on a port other than 48555 (default 48553). Choose how to reach it."
             : "Open a temporary trusted listener on the other device first. Choose the same connection type here.");
-        Button("Manual LAN", () => ShowManual(host, PairingMode.Lan, trusted: true));
-        Button("Tailscale", () => ShowManual(host, PairingMode.Tailscale, trusted: true));
+        Button("Manual LAN", () => ShowManual(host, PairingMode.Lan, trusted: true, refresh: refresh));
+        Button("Tailscale", () => ShowManual(host, PairingMode.Tailscale, trusted: true, refresh: refresh));
         if (host) Button("LAN and Tailscale", ShowDualListener);
         Button("Back", () => ShowConnectionDevice());
     }

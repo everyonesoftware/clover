@@ -178,6 +178,12 @@ internal sealed partial class PairingWindowController
             connectionPeer = peer;
             ShowConnectionModes(host: true);
         }, PairingArea.DetailCommands);
+        var refresh = Button("Refresh routes", () =>
+        {
+            if (!CanAct() || !canAdd) return;
+            connectionPeer = peer;
+            ShowConnectionModes(host: false, refresh: true);
+        }, PairingArea.DetailCommands);
         var remove = Button("Remove route", () =>
         {
             if (!CanAct()) return;
@@ -191,7 +197,7 @@ internal sealed partial class PairingWindowController
                 return "";
             });
         }, PairingArea.DetailCommands);
-        remove.Visible = add.Enabled = test.Enabled = remove.Enabled = false;
+        remove.Visible = add.Enabled = refresh.Enabled = test.Enabled = remove.Enabled = false;
         _ = LoadAsync();
 
         async Task LoadAsync()
@@ -213,7 +219,7 @@ internal sealed partial class PairingWindowController
                     displayed.Add(route);
                 }
                 canAdd = saved.CanAdd;
-                add.Enabled = canAdd;
+                add.Enabled = refresh.Enabled = canAdd;
                 test.Enabled = remove.Enabled = list.Enabled = list.Visible = remove.Visible = displayed.Count > 0;
                 if (displayed.Count > 0) list.SelectedIndex = 0;
                 status.Text = !canAdd ? "Delete this pairing and pair again with current versions to add routes."

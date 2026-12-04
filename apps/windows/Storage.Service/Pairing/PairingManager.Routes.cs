@@ -36,9 +36,49 @@ internal sealed partial class PairingManager
     // Replay remains an explicit, temporary offer on the receiving device. This overload
     // serves exactly the selected enrolled identity, even when the receiver is the joiner.
     internal Task HostConnectionsAsync(PairedDevice peer, IReadOnlyList<PairingEndpoint> endpoints, int port,
-        Action ready, CancellationToken ct) => RunAsync(token =>
-        TrustedListener.RunAsync(state, endpoints, port, CurrentSelected, ready, token, target: ToTrust(peer)),
-        ct, "Trusted listener expired.");
+        Action ready, CancellationToken ct) => RunAsync(async token =>
+        {
+            var trusted = ToTrust(peer);
+            var snapshot = state.WithPeer(trusted, (active, _, generation) => (new X509Certificate2(active), generation));
+            using var identity = snapshot.Item1;
+            await TrustedListener.RunAsync(state, endpoints, port, CurrentSelected, ready, token, target: trusted,
+                refresh: port == AutomaticRouteSetup.Port || !Routes.ListForPeer(trusted).CanAdd ? null :
+                    (socket, stream, requireScope, session) => RefreshExchangeAsync(socket, stream, true, identity, trusted,
+                        snapshot.generation, _ => { }, requireScope, session)).ConfigureAwait(false);
+        }, ct, "Trusted listener expired.");
+
+    internal Task<PairingRouteOutcome> RefreshRoutesAsync(PairedDevice peer, PairingEndpoint endpoint, string address,
+        int port, CancellationToken ct) => RunAsync(async token =>
+        {
+            var parsed = PairingDiscovery.ParseManualAddress(address, port, endpoint.Mode);
+            if (parsed.Port == AutomaticRouteSetup.Port)
+                throw new PairingEndpointException("Use the peer's trusted listener port, not automatic check port 48555.");
+            var trusted = ToTrust(peer);
+            var snapshot = state.WithPeer(trusted, (active, _, generation) => (new X509Certificate2(active), generation));
+            using var identity = snapshot.Item1;
+            if (!Routes.ListForPeer(trusted).CanAdd) throw new PairingEndpointException(TrustedRoutes.OlderPairingNotice);
+            PairingRouteOutcome? result = null;
+            await TrustedRouteTransport.CheckAsync(new(endpoint.Mode, parsed.Host, parsed.Port), endpoint, identity,
+                trusted, PairingNetwork.Current, token, (socket, stream, requireScope, session) => RefreshExchangeAsync(socket, stream,
+                    false, identity, trusted, snapshot.generation, outcome => result = outcome, requireScope, session)).ConfigureAwait(false);
+            return result is { Completed: true } ? result : throw new IOException("Route refresh did not complete.");
+        }, ct, "Route refresh expired.");
+
+    private async Task RefreshExchangeAsync(TcpClient socket, Stream stream, bool host, X509Certificate2 identity,
+        TrustRecord trusted, Guid? generation, Action<PairingRouteOutcome> report, Action requireScope, CancellationToken ct)
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(AutomaticRouteSetup.Budget);
+        var address = (socket.Client.LocalEndPoint as IPEndPoint)?.Address;
+        try
+        {
+            await AutomaticRouteSetup.RunAsync(stream, host, identity, trusted, generation, Routes,
+                () => ReceiveCandidates(address), CurrentSelected, report, deadline.Token, publishAfterDone: true,
+                requireScope: requireScope).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException error) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested)
+        { throw new ConnectionUnavailableException("Route refresh expired. Saved routes were kept.", error); }
+    }
 
     private (Action<PairedDevice> Save, PairingRouteExchange Exchange) PrepareEnrollment(TcpClient connection, X509Certificate2 identity)
     {

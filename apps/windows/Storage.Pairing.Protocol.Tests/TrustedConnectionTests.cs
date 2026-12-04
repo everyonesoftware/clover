@@ -32,6 +32,9 @@ internal static class TrustedConnectionTests
         }
         Console.WriteLine("PASS enrolled leaves complete an authenticated trusted connection");
 
+        await RefreshAsync();
+        await DroppedBeforeCertificateAsync();
+
         await RejectExchange(host, stranger, Network, Fp(host));
         await RejectExchange(host, join, Network, Fp(stranger), wrongCoordinatorPin: true);
         await RejectExchange(host, join, Guid.Parse("ffeeddcc-bbaa-9988-7766-554433221100"), Fp(host));
@@ -45,6 +48,45 @@ internal static class TrustedConnectionTests
 
         Task Host(TcpClient socket) => TrustedConnectionProtocol.ReplyAsync(socket, host, Network, fp => fp == Fp(join), ct);
         Task Join(TcpClient socket) => TrustedConnectionProtocol.CheckAsync(socket, join, Network, Fp(host), ct);
+
+        async Task DroppedBeforeCertificateAsync()
+        {
+            var (incoming, outgoing) = await connect(ct);
+            using (incoming)
+            using (outgoing)
+            {
+                var checking = Join(outgoing);
+                var stream = incoming.GetStream();
+                var header = new byte[5];
+                await stream.ReadExactlyAsync(header, ct);
+                incoming.Client.Shutdown(SocketShutdown.Send);
+                await Expect<ConnectionUnavailableException>(checking);
+            }
+            Console.WriteLine("PASS TCP EOF before the peer certificate is route unavailability");
+        }
+
+        async Task RefreshAsync()
+        {
+            var (incoming, outgoing) = await connect(ct);
+            using (incoming)
+            using (outgoing)
+            {
+                int verified = 0;
+                ConnectionRoute offer = new(PairingMode.Tailscale, "100.64.1.8", AutomaticRouteSetup.Port);
+                var listening = TrustedConnectionProtocol.ReplyAsync(incoming, host, Network, fp => fp == Fp(join), ct,
+                    (stream, token) => AutomaticRouteSetup.ExchangeAsync(stream, true, [offer], (_, _) => Task.CompletedTask, token));
+                var refreshing = TrustedConnectionProtocol.CheckAsync(outgoing, join, Network, Fp(host), ct, refresh:
+                    (stream, token) => AutomaticRouteSetup.ExchangeAsync(stream, false, [], (route, _) =>
+                    {
+                        if (route != offer) throw new Exception("Refresh changed the offered route.");
+                        verified++;
+                        return Task.CompletedTask;
+                    }, token));
+                await Task.WhenAll(listening, refreshing);
+                if (verified != 1) throw new Exception("Trusted refresh did not verify the advertised route.");
+            }
+            Console.WriteLine("PASS trusted refresh exchanges routes on an authenticated connection without enrollment");
+        }
 
         async Task RejectExchange(X509Certificate2 server, X509Certificate2 client, Guid clientNetwork, string pin,
             bool wrongCoordinatorPin = false)

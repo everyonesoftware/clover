@@ -33,15 +33,33 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
     internal async Task CheckAndSaveAsync(ConnectionRoute route, X509Certificate2 identity, TrustRecord peer,
         Guid? generation, CancellationToken ct, PairingEndpoint? selected = null)
     {
+        await VerifyAsync(route, identity, peer, generation, ct, selected).ConfigureAwait(false);
+        PublishVerified(new[] { route }, identity, peer, generation, ct);
+    }
+
+    internal async Task VerifyAsync(ConnectionRoute route, X509Certificate2 identity, TrustRecord peer,
+        Guid? generation, CancellationToken ct, PairingEndpoint? selected = null)
+    {
         ct.ThrowIfCancellationRequested();
         if (!SupportsRoutes(peer, generation)) throw new PairingEndpointException(OlderPairingNotice);
         if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
         await check(route, selected, identity, peer, ct).ConfigureAwait(false);
+    }
+
+    internal void PublishVerified(IReadOnlyCollection<ConnectionRoute> verified, X509Certificate2 identity, TrustRecord peer,
+        Guid? generation, CancellationToken ct, Action? requireScope = null)
+    {
         state.WithPeer(peer, (active, current, activeGeneration) =>
         {
             if (generation != activeGeneration || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
+            ct.ThrowIfCancellationRequested();
+            if (verified.Count == 0)
+            {
+                requireScope?.Invoke();
+                return true;
+            }
             var saved = Read(active, current, activeGeneration);
-            Publish(active, current, activeGeneration, [.. saved.Where(r => r.Mode != route.Mode), route], ct);
+            Publish(active, current, activeGeneration, [.. saved.Where(r => !verified.Any(v => v.Mode == r.Mode)), .. verified], ct, requireScope);
             return true;
         });
     }
@@ -161,10 +179,11 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             return true;
         });
 
-    private void Publish(X509Certificate2 identity, TrustRecord peer, Guid? generation, ConnectionRoute[] routes, CancellationToken ct)
+    private void Publish(X509Certificate2 identity, TrustRecord peer, Guid? generation, ConnectionRoute[] routes, CancellationToken ct,
+        Action? requireScope = null)
     {
         var updated = JsonSerializer.SerializeToUtf8Bytes(new SavedRoutes(Fingerprint(identity), peer.Fingerprint, peer.NetworkId, routes));
-        PairingFiles.Write(RoutePath(peer, generation), updated, replace: true, ct);
+        PairingFiles.Write(RoutePath(peer, generation), updated, replace: true, ct, beforePublish: requireScope);
     }
 
     private string RoutePath(TrustRecord peer, Guid? generation) => peer.IsCoordinator ? PairingState.RoutePath(directory, generation) :

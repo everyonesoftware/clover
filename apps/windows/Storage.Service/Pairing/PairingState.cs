@@ -189,7 +189,8 @@ internal static class PairingFiles
         return bytes;
     }
 
-    internal static void Write(string path, ReadOnlySpan<byte> bytes, bool replace, CancellationToken ct = default)
+    internal static void Write(string path, ReadOnlySpan<byte> bytes, bool replace, CancellationToken ct = default,
+        Action? beforePublish = null)
     {
         ct.ThrowIfCancellationRequested();
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -201,6 +202,7 @@ internal static class PairingFiles
                 file.Write(bytes);
                 file.Flush(flushToDisk: true);
             }
+            beforePublish?.Invoke();
             ct.ThrowIfCancellationRequested();
             File.Move(temp, path, overwrite: replace);
         }

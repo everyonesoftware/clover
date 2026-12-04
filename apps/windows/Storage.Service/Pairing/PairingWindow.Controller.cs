@@ -142,12 +142,12 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         Button("Back", () => ShowDevices());
     }
 
-    private void ShowManual(bool host, PairingMode mode, bool trusted = false)
+    private void ShowManual(bool host, PairingMode mode, bool trusted = false, bool refresh = false)
     {
         if (attempt is not null || !running()) return;
         bool tail = mode == PairingMode.Tailscale;
         var target = trusted && !host ? connectionPeer : null;
-        Page((trusted ? host ? "Listen over " : "Add connection over " : host ? "Host over " : "Join over ") + ModeLabel(mode), tail
+        Page((refresh ? "Refresh routes over " : trusted ? host ? "Listen over " : "Add connection over " : host ? "Host over " : "Join over ") + ModeLabel(mode), tail
             ? "Connect both devices to Tailscale. Use the host’s Tailscale IPv4 address; Windows does not look up names in this mode."
             : "Choose your local adapter. Both devices must be on the same subnet.");
         var list = view.List("This PC’s adapter and IPv4 address", 88);
@@ -155,7 +155,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         var address = host ? null : view.Edit(tail ? "Tailscale IPv4 or Storage endpoint" : "Host name, IPv4 or Storage endpoint", 270);
         var port = view.Edit("TCP port", 32, PairingDiscovery.TcpPort.ToString());
         var status = view.Label("Checking available adapters…");
-        var start = Button(trusted ? host ? "Open listener" : "Verify and save" : host ? "Start offer" : "Connect", () =>
+        var start = Button(refresh ? "Refresh routes" : trusted ? host ? "Open listener" : "Verify and save" : host ? "Start offer" : "Connect", () =>
         {
             int index = list.SelectedIndex;
             if (index < 0 || index >= endpoints.Count) return;
@@ -174,6 +174,12 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
                 var endpoint = endpoints[index];
                 if (!trusted) StartPairing(input, endpoint: endpoint, port: selectedPort);
                 else if (host) StartTrustedListeners(new[] { endpoint }, selectedPort);
+                else if (refresh && target is not null) StartConnectionOperation("Refreshing routes with the paired device…", async (ct, _) =>
+                {
+                    var outcome = await pairing.RefreshRoutesAsync(target, endpoint, input!, selectedPort, ct).ConfigureAwait(false);
+                    if (outcome.Lan == RouteVerification.Verified && outcome.Tailscale == RouteVerification.Verified) return "";
+                    return $"LAN: {RefreshStatus(outcome.Lan)}. Tailscale: {RefreshStatus(outcome.Tailscale)}. Existing routes for other modes were kept.";
+                });
                 else if (target is not null) StartConnectionOperation("Verifying the endpoint with the paired device…", async (ct, _) =>
                 {
                     await pairing.AddRouteAsync(target, endpoint, input!, selectedPort, ct).ConfigureAwait(false);
@@ -183,9 +189,17 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
             catch (ArgumentException error) { status.Text = error.Message; }
         });
         start.Enabled = false;
-        Button("Back", () => { if (trusted) ShowConnectionModes(host); else if (host) ShowHost(); else ShowJoin(); }).Focus();
+        Button("Back", () => { if (trusted) ShowConnectionModes(host, refresh); else if (host) ShowHost(); else ShowJoin(); }).Focus();
         _ = LoadEndpointsAsync(generation, mode, list, status, start, endpoints, host);
     }
+
+    private static string RefreshStatus(RouteVerification status) => status switch
+    {
+        RouteVerification.Verified => "verified and saved",
+        RouteVerification.AuthenticationRejected => "authentication rejected",
+        RouteVerification.Unavailable => "unavailable",
+        _ => "not offered"
+    };
 
     private async Task LoadEndpointsAsync(int page, PairingMode mode, IPairingList list, IPairingText status, IPairingControl start,
         List<PairingEndpoint> displayed, bool host)

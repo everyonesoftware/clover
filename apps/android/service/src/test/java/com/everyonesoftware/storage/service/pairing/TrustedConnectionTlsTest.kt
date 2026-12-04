@@ -123,14 +123,91 @@ class TrustedConnectionTlsTest {
         }
     }
 
-    private fun withAndroidResponder(authorize: (() -> Unit) -> Unit = { it() }, succeeds: Boolean = true, action: (Int) -> Unit) {
+    @Test fun explicitRefreshEchoesTheNetworkBeforeSendingReceiverReady() {
+        val lanReady = "520101c0a81408bdab".unhex()
+        val verified = SavedConnection(PairingMode.LAN, "192.168.20.8", 48555)
+        withAndroidResponder(refresh = { input, output, cancel ->
+            val exchange = AutomaticRouteSetup.receive(input, output, cancel, open = { emptyList() }, probe = { route, _ ->
+                assertEquals(verified, route)
+            })
+            assertEquals(listOf(verified), exchange.verified)
+        }) { port ->
+            androidResponderClient(port, host, "storage-route-refresh/1", "TLSv1.2") { tls ->
+                tls.outputStream.write(reply)
+                tls.outputStream.flush()
+                assertArrayEquals(reply + byteArrayOf(0x52, 0x00), tls.inputStream.readNBytes(19))
+                tls.outputStream.write(lanReady)
+                tls.outputStream.flush()
+                assertEquals(0x44, tls.inputStream.read())
+                tls.outputStream.write(0x44)
+                tls.outputStream.flush()
+            }
+        }
+    }
+
+    @Test fun explicitRefreshReceiverDoesNotCompleteWithoutPeerDone() {
+        withAndroidResponder(succeeds = false, refresh = { input, output, cancel ->
+            AutomaticRouteSetup.receive(input, output, cancel, open = { emptyList() }, probe = { _, _ -> error("No offer") })
+        }) { port ->
+            androidResponderClient(port, host, "storage-route-refresh/1", "TLSv1.3") { tls ->
+                tls.outputStream.write(reply + byteArrayOf(0x52, 0x00))
+                tls.outputStream.flush()
+                assertArrayEquals(reply + byteArrayOf(0x52, 0x00, 0x44), tls.inputStream.readNBytes(20))
+            }
+        }
+    }
+
+    @Test fun refreshUsesDedicatedAlpnAndCompletesWithThePinnedPeer() {
+        withAndroidResponder(refresh = { input, output, cancel ->
+            AutomaticRouteSetup.receive(input, output, cancel, open = { emptyList() }, probe = { _, _ -> error("No offer") })
+        }) { port ->
+            val verify = ConnectionVerification()
+            val cancellation = PairingCancellation()
+            Socket(loopback, port).use { socket ->
+                cancellation.run(socket, 3_000, verify::interrupted) {
+                    val result = TrustedConnection.refresh(socket, host.manager, host.certificate,
+                        PairingPeer("Android", client.pin, network), cancellation, verify) { input, output ->
+                        AutomaticRouteSetup.join(input, output, cancellation, open = { emptyList() },
+                            probe = { _, _ -> error("No offer") })
+                    }
+                    assertEquals(emptyList<SavedConnection>(), result.verified)
+                }
+            }
+        }
+    }
+
+    @Test fun checkOnlyListenerRejectsRefreshAndRefreshRejectsWrongNetworkOrLeaf() {
+        withAndroidResponder(succeeds = false) { port ->
+            assertThrows(IOException::class.java) {
+                androidResponderClient(port, host, "storage-route-refresh/1", "TLSv1.2") { error("Refresh reached check port") }
+            }
+        }
+        val noSetup: (java.io.InputStream, java.io.OutputStream, PairingCancellation) -> Unit = { _, _, _ ->
+            error("Unauthenticated refresh reached Ready")
+        }
+        withAndroidResponder(succeeds = false, refresh = noSetup) { port ->
+            androidResponderClient(port, host, "storage-route-refresh/1", "TLSv1.2") { tls ->
+                tls.outputStream.write(reply.copyOf().also { it[16] = 0 })
+                assertEquals(-1, tls.inputStream.read())
+            }
+        }
+        withAndroidResponder(succeeds = false, refresh = noSetup) { port ->
+            assertThrows(IOException::class.java) {
+                androidResponderClient(port, client, "storage-route-refresh/1", "TLSv1.2") { error("Unexpected certificate accepted") }
+            }
+        }
+    }
+
+    private fun withAndroidResponder(authorize: (() -> Unit) -> Unit = { it() }, succeeds: Boolean = true,
+        refresh: ((java.io.InputStream, java.io.OutputStream, PairingCancellation) -> Unit)? = null,
+        action: (Int) -> Unit) {
         val responder = TrustedConnection.Responder(client.manager, client.certificate, PairingPeer("PC", host.pin, network))
         ServerSocket(0, 1, loopback).use { server ->
             server.soTimeout = 3_000
             val task = FutureTask {
                 server.accept().use { socket ->
-                    if (succeeds) responder.respond(socket, authorize)
-                    else assertThrows(IOException::class.java) { responder.respond(socket, authorize) }
+                    if (succeeds) responder.respond(socket, refresh, recheck = authorize)
+                    else assertThrows(IOException::class.java) { responder.respond(socket, refresh, recheck = authorize) }
                 }
             }
             Thread(task).apply { isDaemon = true; start() }

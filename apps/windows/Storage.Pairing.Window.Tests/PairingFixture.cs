@@ -63,6 +63,9 @@ internal sealed class PairingManager
     }
 
     internal Task<ConnectionRoute> TestRoutesAsync(PairedDevice peer, CancellationToken ct) => TestRoutesAsync(ct);
+    internal PairingRouteOutcome RefreshOutcome = new(0, 0, true);
+    internal Task<PairingRouteOutcome> RefreshRoutesAsync(PairedDevice peer, PairingEndpoint endpoint,
+        string address, int port, CancellationToken ct) => Task.FromResult(RefreshOutcome);
 
     internal Task RemoveRouteAsync(PairedDevice peer, ConnectionRoute route, CancellationToken ct) => RemoveRouteAsync(route, ct);
 

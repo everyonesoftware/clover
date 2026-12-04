@@ -79,14 +79,32 @@
 
     <string name="pairing_routes_incomplete">Automatic connection setup did not finish. The PC is still paired.</string>
     <string name="connection_listen">Open LAN listener</string>
+    <string name="connection_listen_tailscale">Open Tailscale listener</string>
     <string name="connection_tools">Connection tools</string>
     <string name="connection_tools_collapsed">Collapsed</string>
     <string name="connection_tools_expanded">Expanded</string>
-    <string name="connection_listen_instructions">Enter the paired PC’s LAN IPv4 address. When the listener opens, add the displayed phone endpoint in Windows Storage Service. Keep this screen open during the check.</string>
+    <string name="connection_listen_instructions">Enter the paired PC’s LAN IPv4 address. Keep this screen open and use the displayed phone endpoint for Refresh routes, or for Add connection when listening for checks only.</string>
+    <string name="connection_listen_tailscale_instructions">Connect to Tailscale and enter the paired PC’s Tailscale IPv4 address. Keep this screen open and use the displayed phone endpoint in Windows Storage Service.</string>
     <string name="connection_listen_address">Enter the paired PC’s LAN IPv4 address.</string>
-    <string name="connection_listen_start">Start listening</string>
-    <string name="connection_listen_opening">Opening trusted LAN listener…</string>
-    <string name="connection_listen_ready">LAN listener open at %1$s:%2$d for up to 60 seconds.</string>
-    <string name="connection_listen_closed">LAN listener closed.</string>
+    <string name="connection_listen_tailscale_address">Enter the paired PC’s Tailscale IPv4 address.</string>
+    <string name="connection_listen_lan_hint">PC LAN IPv4 address</string>
+    <string name="connection_listen_tailscale_hint">PC Tailscale IPv4 address</string>
+    <string name="connection_listen_refresh">Listen for route refresh</string>
+    <string name="connection_listen_checks">Listen for checks only</string>
+    <string name="connection_listen_opening">Opening trusted listener…</string>
+    <string name="connection_listen_ready">%1$s listener open at %2$s:%3$d for up to 60 seconds.</string>
+    <string name="connection_listen_closed">Trusted listener closed.</string>
     <string name="connection_listen_unavailable">No verified LAN listener is available. Check the PC’s LAN address and connect both devices to the same network.</string>
+    <string name="connection_listen_tailscale_unavailable">No scoped Tailscale listener is available. Check the PC’s IPv4 address and the phone’s active Tailscale VPN.</string>
+    <string name="connection_refresh">Refresh routes</string>
+    <string name="connection_refresh_start">Start refresh</string>
+    <string name="connection_refreshing">Refreshing routes…</string>
+    <string name="connection_refresh_instructions">Open a trusted refresh listener for this phone in Windows Storage Service. Enter the displayed LAN endpoint. The default control port is 48553.</string>
+    <string name="connection_refresh_tailscale_instructions">Open a trusted refresh listener for this phone in Windows Storage Service. Enter the displayed Tailscale IPv4 endpoint. The default control port is 48553.</string>
+    <string name="connection_refresh_port">Use the refresh listener port. Port 48555 is for checks only.</string>
+    <string name="connection_refresh_result">Refresh complete. LAN: %1$s. Tailscale: %2$s.</string>
+    <string name="connection_refresh_not_offered">not offered</string>
+    <string name="connection_refresh_unavailable">unavailable</string>
+    <string name="connection_refresh_rejected">authentication rejected</string>
+    <string name="connection_refresh_saved">verified and saved</string>
 </resources>

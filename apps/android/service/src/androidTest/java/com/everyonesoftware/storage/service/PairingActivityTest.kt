@@ -3,6 +3,7 @@ package com.everyonesoftware.storage.service
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
+import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -22,14 +23,18 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.everyonesoftware.storage.service.pairing.AndroidPairing
+import com.everyonesoftware.storage.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.storage.service.pairing.ConnectionRejected
 import com.everyonesoftware.storage.service.pairing.ConnectionStore
+import com.everyonesoftware.storage.service.pairing.ConnectionUnavailable
+import com.everyonesoftware.storage.service.pairing.DeviceIdentity
 import com.everyonesoftware.storage.service.pairing.PairingCancellation
 import com.everyonesoftware.storage.service.pairing.PairingChallenge
 import com.everyonesoftware.storage.service.pairing.PairingDeclined
 import com.everyonesoftware.storage.service.pairing.PairingMode
 import com.everyonesoftware.storage.service.pairing.PairingPeer
 import com.everyonesoftware.storage.service.pairing.PairingTarget
+import com.everyonesoftware.storage.service.pairing.PairingTrust
 import com.everyonesoftware.storage.service.pairing.PairingUncertain
 import com.everyonesoftware.storage.service.pairing.SavedConnection
 import com.everyonesoftware.storage.service.pairing.ui.PairingActivity
@@ -51,6 +56,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -143,11 +149,13 @@ class PairingActivityTest {
 
     @Test fun reopensTrustedLanForOnlyThePairedCoordinatorAndCancels() {
         val ready = SavedConnection(PairingMode.LAN, "192.168.20.9", 48555)
-        fixture(PairingBackend(list = { listOf(peer) }, reopen = { selected, host, cancellation, opened ->
+        fixture(PairingBackend(list = { listOf(peer) }, reopen = { selected, mode, host, port, cancellation, opened ->
             assertEquals(peer, selected)
+            assertEquals(PairingMode.LAN, mode)
             assertEquals("192.168.20.8", host)
+            assertEquals(48555, port)
             opened(ready)
-            cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
+            cancellation.await(java.util.concurrent.CompletableFuture())
         }) { _, _, _ -> error("Unexpected enrollment") })
         launch().use { scenario ->
             scenario.awaitText("Saved connections")
@@ -158,6 +166,7 @@ class PairingActivityTest {
             }
             scenario.click("Connection tools")
             scenario.awaitText("Open LAN listener")
+            scenario.awaitText("Open Tailscale listener")
             scenario.click("Connection tools")
             scenario.onActivity { assertFalse(it.window.decorView.hasText("Open LAN listener")) }
             scenario.click("Connection tools")
@@ -165,11 +174,68 @@ class PairingActivityTest {
             scenario.onActivity { activity ->
                 activity.window.decorView.views<EditText>().single().setText("192.168.20.8")
             }
-            scenario.click("Start listening")
-            scenario.awaitText("LAN listener open at 192.168.20.9:48555 for up to 60 seconds.")
+            scenario.click("Listen for checks only")
+            scenario.awaitText("Local network (LAN) listener open at 192.168.20.9:48555 for up to 60 seconds.")
             scenario.click("Cancel")
             scenario.awaitText("Fixture PC")
             scenario.awaitText("No saved connections.")
+        }
+    }
+
+    @Test fun tailscaleRefreshUiUsesTheSelectedPairedPcAndSeparateControlPort() {
+        val saved = AtomicReference<List<SavedConnection>>(emptyList())
+        val route = SavedConnection(PairingMode.TAILSCALE, "100.64.10.2", 48555)
+        fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() },
+            reopen = { selected, mode, host, port, cancellation, opened ->
+                assertEquals(peer, selected)
+                assertEquals(PairingMode.TAILSCALE, mode)
+                assertEquals("100.64.10.2", host)
+                assertEquals(48553, port)
+                opened(SavedConnection(mode, "100.64.10.3", port))
+                cancellation.await(java.util.concurrent.CompletableFuture())
+            }, refresh = { selected, target, _ ->
+                assertEquals(peer, selected)
+                assertEquals(PairingMode.TAILSCALE, target.mode)
+                assertEquals("100.64.10.2", target.host)
+                assertEquals(48553, target.port)
+                assertNull(target.offer)
+                saved.set(listOf(route))
+                AutomaticRouteSetup.Exchange(listOf(route to AutomaticRouteSetup.Status.VERIFIED))
+            }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("No saved connections.")
+            scenario.click("Connection tools")
+            scenario.click("Open Tailscale listener")
+            if (InstrumentationRegistry.getArguments().getString("captureRefresh") == "true") {
+                instrumentation.waitForIdleSync()
+                val image = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
+                try {
+                    val output = instrumentation.targetContext.getExternalFilesDir(null)!!.resolve("tailscale-listener-form.png")
+                    output.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+                } finally { image.recycle() }
+            }
+            scenario.onActivity { it.window.decorView.views<EditText>().single().setText("100.64.10.2") }
+            scenario.click("Listen for route refresh")
+            scenario.awaitText("Tailscale listener open at 100.64.10.3:48553 for up to 60 seconds.")
+            scenario.click("Cancel")
+            scenario.awaitText("No saved connections.")
+            scenario.click("Connection tools")
+            scenario.click("Refresh routes")
+            scenario.click("Tailscale")
+            scenario.onActivity { activity ->
+                val fields = activity.window.decorView.views<EditText>()
+                fields.first().setText("100.64.10.2")
+                fields.last().setText("48555")
+            }
+            scenario.click("Start refresh")
+            scenario.onActivity { activity ->
+                val port = activity.window.decorView.views<EditText>().last()
+                assertEquals("Use the refresh listener port. Port 48555 is for checks only.", port.error.toString())
+                port.setText("")
+            }
+            scenario.click("Start refresh")
+            scenario.awaitText("Refresh complete. LAN: not offered. Tailscale: verified and saved.")
+            scenario.awaitText("100.64.10.2:48555")
         }
     }
 
@@ -225,7 +291,7 @@ class PairingActivityTest {
         val saved = SavedConnection(PairingMode.TAILSCALE, "100.64.0.24", 48553)
         fixture(PairingBackend(list = { peers.get() }, routes = { listOf(saved) },
             unpair = { selected -> assertEquals(peer, selected); peers.set(emptyList()) },
-            reopen = { _, _, _, _ -> error("Unexpected listener") }) { _, _, _ -> error("Unexpected enrollment") })
+            reopen = { _, _, _, _, _, _ -> error("Unexpected listener") }) { _, _, _ -> error("Unexpected enrollment") })
         launch().use { scenario ->
             scenario.awaitText("100.64.0.24:48553")
             instrumentation.waitForIdleSync()
@@ -343,6 +409,62 @@ class PairingActivityTest {
         }
     }
 
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun scopedListenerRejectsBadDeviceAndClosesAnActiveSocketOnPathLoss() {
+        val local = java.net.InetAddress.getByName("127.0.0.1")
+        val port = java.net.ServerSocket(0, 1, local).use { it.localPort }
+        val loss = java.util.concurrent.atomic.AtomicReference<() -> Unit>()
+        val subscribed = java.util.concurrent.atomic.AtomicBoolean()
+        val admitted = CountDownLatch(1)
+        val stillLive = java.util.concurrent.atomic.AtomicBoolean(true)
+        fun open(device: String) = com.everyonesoftware.storage.service.pairing.ScopedRouteListener.open(
+            PairingMode.TAILSCALE, local, device, local, port, live = stillLive::get,
+            monitor = { onLoss ->
+                loss.set(onLoss)
+                subscribed.set(true)
+                AutoCloseable { subscribed.set(false) }
+            }) { socket, _ ->
+            admitted.countDown()
+            socket.getInputStream().read()
+        }
+        assertNull(open("storage-none"))
+        assertFalse(subscribed.get())
+        assertThrows(java.io.IOException::class.java) {
+            java.net.Socket().use { it.connect(java.net.InetSocketAddress(local, port), 2_000) }
+        }
+
+        val probe = android.system.Os.socket(android.system.OsConstants.AF_INET,
+            android.system.OsConstants.SOCK_STREAM, android.system.OsConstants.IPPROTO_TCP)
+        val loopbackAllowed = try {
+            android.os.ParcelFileDescriptor.dup(probe).use { DescriptorIo.bindIngressInterface(it.fd, "lo") == 0 }
+        } finally { android.system.Os.close(probe) }
+        val scoped = open("lo")
+        if (!loopbackAllowed) {
+            // The sandbox can reject SO_BINDTODEVICE. Never fall back to an unscoped listener.
+            android.util.Log.i("StorageScopedListenerTest", "Kernel denied loopback interface binding; no listener opened.")
+            assertNull(scoped)
+            assertFalse(subscribed.get())
+            return
+        }
+        android.util.Log.i("StorageScopedListenerTest", "Kernel allowed loopback interface binding; exercising path-loss teardown.")
+        checkNotNull(scoped).use {
+            assertEquals(port, it.readyRoute()?.port)
+            java.net.Socket(local, port).use { client ->
+                client.soTimeout = 2_000
+                assertTrue(admitted.await(2, TimeUnit.SECONDS))
+                stillLive.set(false)
+                loss.get().invoke()
+                assertEquals(-1, client.getInputStream().read())
+                it.finished.get(2, TimeUnit.SECONDS)
+                assertNull(it.readyRoute())
+                assertFalse(subscribed.get())
+            }
+            assertThrows(java.io.IOException::class.java) {
+                java.net.Socket().use { socket -> socket.connect(java.net.InetSocketAddress(local, port), 2_000) }
+            }
+        }
+    }
+
     private fun cancelRouteSave(publicationStarted: Boolean) {
         val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "routes-").toFile()
         val context = object : ContextWrapper(instrumentation.targetContext) {
@@ -438,6 +560,38 @@ class PairingActivityTest {
         assertTrue(failure is IOException)
         assertEquals("No suitable active Tailscale VPN path to the pairing host.", failure?.message)
         assertEquals(previous, pairing.list())
+    }
+
+    @Test fun refreshWithNoVpnOrUnknownCoordinatorPreservesTheRealEnrollmentAndRoutes() {
+        val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "refresh-").toFile()
+        val context = object : ContextWrapper(instrumentation.targetContext) {
+            override fun getApplicationContext(): Context = this
+            override fun getNoBackupFilesDir() = directory
+        }
+        try {
+            val trust = PairingTrust(context)
+            val identity = DeviceIdentity.load(createIfMissing = true)
+            val enrollment = trust.save(identity, peer)
+            val old = SavedConnection(PairingMode.LAN, "old-pc.local", 48555)
+            ConnectionStore(context).update(enrollment) { listOf(old) }
+            val pairing = AndroidPairing(context)
+            assertThrows(ConnectionUnavailable::class.java) {
+                pairing.refreshRoutes(peer, PairingTarget.manual("100.64.10.2", "", PairingMode.TAILSCALE), PairingCancellation())
+            }
+            assertThrows(ConnectionUnavailable::class.java) {
+                pairing.reopenTrusted(peer, PairingMode.TAILSCALE, "100.64.10.2", 48553, PairingCancellation()) {
+                    error("Opened a Tailscale listener without an eligible VPN")
+                }
+            }
+            assertThrows(ConnectionRejected::class.java) {
+                pairing.reopenTrusted(peer.copy(networkId = UUID(0, 2)), PairingMode.TAILSCALE, "100.64.10.2", 48553,
+                    PairingCancellation()) { error("Opened a listener for an unknown enrollment") }
+            }
+            assertEquals(enrollment, PairingTrust(context).read { identity })
+            assertEquals(listOf(old), AndroidPairing(context).routes(peer))
+        } finally {
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun explicitApprovalWaitsForWorkerAndReopeningReadsSavedPeer() {

@@ -1,11 +1,15 @@
 package com.everyonesoftware.storage.service.pairing
 
+import com.everyonesoftware.storage.service.pairing.AutomaticRouteSetup.Status
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicBoolean
@@ -13,12 +17,43 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AutomaticRouteSetupTest {
+    @Test fun dualReadyIsSortedAndClosesBothListenersOnMissingDone() {
+        val sent = ByteArrayOutputStream()
+        val closed = mutableListOf<PairingMode>()
+        fun endpoint(mode: PairingMode, address: String) = object : AutomaticRouteEndpoint {
+            override val route = SavedConnection(mode, address, 48555)
+            override fun close() { closed += mode }
+        }
+        assertThrows(IOException::class.java) {
+            AutomaticRouteSetup.join(ByteArrayInputStream("5200".unhex()), sent, PairingCancellation(),
+                open = { listOf(endpoint(PairingMode.TAILSCALE, "100.64.16.9"), endpoint(PairingMode.LAN, "192.168.20.9")) },
+                probe = { _, _ -> error("no advertised routes") })
+        }
+        assertArrayEquals("520201C0A81409BDAB0264401009BDAB44".unhex(), sent.toByteArray())
+        assertEquals(listOf(PairingMode.TAILSCALE, PairingMode.LAN), closed)
+    }
+
+    @Test fun readyAdvertisesBoundTailnetWithoutLan() {
+        val sent = ByteArrayOutputStream()
+        var closed = false
+        val exchange = AutomaticRouteSetup.join(ByteArrayInputStream("520044".unhex()), sent,
+            PairingCancellation(), open = {
+                listOf(object : AutomaticRouteEndpoint {
+                    override val route = SavedConnection(PairingMode.TAILSCALE, "100.64.16.9", 48555)
+                    override fun close() { closed = true }
+                })
+            }, probe = { _, _ -> error("no advertised routes") })
+        assertTrue(closed)
+        assertTrue(exchange.verified.isEmpty())
+        assertArrayEquals("52010264401009BDAB44".unhex(), sent.toByteArray())
+    }
+
     @Test fun completedEmptyExchangeIsDifferentFromMissingDone() {
         val result = AutomaticRouteSetup.Outcome()
         val sent = ByteArrayOutputStream()
         fun record(host: String) = result.record(exchange = {
             AutomaticRouteSetup.join(ByteArrayInputStream(host.unhex()), sent, PairingCancellation(),
-                open = { null }, probe = { _, _ -> error("no advertised routes") })
+                open = { emptyList() }, probe = { _, _ -> error("no advertised routes") })
         }, publish = { error("no routes to publish") })
         assertThrows(IOException::class.java) { record("5200") }
         assertNull("Missing peer Done is not a completed empty setup", result.saved)
@@ -51,14 +86,15 @@ class AutomaticRouteSetupTest {
                     val result = AutomaticRouteSetup.join(client.getInputStream(), client.getOutputStream(), PairingCancellation(),
                         open = { routes ->
                             assertEquals(listOf(route), routes)
-                            object : AutomaticRouteEndpoint {
+                            listOf(object : AutomaticRouteEndpoint {
                                 override val route = local
                                 override fun close() { retired.set(true) }
-                            }
+                            })
                         }, probe = { candidate, _ -> assertEquals(route, candidate); verified.set(true) })
                     task.get(4, SECONDS)
                     assertTrue(retired.get())
-                    assertEquals(listOf(route), result)
+                    assertEquals(listOf(route), result.verified)
+                    assertEquals(Status.NOT_OFFERED, result.status(PairingMode.TAILSCALE))
                 }
             }
         }
@@ -81,10 +117,10 @@ class AutomaticRouteSetupTest {
         val result = ByteArrayOutputStream()
         assertThrows(IOException::class.java) {
             AutomaticRouteSetup.join(ByteArrayInputStream("5200".unhex()), result, PairingCancellation(),
-                open = { object : AutomaticRouteEndpoint {
+                open = { listOf(object : AutomaticRouteEndpoint {
                     override val route = SavedConnection(PairingMode.LAN, "192.168.20.9", 48555)
                     override fun close() { closed = true }
-                } }, probe = { _, _ -> error("an empty advertisement must not be probed") })
+                }) }, probe = { _, _ -> error("an empty advertisement must not be probed") })
         }
         assertTrue(closed)
         assertArrayEquals("520101C0A81409BDAB44".unhex(), result.toByteArray())
@@ -92,27 +128,131 @@ class AutomaticRouteSetupTest {
 
     @Test fun unavailableLanStillChecksAdvertisedPrivateRouteAndSendsDone() {
         val sent = ByteArrayOutputStream()
-        val attempts = mutableListOf<PairingMode>()
+        val privateProbed = AtomicBoolean()
         val verified = AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
-            sent, PairingCancellation(), open = { null }, probe = { route, _ ->
-                attempts += route.mode
+            sent, PairingCancellation(), open = { emptyList() }, probe = { route, _ ->
                 if (route.mode == PairingMode.LAN) throw ConnectionUnavailable()
+                privateProbed.set(true)
             })
-        assertEquals(listOf(PairingMode.LAN, PairingMode.TAILSCALE), attempts)
-        assertEquals(listOf(SavedConnection(PairingMode.TAILSCALE, "100.64.16.2", 48555)), verified)
+        assertTrue(privateProbed.get())
+        assertEquals(Status.UNAVAILABLE, verified.status(PairingMode.LAN))
+        assertEquals(Status.VERIFIED, verified.status(PairingMode.TAILSCALE))
+        assertEquals(listOf(SavedConnection(PairingMode.TAILSCALE, "100.64.16.2", 48555)), verified.verified)
         assertArrayEquals("520044".unhex(), sent.toByteArray())
     }
 
-    @Test fun authenticationFailureDoesNotTryAnotherAddressAndStillSendsDone() {
+    @Test fun authenticationFailureNeverVerifiesItsAddressButDoesNotSuppressAnIndependentOffer() {
         val sent = ByteArrayOutputStream()
-        val attempts = mutableListOf<PairingMode>()
-        val verified = AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
-            sent, PairingCancellation(), open = { null }, probe = { route, _ ->
-                attempts += route.mode
-                throw ConnectionRejected()
-            })
-        assertEquals(listOf(PairingMode.LAN), attempts)
-        assertTrue(verified.isEmpty())
+        val outcome = AutomaticRouteSetup.Outcome()
+        var published: List<SavedConnection>? = null
+        outcome.record(exchange = {
+            AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
+                sent, PairingCancellation(), open = { emptyList() }, probe = { route, _ ->
+                    if (route.mode == PairingMode.LAN) throw ConnectionRejected()
+                })
+        }, publish = { published = it })
+        assertEquals(Status.AUTHENTICATION_REJECTED, outcome.checks?.status(PairingMode.LAN))
+        assertEquals(Status.VERIFIED, outcome.checks?.status(PairingMode.TAILSCALE))
+        assertEquals(listOf(SavedConnection(PairingMode.TAILSCALE, "100.64.16.2", 48555)), published)
+        assertEquals(published, outcome.saved)
         assertArrayEquals("520044".unhex(), sent.toByteArray())
+    }
+
+    @Test fun privateOfferIsProbedWhileLanIsStillInFlight() {
+        val lanStarted = CountDownLatch(1)
+        val privateProbed = CountDownLatch(1)
+        val sent = ByteArrayOutputStream()
+        val verified = AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
+            sent, PairingCancellation(), open = { emptyList() }, probe = { route, _ ->
+                when (route.mode) {
+                    PairingMode.LAN -> {
+                        lanStarted.countDown()
+                        assertTrue("The LAN check must not delay the private check", privateProbed.await(2, SECONDS))
+                    }
+                    PairingMode.TAILSCALE -> {
+                        assertTrue(lanStarted.await(2, SECONDS))
+                        privateProbed.countDown()
+                    }
+                }
+            })
+        assertEquals(listOf(PairingMode.LAN, PairingMode.TAILSCALE), verified.verified.map { it.mode })
+        assertArrayEquals("520044".unhex(), sent.toByteArray())
+    }
+
+    @Test fun stalledLanSocketReachesItsDeadlineWithoutLosingThePrivateOffer() {
+        ServerSocket(0, 1, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 2_000
+            val ready = CountDownLatch(1)
+            val task = FutureTask {
+                AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
+                    ByteArrayOutputStream(), PairingCancellation(), open = { emptyList() }, probe = { route, child ->
+                        if (route.mode == PairingMode.LAN) {
+                            Socket(listener.inetAddress, listener.localPort).use { stalled ->
+                                child.run(stalled, 500, ::ConnectionUnavailable) {
+                                    ready.countDown()
+                                    stalled.inputStream.read()
+                                }
+                            }
+                        } else {
+                            assertTrue(ready.await(2, SECONDS))
+                        }
+                    })
+            }
+            Thread(task).apply { isDaemon = true; start() }
+            listener.accept().use { peer ->
+                peer.soTimeout = 2_000
+                assertEquals(-1, peer.inputStream.read())
+                val checked = task.get(2, SECONDS)
+                assertEquals(Status.UNAVAILABLE, checked.status(PairingMode.LAN))
+                assertEquals(Status.VERIFIED, checked.status(PairingMode.TAILSCALE))
+            }
+        }
+    }
+
+    @Test fun cancelClosesBothProbeSocketsWithoutPublishingOrSendingDone() {
+        val cancellation = PairingCancellation()
+        val connected = CountDownLatch(2)
+        val retired = CountDownLatch(2)
+        val sent = ByteArrayOutputStream()
+        val outcome = AutomaticRouteSetup.Outcome()
+        ServerSocket(0, 2, InetAddress.getLoopbackAddress()).use { listener ->
+            listener.soTimeout = 2_000
+            val task = FutureTask {
+                outcome.record(exchange = {
+                    AutomaticRouteSetup.join(ByteArrayInputStream("520201C0A81408BDAB0264401002BDAB44".unhex()),
+                        sent, cancellation, open = { emptyList() }, probe = { _, child ->
+                            val probe = Socket(listener.inetAddress, listener.localPort)
+                            try {
+                                child.run(probe, 10_000, ::ConnectionUnavailable) {
+                                    connected.countDown()
+                                    probe.inputStream.read()
+                                }
+                            } finally {
+                                assertTrue(probe.isClosed)
+                                retired.countDown()
+                            }
+                        })
+                }, publish = { error("cancelled exchange must not publish") })
+            }
+            Thread(task).apply { isDaemon = true; start() }
+            try {
+                listener.accept().use { first ->
+                    listener.accept().use { second ->
+                        first.soTimeout = 2_000
+                        second.soTimeout = 2_000
+                        assertTrue(connected.await(2, SECONDS))
+                        cancellation.cancel()
+                        assertEquals(-1, first.inputStream.read())
+                        assertEquals(-1, second.inputStream.read())
+                    }
+                }
+                assertTrue(retired.await(2, SECONDS))
+                assertTrue(assertThrows(ExecutionException::class.java) { task.get(2, SECONDS) }.cause is CancellationException)
+                assertFalse(outcome.completed)
+                assertArrayEquals("5200".unhex(), sent.toByteArray())
+            } finally {
+                cancellation.cancel()
+            }
+        }
     }
 }

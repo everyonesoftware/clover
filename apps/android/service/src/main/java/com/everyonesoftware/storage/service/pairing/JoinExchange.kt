@@ -128,7 +128,7 @@ internal class PairingCancellation {
         private set
     fun markEnrollmentConfirmed() { confirmedEnrollment = true }
     private val socket = AtomicReference<Socket?>()
-    private val activeChild = AtomicReference<PairingCancellation?>()
+    private val activeChildren = AtomicReference<List<PairingCancellation>?>()
     private val started = AtomicBoolean()
     private val stopped = CompletableFuture<Throwable>()
     private val publicationGate = Any()
@@ -139,7 +139,7 @@ internal class PairingCancellation {
     private fun stop(reason: Throwable) {
         val accepted = synchronized(publicationGate) { !publicationStarted && stopped.complete(reason) }
         if (accepted) {
-            activeChild.get()?.stop(reason)
+            activeChildren.get()?.forEach { it.stop(reason) }
             socket.get()?.let { runCatching { it.close() } }
         }
     }
@@ -177,14 +177,18 @@ internal class PairingCancellation {
         check()
     }
 
-    fun <T> withChild(work: (PairingCancellation) -> T): T {
-        val child = PairingCancellation()
-        check(activeChild.compareAndSet(null, child)) { "A route attempt is already active." }
+    fun <T> withChild(work: (PairingCancellation) -> T): T =
+        withChildren(1) { work(it.single()) }
+
+    fun <T> withChildren(count: Int, work: (List<PairingCancellation>) -> T): T {
+        val children = List(count) { PairingCancellation() }
+        check(activeChildren.compareAndSet(null, children)) { "A route attempt is already active." }
         try {
             check()
-            return work(child)
+            return work(children)
         } finally {
-            activeChild.set(null)
+            children.forEach { it.cancel() }
+            activeChildren.set(null)
         }
     }
 

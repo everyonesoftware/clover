@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 
@@ -10,7 +11,8 @@ internal static class TrustedRouteTransport
     private static readonly TimeSpan TlsBudget = TimeSpan.FromSeconds(5);
 
     internal static async Task CheckAsync(ConnectionRoute route, PairingEndpoint? selected, X509Certificate2 identity,
-        TrustRecord peer, Func<PairingMode, IReadOnlyList<PairingEndpoint>> inventory, CancellationToken ct)
+        TrustRecord peer, Func<PairingMode, IReadOnlyList<PairingEndpoint>> inventory, CancellationToken ct,
+        Func<TcpClient, Stream, Action, CancellationToken, Task>? refresh = null)
     {
         ct.ThrowIfCancellationRequested();
         // Callers supply a current enrollment snapshot, never a wire-provided identity.
@@ -40,10 +42,27 @@ internal static class TrustedRouteTransport
         using (socket)
         {
             if (socket.Client.LocalEndPoint is not IPEndPoint local || !CurrentScopes().Any(scope => scope.Address.Equals(local.Address)))
-                throw new PairingEndpointException("The adapter changed during the connection check. Try again on the intended transport.");
+                throw new ConnectionUnavailableException("The adapter changed during the connection check. Try again on the intended transport.");
             // No catch-and-fallback for TLS identity, ALPN or application reply errors.
-            await TrustedConnectionProtocol.CheckAsync(socket, identity, peer.NetworkId, peer.Fingerprint, ct, TlsBudget)
+            await TrustedConnectionProtocol.CheckAsync(socket, identity, peer.NetworkId, peer.Fingerprint, ct, TlsBudget,
+                    refresh is null ? null : (stream, token) => refresh(socket, stream, RequireRefreshScope, token))
                 .ConfigureAwait(false);
+
+            void RequireRefreshScope()
+            {
+                ct.ThrowIfCancellationRequested();
+                // Outgoing refresh does not accept traffic on a listener; revalidate the
+                // source interface and the connected destination against its current scope.
+                try
+                {
+                    if (socket.Client.RemoteEndPoint is IPEndPoint remote && CurrentScopes().Any(scope =>
+                        scope.Address.Equals(local.Address) && !scope.Address.Equals(remote.Address) &&
+                        (route.Mode == PairingMode.Lan ? scope.ContainsHost(remote.Address) : PairingNetwork.IsTailscaleDevice(remote.Address)))) return;
+                }
+                catch (NetworkInformationException error)
+                { throw new ConnectionUnavailableException("The selected adapter could not be checked. Saved routes were kept.", error); }
+                throw new ConnectionUnavailableException("The selected adapter changed during route refresh. Saved routes were kept.");
+            }
         }
 
         IReadOnlyList<PairingLanScope> CurrentScopes()

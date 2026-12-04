@@ -4,6 +4,41 @@ using Storage.Service.Pairing;
 
 // Execute the real controller and posted callbacks through a portable semantic view.
 
+foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
+{
+    (new(1, 2, true, RouteVerification.Verified, RouteVerification.AuthenticationRejected), "LAN: verified and saved. Tailscale: authentication rejected."),
+    (new(0, 1, true, RouteVerification.Unavailable), "LAN: unavailable. Tailscale: not offered."),
+    (new(2, 2, true, RouteVerification.Verified, RouteVerification.Verified), null),
+})
+{
+    var peer = new PairedDevice("Studio PC", true);
+    var manager = new PairingManager { Devices = [peer], RefreshOutcome = outcome };
+    var lan = new PairingEndpoint(PairingMode.Lan, "fixture", "LAN", new(IPAddress.Parse("192.168.1.100"), 24, 1));
+    using var queue = new BlockingCollection<Action>();
+    var view = new TestPairingView();
+    using var window = new PairingWindowController(manager, view, queue.Add, () => true, _ => [lan]);
+    void Dispatch()
+    {
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing refresh UI callback");
+        next();
+    }
+    window.Open();
+    Dispatch();
+    view.Select(TestPairingView.PeersName, 0);
+    Dispatch();
+    view.Click("Refresh routes");
+    view.Click("Manual LAN");
+    Dispatch();
+    view.EnterText("Host name, IPv4 or Storage endpoint", "192.168.1.50");
+    view.Click("Refresh routes");
+    Dispatch();
+    Dispatch();
+    if (notice is not null ? !view.HasText(notice) || !view.HasText("Existing routes for other modes were kept.")
+        : view.HasText("verified and saved") || view.HasText("Refresh complete"))
+        throw new Exception($"Explicit refresh must show mixed outcomes without a routine success banner (expected {notice}).");
+}
+Console.WriteLine("Refresh shows mixed per-transport outcomes and no routine success banner.");
+
 DevicesXamlContract.Check();
 const string Warning = "Pairing could not be confirmed. Check the paired-device lists on both devices before trying again.";
 {

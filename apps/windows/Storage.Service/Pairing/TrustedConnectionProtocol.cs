@@ -12,10 +12,11 @@ internal sealed class ConnectionUnavailableException(string message, Exception? 
 internal static class TrustedConnectionProtocol
 {
     private static readonly SslApplicationProtocol Protocol = new("storage-connection/1");
+    private static readonly SslApplicationProtocol RefreshProtocol = new("storage-route-refresh/1");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
 
     internal static async Task ReplyAsync(TcpClient connection, X509Certificate2 identity, Guid network,
-        Func<string, bool> isEnrolled, CancellationToken ct)
+        Func<string, bool> isEnrolled, CancellationToken ct, Func<Stream, CancellationToken, Task>? refresh = null)
     {
         var expected = Message(network);
         using var tls = new SslStream(connection.GetStream());
@@ -26,26 +27,30 @@ internal static class TrustedConnectionProtocol
             RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && isEnrolled(Fingerprint(cert)),
             CertificateChainPolicy = ChainPolicy(),
             EnabledSslProtocols = Versions,
-            ApplicationProtocols = [Protocol],
+            ApplicationProtocols = refresh is null ? [Protocol] : [RefreshProtocol, Protocol],
             AllowTlsResume = false,
             AllowRenegotiation = false,
         }, ct).ConfigureAwait(false);
-        string peer = VerifyTls(tls, identity);
+        bool refreshing = refresh is not null && tls.NegotiatedApplicationProtocol == RefreshProtocol;
+        string peer = VerifyTls(tls, identity, refreshing ? RefreshProtocol : Protocol);
         var request = new byte[expected.Length];
         await tls.ReadExactlyAsync(request, ct).ConfigureAwait(false);
         if (!request.AsSpan().SequenceEqual(expected)) throw new InvalidDataException("Wrong trusted connection network or message.");
         if (!isEnrolled(peer)) throw new AuthenticationException("The device is no longer enrolled on this Storage network.");
         await tls.WriteAsync(expected, ct).ConfigureAwait(false);
+        if (refreshing) await refresh!(tls, ct).ConfigureAwait(false);
     }
 
     internal static async Task CheckAsync(TcpClient connection, X509Certificate2 identity, Guid network,
-        string coordinatorFingerprint, CancellationToken ct, TimeSpan? timeBudget = null)
+        string coordinatorFingerprint, CancellationToken ct, TimeSpan? timeBudget = null,
+        Func<Stream, CancellationToken, Task>? refresh = null)
     {
         var request = Message(network);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (timeBudget is { } budget) deadline.CancelAfter(budget);
         var token = deadline.Token;
         int sawCertificate = 0;
+        var protocol = refresh is null ? Protocol : RefreshProtocol;
         using var tls = new SslStream(connection.GetStream());
         try
         {
@@ -61,7 +66,7 @@ internal static class TrustedConnectionProtocol
                 },
                 CertificateChainPolicy = ChainPolicy(),
                 EnabledSslProtocols = Versions,
-                ApplicationProtocols = [Protocol],
+                ApplicationProtocols = [protocol],
                 AllowTlsResume = false,
                 AllowRenegotiation = false,
             }, token).ConfigureAwait(false);
@@ -75,7 +80,17 @@ internal static class TrustedConnectionProtocol
         {
             throw new AuthenticationException("The coordinator TLS identity check did not finish.", error);
         }
-        if (VerifyTls(tls, identity) != coordinatorFingerprint)
+        catch (IOException error)
+        {
+            ct.ThrowIfCancellationRequested();
+            // A transport EOF/reset before certificate validation is distinct from TLS
+            // alerts and any interruption after a certificate has been presented.
+            if (Volatile.Read(ref sawCertificate) == 0 &&
+                error.InnerException is null or SocketException)
+                throw new ConnectionUnavailableException("The peer disconnected before presenting its certificate.", error);
+            throw new AuthenticationException("The peer did not complete TLS authentication.", error);
+        }
+        if (VerifyTls(tls, identity, protocol) != coordinatorFingerprint)
             throw new AuthenticationException("The coordinator certificate did not match the saved fingerprint.");
 
         try
@@ -83,7 +98,8 @@ internal static class TrustedConnectionProtocol
             await tls.WriteAsync(request, token).ConfigureAwait(false);
             var reply = new byte[request.Length];
             await tls.ReadExactlyAsync(reply, token).ConfigureAwait(false);
-            if (!reply.AsSpan().SequenceEqual(request) || await tls.ReadAsync(new byte[1], token).ConfigureAwait(false) != 0)
+            if (!reply.AsSpan().SequenceEqual(request) ||
+                (refresh is null && await tls.ReadAsync(new byte[1], token).ConfigureAwait(false) != 0))
                 throw new InvalidDataException("The coordinator returned a different network or invalid response.");
             ct.ThrowIfCancellationRequested();
         }
@@ -96,11 +112,12 @@ internal static class TrustedConnectionProtocol
             ct.ThrowIfCancellationRequested();
             throw new InvalidDataException("The authenticated coordinator did not return a complete reply for this network.", error);
         }
+        if (refresh is not null) await refresh(tls, ct).ConfigureAwait(false);
     }
 
-    private static string VerifyTls(SslStream tls, X509Certificate2 identity)
+    private static string VerifyTls(SslStream tls, X509Certificate2 identity, SslApplicationProtocol protocol)
     {
-        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != Protocol ||
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != protocol ||
             tls.LocalCertificate is not { } local || Fingerprint(local) != Fingerprint(identity))
             throw new AuthenticationException("Trusted connections require both device certificates and connection protocol version 1.");
         using var peer = tls.RemoteCertificate ?? throw new AuthenticationException("Missing peer certificate.");

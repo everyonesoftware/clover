@@ -27,16 +27,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Both the IPv4 destination and the Linux ingress interface must be bound, or no Ready record is sent. */
 @RequiresApi(29)
-internal class LanRouteListener private constructor(
-    private val descriptor: FileDescriptor, private val scope: AutomaticLanPath.Scope, private val remote: InetAddress,
-    private val live: () -> Boolean, private val responder: TrustedConnection.Responder,
-    private val withTrust: (() -> Unit) -> Unit,
+internal class ScopedRouteListener private constructor(
+    private val descriptor: FileDescriptor, private val local: InetAddress, private val remote: InetAddress,
+    override val route: SavedConnection, private val live: () -> Boolean,
+    private val respond: (Socket, (() -> Unit) -> Unit) -> Unit,
 ) : AutomaticRouteEndpoint {
-    override val route = SavedConnection(PairingMode.LAN, checkNotNull(scope.local.hostAddress), AutomaticRouteSetup.PORT)
     private val gate = Any()
     private val closed = AtomicBoolean()
     val finished = CompletableFuture<Unit>()
     private var active: Socket? = null
+    private var watch: AutoCloseable? = null
+
+    override fun readyRoute(): SavedConnection? = route.takeIf { !closed.get() && live() && !closed.get() }
 
     private fun serve() {
         try {
@@ -46,20 +48,20 @@ internal class LanRouteListener private constructor(
                     if (closed.get()) return
                     val poll = StructPollfd().apply { fd = descriptor; events = POLLIN.toShort() }
                     if (Os.poll(arrayOf(poll), 100) == 0) return@synchronized null
-                    if (poll.revents.toInt() and POLLIN == 0) throw IOException("LAN listener stopped.")
+                    if (poll.revents.toInt() and POLLIN == 0) throw IOException("Scoped listener stopped.")
                     // API 29 libcore's native accept implementation expects non-null peer storage.
                     val accepted = try { Os.accept(descriptor, InetSocketAddress(0)) }
                     catch (e: ErrnoException) { if (e.errno == EAGAIN || e.errno == EINTR) return@synchronized null; throw e }
-                    adoptLanCheckSocket(accepted, scope.local, route.port, remote)?.also { active = it }
+                    adoptLanCheckSocket(accepted, local, route.port, remote)?.also { active = it }
                 } ?: continue
                 try {
                     socket.use {
                         if (!live()) return
-                        // The result is useful only if live trust and the exact LAN path still match after mTLS.
-                        responder.respond(it) { answer -> withTrust {
-                            if (!live() || socket.isClosed) throw ConnectionRejected()
+                        // Recheck the exact receive path inside the live trust check before answering.
+                        respond(it) { answer ->
+                            if (closed.get() || !live() || closed.get() || socket.isClosed) throw ConnectionRejected()
                             answer()
-                        } }
+                        }
                     }
                 } catch (_: IOException) {
                     // An invalid/stalled peer never receives a check result or consumes the offer.
@@ -76,48 +78,68 @@ internal class LanRouteListener private constructor(
 
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
-        synchronized(gate) {
+        val subscription = synchronized(gate) {
             active?.let { runCatching { it.close() } }
             runCatching { Os.close(descriptor) }
+            watch.also { watch = null }
         }
+        runCatching { subscription?.close() }
         finished.complete(Unit)
     }
 
     companion object {
-        private val worker = ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, SynchronousQueue()) {
-            Thread(it, "storage-pairing-lan-check").apply { isDaemon = true }
+        private val workers = listOf(false, true).associateWith { control ->
+            PairingMode.entries.associateWith { mode ->
+                val purpose = if (control) "refresh" else "check"
+                ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+                    Thread(it, "storage-pairing-${mode.name.lowercase()}-$purpose").apply { isDaemon = true }
+                }
+            }
         }
 
-        fun open(lan: AutomaticLanPath, remote: InetAddress, identity: DeviceIdentity, coordinator: PairingPeer,
-            allowed: () -> Boolean = { true }, withTrust: (() -> Unit) -> Unit): LanRouteListener? {
+        fun open(mode: PairingMode, local: InetAddress, device: String, remote: InetAddress, port: Int,
+            live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)? = null, control: Boolean = false,
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
+            if (local.address.size != 4 || local.isAnyLocalAddress || remote.address.size != 4 ||
+                remote.isAnyLocalAddress || port !in 1..65535) return null
             var fd: FileDescriptor? = null
+            var opening: ScopedRouteListener? = null
             try {
-                val scope = lan.select(remote) ?: return null
-                fun live() = allowed() && lan.select(remote) == scope
-                val responder = TrustedConnection.Responder(identity.keyManager(serveChecks = true), identity.certificate, coordinator)
+                if (!live()) return null
                 val listener = Os.socket(AF_INET, SOCK_STREAM or SOCK_CLOEXEC or SOCK_NONBLOCK, IPPROTO_TCP)
                 fd = listener
                 ParcelFileDescriptor.dup(listener).use {
-                    if (DescriptorIo.bindIngressInterface(it.fd, scope.device) != 0) return null
+                    if (DescriptorIo.bindIngressInterface(it.fd, device) != 0) return null
                 }
                 Os.setsockoptInt(listener, SOL_SOCKET, SO_REUSEADDR, 1)
-                Os.bind(listener, scope.local, AutomaticRouteSetup.PORT)
+                Os.bind(listener, local, port)
                 if (!live()) return null
                 Os.listen(listener, 2)
-                val endpoint = LanRouteListener(listener, scope, remote, ::live, responder, withTrust)
-                worker.execute(endpoint::serve)
+                val route = SavedConnection(mode, checkNotNull(local.hostAddress), port)
+                val endpoint = ScopedRouteListener(listener, local, remote, route, live, respond)
+                opening = endpoint
                 fd = null
+                val subscription = monitor?.invoke(endpoint::close)
+                synchronized(endpoint.gate) {
+                    if (endpoint.closed.get()) {
+                        subscription?.close()
+                        return null
+                    }
+                    endpoint.watch = subscription
+                }
+                if (endpoint.readyRoute() == null) return null
+                workers.getValue(control).getValue(mode).execute(endpoint::serve)
+                opening = null
                 return endpoint
             } catch (_: Exception) {
                 return null
             } catch (_: LinkageError) {
                 return null
             } finally {
+                opening?.close()
                 fd?.let { runCatching { Os.close(it) } }
             }
         }
-
-
     }
 }
 
