@@ -73,7 +73,7 @@ test('existing native project harness runs real updater behavior tests', () => {
 test('native harness includes cached-package integrity behaviors against the actual backend and SDK locator', () => {
   assert.match(read('../Storage.Update.Tests/Program.cs'), /await CachedPackageTests\.Run\(\)/);
   const behavior = read('../Storage.Update.Tests/CachedPackageTests.cs');
-  assert.match(behavior, /new WindowsUpdateBackend\(new WindowsGithubSource\(Downloader\), Locator\)/);
+  assert.match(behavior, /new WindowsUpdateBackend\(new WindowsGithubSource\(Downloader\), Locator, exitGracefully\)/);
   assert.match(behavior, /RecordingLocator : TestVelopackLocator, IProcessImpl/);
   for (const behaviorName of ['ValidPackage', 'RetamperedPackage', 'RetamperedController'])
     assert.match(behavior, new RegExp(`await ${behaviorName}\\(`));
