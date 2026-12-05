@@ -15,6 +15,7 @@ await EqualPeers(joinIdentity, hostIdentity, true);
 await EqualPeers(hostIdentity, joinIdentity, false);
 await SelectedIdentityMismatch();
 Console.WriteLine("PASS peer enrollment has reciprocal pins regardless of who initiates, and rejects a different TLS identity before prompting");
+await PeerCrossRuntimeTests.RunIfConfiguredAsync(hostIdentity);
 await AddDeviceSession(false);
 await AddDeviceSession(true);
 Console.WriteLine("PASS Add Device LAN sessions use real coordinator-free TLS with one click or simultaneous clicks");

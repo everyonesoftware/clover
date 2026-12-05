@@ -5,16 +5,46 @@ const root = new URL('../apps/windows/Storage.Browser/', import.meta.url);
 const read = path => fs.readFileSync(new URL(path, root), 'utf8');
 test('Settings uses the published shared package and one native update host without duplicate commands', () => {
   const xaml = read('Shell.xaml');
-  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.13\]"/);
+  for (const project of ['Storage.Browser.csproj', '../Storage.Service/Storage.Service.csproj']) {
+    assert.match(read(project), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.15\]"/);
+  }
   assert.match(xaml, /<ContentControl[^>]*x:Name="UpdatesHost"[^>]*\/>/);
   assert.doesNotMatch(xaml, /x:Name="(?:CheckUpdates|DownloadUpdate|RestartUpdate|UpdateProgress|ApplicationVersion|UpdateStatus)"/);
   assert.doesNotMatch(xaml, /0\.1\.0|not connected to the release feed/);
 });
-test('Windows deployments require the shared update panel assembly', () => {
+test('both Updates cards opt into their normal app palette before mounting the shared view', () => {
+  const browser = read('WindowsUpdateSettings.cs');
+  assert.match(browser, /panel\.SetBadgeColors\(.*root\.Resources\["Accent"\].*\);[\s\S]*?Content = panel\.View/);
+  const clover = read('../Storage.Service/Pairing/CloverUpdateSettings.cs').replaceAll('\r\n', '\n');
+  const normalTheme = read('../Storage.Service/ServiceTheme.xaml').split('<ResourceDictionary x:Key="HighContrast">')[0];
+  const normalColor = key => {
+    const brush = normalTheme.match(new RegExp(`x:Key="${key}" Color="#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})"`, 'i'));
+    assert.ok(brush, `Missing normal Service brush: ${key}`);
+    return brush.slice(1).map(hex => `0x${hex.toUpperCase()}`).join(', ');
+  };
+  assert.ok(clover.includes(`panel.SetBadgeColors(ColorHelper.FromArgb(255, ${normalColor('AccentButtonBackground')}),\n            ColorHelper.FromArgb(255, ${normalColor('AccentButtonForeground')}));`));
+  assert.match(clover, /panel\.SetBadgeColors\([\s\S]*?host\.Content = panel\.View/);
+});
+test('Clover Devices opens a Settings page with the shared current-version panel', () => {
+  const xaml = read('../Storage.Service/Pairing/Devices.xaml');
+  assert.match(xaml, /<Button x:Name="SettingsButton" Grid.Row="2"[^>]+Content="Settings"/);
+  assert.match(xaml, /<ContentControl x:Name="UpdatesHost"/);
+  const settings = read('../Storage.Service/Pairing/CloverUpdateSettings.cs');
+  assert.match(settings, /new WindowsUpdatesPanel\("Clover",/);
+  assert.match(settings, /CheckRequested \+= Check/);
+  assert.match(settings, /host.Content = panel.View/);
+  const window = read('../Storage.Service/Pairing/PairingWindow.cs');
+  assert.match(window, /open\.Click[\s\S]*?devices\.Visibility = Visibility\.Collapsed;\s*settings\.Visibility = Visibility\.Visible/);
+  assert.match(window, /settings\.Visibility = Visibility\.Collapsed;\s*devices\.Visibility = Visibility\.Visible;\s*open\.Focus/);
+  assert.match(window, /updates\?\.Dispose\(\)/);
+});
+test('Clover deploys its update UI library without the Browser executable', () => {
   const installer = read('../../../scripts/build-windows-installer.ps1');
   const standalone = installer.match(/function Assert-StandalonePayload[^]*?(?=\nfunction |\nif |\n\$)/)?.[0];
-  assert.match(standalone ?? '', /'EveryoneSoftware\.WindowsCommon\.dll'/);
-  assert.match(read('../build.ps1'), /"EveryoneSoftware\.WindowsCommon\.dll"/);
+  assert.ok(standalone);
+  assert.match(standalone, /EveryoneSoftware\.WindowsCommon\.dll/);
+  assert.match(read('../build.ps1'), /EveryoneSoftware\.WindowsCommon\.dll/);
+  assert.doesNotMatch(standalone, /Storage\.Browser\.exe/);
 });
 test('Panel is attached after XAML load, disposed with window and routes user actions through controller', () => {
   const main = read('MainWindow.cs'), panel = read('WindowsUpdateSettings.cs');

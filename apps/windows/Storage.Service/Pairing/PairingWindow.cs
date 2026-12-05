@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
 using Windows.Graphics;
 using Windows.System;
 using WinRT.Interop;
@@ -13,16 +14,20 @@ internal sealed partial class PairingWindow : IDisposable
     private readonly DevicesView view = new();
     private readonly PairingWindowController controller;
     private readonly Func<bool> running;
+    private readonly Action quit;
+    private CloverUpdateSettings? updates;
+    private Func<bool>? backFromSettings;
     private Window? window;
     private bool disposed;
 
-    internal PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running)
+    internal PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running, Action quit)
     {
         this.running = running;
+        this.quit = quit;
         controller = new(pairing, view, post, running);
     }
 
-    internal void Show(TrayWin32.Point anchor, nint icon)
+    internal void Show(TrayWin32.Point anchor)
     {
         if (disposed || !running()) return;
         if (window is { } existing)
@@ -33,11 +38,12 @@ internal sealed partial class PairingWindow : IDisposable
             return;
         }
 
-        var next = window = new Window { Title = "Devices — Storage Service" };
+        var next = window = new Window { Title = "Clover" };
         next.Closed += (_, _) =>
         {
             if (!ReferenceEquals(window, next)) return;
             window = null;
+            ReleaseSettings();
             controller.Close();
             view.Detach();
         };
@@ -46,19 +52,16 @@ internal sealed partial class PairingWindow : IDisposable
             var root = view.Attach();
             next.Content = root;
             view.ThemeTitleBar(next, root);
+            BindSettings(root);
             root.KeyDown += (_, key) =>
             {
                 // Native flyout/dialog own Escape while open. Never route it to the underlying window.
                 if (key.Key != VirtualKey.Escape || view.HasOpenPopup) return;
                 key.Handled = true;
-                Close();
+                if (backFromSettings?.Invoke() != true) Close();
             };
             var handle = WindowNative.GetWindowHandle(next);
-            if (icon != 0)
-            {
-                SendMessage(handle, 0x0080, 0, icon); // WM_SETICON, small
-                SendMessage(handle, 0x0080, 1, icon); // WM_SETICON, large
-            }
+            next.AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Clover.ico"));
             var area = DisplayArea.GetFromPoint(new PointInt32(anchor.X, anchor.Y), DisplayAreaFallback.Nearest);
             var work = area.WorkArea;
             var origin = area.OuterBounds;
@@ -75,10 +78,43 @@ internal sealed partial class PairingWindow : IDisposable
         catch { Close(); throw; }
     }
 
+    private void BindSettings(FrameworkElement root)
+    {
+        var devices = (Grid)root.FindName("DevicesSection");
+        var settings = (ScrollViewer)root.FindName("SettingsSection");
+        var open = (Button)root.FindName("SettingsButton");
+        var back = (Button)root.FindName("BackToDevices");
+        var host = (ContentControl)root.FindName("UpdatesHost");
+        backFromSettings = () =>
+        {
+            if (settings.Visibility != Visibility.Visible) return false;
+            settings.Visibility = Visibility.Collapsed;
+            devices.Visibility = Visibility.Visible;
+            open.Focus(FocusState.Programmatic);
+            return true;
+        };
+        open.Click += (_, _) =>
+        {
+            updates ??= new CloverUpdateSettings(host, running, quit);
+            devices.Visibility = Visibility.Collapsed;
+            settings.Visibility = Visibility.Visible;
+            back.Focus(FocusState.Programmatic);
+        };
+        back.Click += (_, _) => backFromSettings?.Invoke();
+    }
+
+    private void ReleaseSettings()
+    {
+        backFromSettings = null;
+        updates?.Dispose();
+        updates = null;
+    }
+
     internal void Close()
     {
         if (window is not { } closing) return;
         window = null;
+        ReleaseSettings();
         controller.Close();
         view.Detach();
         closing.Close();
@@ -92,8 +128,6 @@ internal sealed partial class PairingWindow : IDisposable
         controller.Dispose();
     }
 
-    [DllImport("user32.dll", EntryPoint = "SendMessageW")]
-    private static extern nint SendMessage(nint hwnd, uint message, nuint wParam, nint lParam);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(nint hwnd);

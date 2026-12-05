@@ -42,6 +42,8 @@ internal sealed class WindowsUpdateSettings : IDisposable
             ?? assembly.GetName().Version?.ToString() ?? "unknown";
         ((TextBlock)root.FindName("ApplicationBuild")).Text = build;
         panel = new WindowsUpdatesPanel("Storage", build.Split('+')[0]);
+        // Match the selected navigation surface and the shell's cyan accent.
+        panel.SetBadgeColors(Windows.UI.Color.FromArgb(255, 37, 65, 79), ((SolidColorBrush)root.Resources["Accent"]).Color);
         panel.AttachSettingsIndicator((Button)root.FindName("SettingsNav"), (Grid)root.FindName("SettingsIconHost"));
         ((ContentControl)root.FindName("UpdatesHost")).Content = panel.View;
         backend = new WindowsUpdateBackend();

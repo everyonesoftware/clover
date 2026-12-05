@@ -30,6 +30,7 @@ static class CachedPackageTests
         Console.WriteLine("PASS real backend rejects truncated and same-length wrong-hash cached nupkg before Ready/apply");
         await ValidPackage(cached: true);
         await ValidPackage(cached: false);
+        await CloverGracefulHandoff();
         await RetamperedPackage();
         await RetamperedController();
     }
@@ -79,6 +80,20 @@ static class CachedPackageTests
         Console.WriteLine($"PASS valid {(cached ? "cached" : "downloaded")} nupkg reaches Ready then explicit native apply/exit seam");
     }
 
+    private static async Task CloverGracefulHandoff()
+    {
+        int drains = 0;
+        using var fixture = new Fixture(() => drains++);
+        File.WriteAllBytes(fixture.PackagePath, FixtureDownloader.Package);
+        await fixture.Controller.CheckAsync();
+        await fixture.Controller.DownloadAsync();
+        await fixture.Controller.RestartAsync();
+        FeedTests.Require(fixture.Locator.Starts == 1 && fixture.Locator.Exits == 0 && drains == 1 &&
+            fixture.Locator.Arguments.Contains(fixture.PackagePath),
+            "Clover schedules the verified package and delegates graceful shutdown instead of exiting immediately");
+        Console.WriteLine("PASS Clover passes the exact verified cache path and calls graceful shutdown");
+    }
+
     private static async Task RetamperedPackage()
     {
         using var fixture = new Fixture();
@@ -106,12 +121,12 @@ static class CachedPackageTests
         public WindowsUpdateBackend Backend { get; }
         public WindowsUpdateController Controller { get; }
         public string PackagePath { get; }
-        public Fixture()
+        public Fixture(Action? exitGracefully = null)
         {
             Directory.CreateDirectory(root);
             Locator = new RecordingLocator(root);
             PackagePath = Path.Combine(Locator.PackagesDir!, "StorageWindows-0.1.20-win-x64-full.nupkg");
-            Backend = new WindowsUpdateBackend(new WindowsGithubSource(Downloader), Locator);
+            Backend = new WindowsUpdateBackend(new WindowsGithubSource(Downloader), Locator, exitGracefully);
             Controller = new WindowsUpdateController(Backend, () => Task.CompletedTask);
         }
         public void Dispose() { Controller.Dispose(); Directory.Delete(root, true); }

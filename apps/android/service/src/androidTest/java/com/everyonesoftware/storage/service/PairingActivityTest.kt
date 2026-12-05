@@ -31,18 +31,22 @@ import com.everyonesoftware.storage.service.pairing.DeviceIdentity
 import com.everyonesoftware.storage.service.pairing.PairingCancellation
 import com.everyonesoftware.storage.service.pairing.PairingChallenge
 import com.everyonesoftware.storage.service.pairing.PairingDeclined
+import com.everyonesoftware.storage.service.pairing.PairingDevices
 import com.everyonesoftware.storage.service.pairing.PairingMode
 import com.everyonesoftware.storage.service.pairing.PairingPeer
 import com.everyonesoftware.storage.service.pairing.PairingTarget
 import com.everyonesoftware.storage.service.pairing.PairingTrust
 import com.everyonesoftware.storage.service.pairing.PairingUncertain
+import com.everyonesoftware.storage.service.pairing.PeerCandidate
 import com.everyonesoftware.storage.service.pairing.SavedConnection
+import com.everyonesoftware.storage.service.pairing.emptyNetwork
 import com.everyonesoftware.storage.service.pairing.ui.PairingActivity
 import com.everyonesoftware.storage.service.pairing.ui.PairingBackend
 import com.everyonesoftware.storage.service.pairing.ui.PairingQrDecoder
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import java.io.IOException
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.UUID
@@ -119,21 +123,37 @@ class PairingActivityTest {
         }
     }
 
-    @Test fun launcherOffersCameraAndNativeManualEntry(): Unit = launch().use { scenario ->
-        scenario.awaitText("Pair your first PC")
+    @Test fun unreadableNearbyTrustDoesNotHideLegacyConnections() {
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
+        fixture(PairingBackend(list = { listOf(peer) }, routes = { assertEquals(peer, it); listOf(route) },
+            listDevices = { PairingDevices(listOf(peer), peerStoreUnavailable = true) }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("192.168.20.7:48555")
+            scenario.awaitText("Couldn’t read nearby pairings. Existing compatibility connections are still available.")
+            scenario.onActivity { activity ->
+                val buttons = activity.window.decorView.views<Button>()
+                assertFalse(buttons.single { it.contentDescription == "Add device" }.isEnabled)
+                assertTrue(buttons.single { it.contentDescription == "Add connection" }.isEnabled)
+            }
+        }
+    }
+
+    @Test fun launcherKeepsCameraAndManualEntryBehindExplicitCompatibility(): Unit = launch().use { scenario ->
+        scenario.awaitText("No paired devices")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
             assertTrue(root.hasText("Storage Service"))
-            assertTrue(root.views<Button>().any { it.text.toString() == "Scan QR code" })
+            assertFalse(root.hasText("Scan QR code"))
+            assertFalse(root.hasText("Enter address manually"))
             val add = root.button("Add")
             val heading = root.views<TextView>().single { it.text.toString() == "Your devices" }
             assertSame(heading.parent, add.parent)
             assertEquals("Add device", add.contentDescription)
             assertNotNull(add.compoundDrawablesRelative[0])
         }
-        scenario.click("Add device")
-        waitFor { popupNode("Scan QR code") != null }
-        clickPopup("Enter address manually")
+        scenario.openCompatibility()
+        scenario.awaitText("Scan QR code")
+        scenario.click("Enter address manually")
         scenario.awaitText("Enter the PC’s address")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
@@ -144,6 +164,126 @@ class PairingActivityTest {
                 root.button("Connect").performClick()
                 assertEquals("Enter the Windows PC hostname or IP address.", field.error.toString())
             }
+        }
+    }
+
+    @Test fun productionAddDeviceShowsLanStateWithoutSelectingAPeer() {
+        val pairing = AndroidPairing(instrumentation.targetContext)
+        val before = pairing.listDevices()
+        launch().use { scenario ->
+            scenario.click("Add device")
+            scenario.awaitText("TCP port: 48553")
+            val state = AtomicReference<String>()
+            waitFor {
+                scenario.onActivity { activity ->
+                    val root = activity.window.decorView
+                    state.set(root.views<TextView>().map { it.text.toString() }.firstOrNull {
+                        it.startsWith("LAN addresses: ") || it == "No LAN listener addresses available."
+                    })
+                    assertFalse(root.hasText("Compatibility pairing"))
+                }
+                state.get() != null
+            }
+            android.util.Log.i("StorageNearbyUiTest", "Production Add device LAN listener opened: ${state.get().startsWith("LAN addresses: ")}")
+            scenario.click("Cancel")
+            scenario.awaitText("Your devices")
+        }
+        assertEquals(before, pairing.listDevices())
+    }
+
+    @Test fun nearbyRequestShowsAuthenticatedCodeAndPreservesLegacyRoutes() {
+        val candidate = PeerCandidate("Discovery name", "B".repeat(64), InetAddress.getByName("192.168.20.8"))
+        val enrolled = PairingPeer("Authenticated peer", candidate.fingerprint, emptyNetwork)
+        val peers = AtomicReference(listOf(peer))
+        val decisions = LinkedBlockingQueue<Boolean>()
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
+        fixture(PairingBackend(list = peers::get, routes = { assertEquals(peer, it); listOf(route) },
+            addPeers = { update, select, confirm, cancel ->
+                assertNull(select())
+                update(listOf("192.168.20.9"), listOf(candidate, candidate))
+                val deadline = SystemClock.elapsedRealtime() + 10_000
+                var selected: PeerCandidate? = null
+                while (selected == null && SystemClock.elapsedRealtime() < deadline) {
+                    cancel.check()
+                    selected = select()
+                    if (selected == null) SystemClock.sleep(20)
+                }
+                assertEquals(candidate, selected)
+                assertNull(select())
+                check(confirm(PairingChallenge(enrolled.name, challenge.code)).also { decisions.add(it) })
+                peers.set(listOf(peer, enrolled))
+                cancel.markEnrollmentConfirmed()
+            }) { _, _, _ -> error("Nearby pairing must not try legacy enrollment") })
+        launch().use { scenario ->
+            scenario.awaitText("192.168.20.7:48555")
+            scenario.click("Add device")
+            scenario.awaitText("LAN addresses: 192.168.20.9")
+            scenario.awaitText("TCP port: 48553")
+            scenario.click("Discovery name · LAN · 192.168.20.8")
+            waitFor { popupNode("0 4 2 7 1 9") != null }
+            waitFor { popupNode(instrumentation.targetContext.getString(R.string.pairing_confirm_instructions, enrolled.name)) != null }
+            assertNull(decisions.poll())
+            clickPopup("Codes match")
+            assertEquals(true, decisions.poll(10, TimeUnit.SECONDS))
+            scenario.awaitText("Device paired.")
+            scenario.awaitText(enrolled.name)
+            scenario.awaitText("Saved connections aren’t available for this pairing yet.")
+            scenario.awaitText("192.168.20.7:48555")
+            scenario.onActivity { activity ->
+                assertEquals(1, activity.window.decorView.views<Button>().count { it.contentDescription == "Add connection" })
+            }
+        }
+    }
+
+    @Test fun incomingApprovalInterruptedAtSaveShowsUnconfirmedWithoutDowngrade() {
+        val decisions = LinkedBlockingQueue<Boolean>()
+        fixture(PairingBackend(list = { emptyList() }, addPeers = { _, select, confirm, cancellation ->
+            assertNull(select())
+            check(confirm(challenge).also { decisions.add(it) })
+            try {
+                cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
+            } catch (cancel: java.util.concurrent.CancellationException) {
+                throw PairingUncertain(cancel)
+            }
+        }) { _, _, _ -> error("Nearby pairing must not try legacy enrollment") })
+        launch().use { scenario ->
+            scenario.click("Add device")
+            waitFor { popupNode("0 4 2 7 1 9") != null }
+            assertNull(decisions.poll())
+            clickPopup("Codes match")
+            assertEquals(true, decisions.poll(10, TimeUnit.SECONDS))
+            scenario.click("Cancel")
+            scenario.awaitText("Pairing could not be confirmed. Check the device lists on both devices before trying again.")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("Compatibility pairing")) }
+        }
+    }
+
+    @Test fun recreationCancelsNearbyPairingAndIgnoresLateCallbacks() {
+        val listening = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        fixture(PairingBackend(list = { emptyList() }, addPeers = { update, _, confirm, cancellation ->
+            listening.countDown()
+            try {
+                cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
+            } catch (cancel: java.util.concurrent.CancellationException) {
+                update(listOf("192.168.20.9"), emptyList())
+                assertFalse(confirm(challenge))
+                cancelled.countDown()
+                throw cancel
+            }
+        }) { _, _, _ -> error("Unexpected enrollment") })
+        launch().use { scenario ->
+            scenario.click("Add device")
+            assertTrue(listening.await(10, TimeUnit.SECONDS))
+            scenario.recreate()
+            assertTrue(cancelled.await(10, TimeUnit.SECONDS))
+            scenario.awaitText("No paired devices")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertFalse(root.hasText("LAN addresses: 192.168.20.9"))
+                assertFalse(root.hasText("Device paired."))
+            }
+            assertNull(popupNode("Do these codes match?"))
         }
     }
 
@@ -331,19 +471,26 @@ class PairingActivityTest {
                 }
             }
             scenario.click("Add device")
-            waitFor { popupNode("This phone can pair with one Windows PC at a time. To pair a different PC, open the current PC’s menu and choose Remove pairing first.") != null }
-            clickPopup("OK")
-            scenario.click("Options for Fixture PC")
+            scenario.awaitText("Nearby devices")
+            scenario.click("Compatibility options")
+            scenario.awaitText("This phone can have one compatibility pairing at a time. Remove that pairing before adding another older PC.")
+            scenario.click("Cancel")
+            scenario.awaitText("100.64.0.24:48553")
+            instrumentation.waitForIdleSync()
+            scenario.tap("Options for Fixture PC")
             clickPopup("Remove pairing")
             waitFor { popupNode("Remove pairing with Fixture PC?") != null }
             clickPopup("Cancel")
             assertEquals(listOf(peer), peers.get())
-            scenario.click("Options for Fixture PC")
+            waitFor { popupNode("Remove pairing with Fixture PC?") == null }
+        }
+        launch().use { scenario ->
+            scenario.awaitText("100.64.0.24:48553")
+            scenario.tap("Options for Fixture PC")
             clickPopup("Remove pairing")
             waitFor { popupNode("Remove pairing with Fixture PC?") != null }
             clickPopup("Remove pairing")
-            scenario.awaitText("Pair your first PC")
-            scenario.awaitText("Scan QR code")
+            scenario.awaitText("No paired devices")
             assertTrue(peers.get().isEmpty())
         }
     }
@@ -516,9 +663,14 @@ class PairingActivityTest {
 
     @Test fun manualPageOffersLanAndTailscaleAndSeparatePort() {
         val requests = LinkedBlockingQueue<PairingTarget>()
-        fixture(PairingBackend({ emptyList() }) { target, _, _ -> requests.add(target); throw IOException("Fixture") })
+        fixture(PairingBackend({ emptyList() }, addPeers = { _, _, _, _ -> throw IOException("No LAN binding") }) {
+            target, _, _ -> requests.add(target); throw IOException("Fixture")
+        })
         launch().use { scenario ->
-            scenario.awaitText("Pair your first PC")
+            scenario.click("Add device")
+            scenario.awaitText(instrumentation.targetContext.getString(R.string.pairing_nearby_failed))
+            assertNull(requests.poll())
+            scenario.click("Compatibility options")
             scenario.click("Enter address manually")
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
@@ -641,7 +793,7 @@ class PairingActivityTest {
             scenario.click("Codes don’t match")
             assertEquals(false, decisions.poll(10, TimeUnit.SECONDS))
             scenario.awaitText("Pairing was declined. No trust was added by this attempt.")
-            scenario.awaitText("Pair your first PC")
+            scenario.awaitText("No paired devices")
         }
     }
 
@@ -656,7 +808,7 @@ class PairingActivityTest {
             scenario.awaitText("Do these codes match?")
             scenario.recreate()
             assertEquals(false, decisions.poll(10, TimeUnit.SECONDS))
-            scenario.awaitText("Pair your first PC")
+            scenario.awaitText("No paired devices")
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 assertFalse(root.hasText("Do these codes match?"))
@@ -680,7 +832,7 @@ class PairingActivityTest {
             scenario.recreate()
             scenario.awaitText("Pairing could not be confirmed. Check the device lists on both devices before trying again.")
             scenario.click("Refresh paired devices")
-            scenario.awaitText("Pair your first PC")
+            scenario.awaitText("No paired devices")
             assertEquals("pc.local", requests.poll(10, TimeUnit.SECONDS))
             assertNull(requests.poll())
         }
@@ -692,9 +844,8 @@ class PairingActivityTest {
         assertEquals("Revoke camera before running this suite", PackageManager.PERMISSION_DENIED,
             context.checkSelfPermission(Manifest.permission.CAMERA))
         launch().use { scenario ->
-            scenario.awaitText("Pair your first PC")
-            scenario.click("Add device")
-            clickPopup("Scan QR code")
+            scenario.openCompatibility()
+            scenario.click("Scan QR code")
             val hasCamera = context.packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)
             if (hasCamera) {
                 val automation = instrumentation.uiAutomation
@@ -739,12 +890,23 @@ class PairingActivityTest {
     }
 
     private fun ActivityScenario<Activity>.enterAddress(address: String) {
-        awaitText("Pair your first PC")
+        openCompatibility()
         click("Enter address manually")
         onActivity { activity ->
             activity.window.decorView.views<EditText>().first().setText(address)
         }
         click("Connect")
+    }
+
+    private fun ActivityScenario<Activity>.openCompatibility() {
+        click("Add device")
+        awaitText("Nearby devices")
+        onActivity {
+            assertFalse(it.window.decorView.hasText("Scan QR code"))
+            assertFalse(it.window.decorView.hasText("Enter address manually"))
+        }
+        click("Compatibility options")
+        awaitText("Compatibility pairing")
     }
 
     private fun ActivityScenario<Activity>.click(label: String) = waitFor {
@@ -759,6 +921,26 @@ class PairingActivityTest {
             }
         }
         clicked
+    }
+
+    private fun ActivityScenario<Activity>.tap(label: String) {
+        val position = IntArray(2)
+        waitFor {
+            var ready = false
+            onActivity { activity ->
+                val target = activity.window.decorView.descendants().singleOrNull { it.contentDescription?.toString() == label }
+                if (target?.hasWindowFocus() == true && target.isShown && target.width > 0) {
+                    target.getLocationOnScreen(position)
+                    position[0] += target.width / 2
+                    position[1] += target.height / 2
+                    ready = true
+                }
+            }
+            ready
+        }
+        android.os.ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand("input tap ${position[0]} ${position[1]}"),
+        ).use { it.readBytes() }
     }
 
     private fun popupNode(label: String) = instrumentation.uiAutomation.rootInActiveWindow?.findNodes()

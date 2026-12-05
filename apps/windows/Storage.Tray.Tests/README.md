@@ -32,13 +32,13 @@ The three Node checks were red for console OutputType, the missing native adapte
 ## Native acceptance contract
 
 - Hidden Shell receiver class: `Storage.Service.TrayHost`. The visible popup is a separate WinUI window excluded from window switchers.
-- Window title: `Storage Service` (initially hidden).
+- Window title: `Clover` (initially hidden).
 - Notification callback: `WM_APP + 1` (`0x8001`); icon ID: `1`; `NOTIFYICON_VERSION_4`.
-- The XAML retains native Buttons and a native ToggleSwitch. Tray-scoped resources restore the slate palette, teal Browse shortcut, mint startup switch, command icons, lifecycle status colors and group dividers. Contrast themes use Windows system colors.
-- The status text reflects the actual lifecycle state and any failure. The popup is at most 320 × 310 logical pixels and its content can scroll when constrained; there is no extra status/helper row.
-- On Windows, check the open tray at 100% and a scaled DPI, with both regular and contrast themes. Verify the icons, both dividers, the Running/Stopped colors and matching Stop/Start label and glyph. Use mouse and keyboard to open Browser and toggle Startup both ways; check the actual registration after each toggle and reopen the menu to verify display state.
+- The XAML retains native Buttons and a native ToggleSwitch. The Clover header opens the existing Devices view. A separate status row groups the lifecycle dot and text with the icon-only Start/Stop and Restart buttons. Contrast themes use Windows system colors.
+- The status text reflects the actual lifecycle state and any failure. The popup is at most 310 × 194 logical pixels and its content can scroll when constrained.
+- On Windows, check the open tray at 100% and a scaled DPI, with both regular and contrast themes. Verify the Running/Stopped colors, icon tooltips and focus. Use mouse and keyboard to open Clover and toggle Startup both ways; check the actual registration after each toggle and reopen the menu to verify display state.
 - The real callback accepts NIN_SELECT, NIN_KEYSELECT and WM_CONTEXTMENU with the version-4 icon-ID packing. No test-only command-line activation exists.
-- Production shortcut resolves only the sibling `Storage.Browser.exe` from the Service layout and passes only `--from-tray`.
-- Icon content: Service's own engine ICO copied as `Assets/Storage.ico` and embedded as the Service application icon. The Browser retains its separate folder ICO; Service no longer links Browser artwork.
+- The tray no longer launches Browser. Browser keeps its own standalone entry points.
+- Icon content: `Assets/Clover.ico` is embedded in the Service executable and deployed for Explorer and the Clover window; `Assets/Clover.png` is used in the tray header. Browser retains its separate folder icon.
 
 Windows native UI, accessibility-provider behavior, notification area appearance, Explorer restart, monitor/DPI transitions and installed shutdown still require actual Windows acceptance. Portable tests and linked-source compilation do not establish those outcomes.

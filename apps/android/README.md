@@ -158,9 +158,15 @@ Items have real loading/empty/error states, name search, adaptive grid/list, fil
 
 Saved Queries and replication are not implemented. Settings checks the public GitHub release inventory for the Android publication, independently of Windows; see the update flow below. Collection removal/deletion, rename and access-policy mutation exist in the service allowlist but are not exposed in this initial UI. This is not full first-release acceptance.
 
-## Pair with a Windows PC
+## Add a device
 
 Pairing requires Android 10 or later. Launch **Storage Service** (not Storage Browser) on both devices.
+
+On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator, granting file access, or verifying saved routes. The nearby flow uses LAN only and requires a local interface the Service can bind and verify.
+
+### Compatibility pairing
+
+For an older Windows Service or explicit QR/manual enrollment, choose **Compatibility options** on Android. On newer Windows Services, the legacy Windows actions are under **Devices → + → Compatibility options**.
 
 - **Scan QR code:** on Windows, choose **Devices → Add Android phone** and show the pairing QR code. Both devices must be on the same local network. The existing QR format and enrollment port (TCP 48553) are unchanged.
 - **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `storage://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.
@@ -168,7 +174,7 @@ Pairing requires Android 10 or later. Launch **Storage Service** (not Storage Br
 
 Compare all six digits on both screens. Confirm the match on Android, then approve the device on Windows. This saves the paired coordinator and does not copy files or extend Browser permissions. See the [device pairing contract](../../contracts/device-pairing.md).
 
-### Saved connections to a paired PC
+### Saved connections to a PC paired through compatibility mode
 
 When both Services negotiate pairing v2, they can check routes after both devices save trust. Android saves only the addresses this phone verified; route failure does not undo pairing. Automatic LAN checks use a verified on-link Wi-Fi or Ethernet network, with no unbound retry. On TCP 48555, Android can advertise a temporary LAN endpoint, a Tailscale endpoint, or both. Each endpoint requires a known peer IPv4 address, an exact local IPv4 bind, and kernel ingress-interface binding with readback. Tailscale additionally requires the phone’s active VPN, a single eligible tunnel IPv4 address, and an installed tunnel route to the peer. A listener closes after Done or on abort; VPN loss also closes its active check. Android omits any endpoint it cannot scope and can still verify the PC’s advertised routes. Physical-device ingress over Tailscale remains unverified.
 

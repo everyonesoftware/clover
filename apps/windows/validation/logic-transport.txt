@@ -5,8 +5,7 @@ PASS paginated compare and commit files, shared fixes, strict identities, cancel
 PASS on-demand loading, replacement-offer stale results, failures/retry, missing installed source, collapse/reopen and close
 PASS selected refined section heading tokens from parsed runtime XAML
 PASS selected refined sidebar, main/title geometry, subtitle-free Settings and all three Windows sections
-PASS selected refined offered-version accent from parsed runtime XAML
-PASS actual runtime XAML parses; 64 unique control names and all MainWindow/update-panel typed lookups agree; disclosures collapsed
+PASS actual runtime XAML parses; 63 unique control names and all MainWindow/update-panel typed lookups agree; disclosures collapsed
 PASS manifest-backed paginated Windows selection and original download
 PASS malformed manifests, duplicate inventories and integrity failures rejected
 PASS other-platform/no-update, paging cap, identity, malformed feed and original-origin binding
@@ -28,6 +27,9 @@ PASS SessionEndHasABoundedDeadline
 PASS RunnerFaultIsObservedWithoutAnotherAction
 PASS VersionFourCallbackPreservesSignedAnchors
 PASS PopupFitsNegativeMonitorAndDpi
+PASS StartupTargetsInstalledServiceOnly
+PASS StartupUncheckAfterExternalRemoval
+PASS StartupDuplicateEnable
 PASS BrowserLaunchHasFixedSiblingTarget
 PASS DisposalFailurePreventsReplacement
 PASS NativeStructuresMatchWindowsAbi

@@ -1,6 +1,6 @@
 # Peer enrollment wire contract
 
-Status: the Windows Service **Add Device** flow uses this protocol on LAN and stores role-free trust separately from legacy enrollment. Tailscale discovery, route verification for new peers, and Android interoperability are not implemented. Legacy enrollment and route protocols remain available separately; there is no automatic downgrade.
+Status: Windows and Android 10+ use this protocol for **Add Device** on LAN and store role-free trust separately from legacy enrollment. Both TLS roles are exercised across the production Kotlin and C# exchange implementations; physical Android–Windows LAN discovery and pairing remain a separate acceptance gate. Tailscale discovery and route verification for new peers are not implemented. Legacy enrollment and route protocols remain available separately; there is no automatic downgrade.
 
 ## LAN discovery
 

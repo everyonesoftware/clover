@@ -89,13 +89,15 @@ Both builds are **C# compile-only gates**, not deployable executables. The overr
 
 ### Windows application icon
 
-The approved **Folder + engine** family uses the existing teal folder for Browser and two pale storage bays on the same teal tile for Service. Each executable embeds its own `Assets/Storage.ico`, with 16–256 px images for taskbar and high-DPI sizes. Browser applies its folder through `AppWindow.SetIcon` and uses the matching generated `Assets/Storage.png` in the title bar, empty state and About panel. The Service uses its engine ICO for the notification area and Devices window. Both runtime ICOs and the Browser PNG are copied on build/publish and required by installer payload validation. WinUI gets exactly one Content item per asset to avoid duplicate PRI entries. Storage-bay dots are fixed artwork, not live service-health indicators.
+The Windows service is branded **Clover** in the notification area and Devices window; the installed executable and service identity remain unchanged. Its menu header opens Devices. Service status and the start/stop and restart controls share a row. The multiresolution `Assets/Clover.ico` uses the selected Original clover artwork, and the tray header uses the corresponding `Assets/Clover.png`. Both assets are required in the published Service payload. Browser retains its separate teal-folder icon and standalone entry points.
 
-Regenerate Browser's ICO/PNG with `node scripts/generate-windows-icons.mjs` and Service's ICO with `node scripts/generate-windows-icons.mjs --application service`. The dependency-free generator reads each Android application's corresponding `ic_storage.xml` and rejects unsupported artwork changes rather than silently producing stale icons. `node --test tests/windows-release.test.mjs tests/windows-tray.test.mjs` checks deterministic regeneration, decodes every ICO size, distinguishes folder/engine pixels and protects executable/window/publish wiring. Actual taskbar/tray appearance and existing pinned-shortcut behavior still require native Windows verification after installing the changed build.
+Regenerate Browser's ICO/PNG with `node scripts/generate-windows-icons.mjs` and Clover's with `node scripts/generate-clover-windows-icons.mjs <Chromium-or-Edge-executable>`. Chromium is needed only for regenerating the checked-in artwork. `node --test tests/windows-release.test.mjs tests/windows-tray.test.mjs` checks artwork and tray/packaging wiring. Installed taskbar/tray appearance and existing pinned-shortcut behavior are separate native checks.
 
 TDD evidence: framing, public argument validation/command construction, authorization decision policy and pipe/SDK/native integration were introduced after observed missing-API failures; export SHA verification and wrong-type revision validation had observed RED failures before implementation/fix. Tests are an executable console harness and must be run with `dotnet run`, not `dotnet test` (which would not execute these assertions).
 
 ## Build and run on native Windows
+
+The default development and installer outputs now contain **Clover only**, including Devices. The Browser source remains available for separate development; it is not built by the deployment script or included in the installer.
 
 Prerequisites: .NET 10 SDK, Windows build tools/SDK suitable for WinUI resource processing, and the actual Windows x64 Rust DLL built by the repository core toolchain at `artifacts/native/windows-x64/storage_core.dll` (plus any native dependencies that toolchain requires). Native compilation, loader dependencies and Windows runtime validation are separate gates.
 
@@ -104,39 +106,20 @@ From PowerShell:
 ```powershell
 # Native Windows publish; copies real engine beside the independent service.
 ./apps/windows/build.ps1
-# Review the security warning above, stop any existing service, explicitly opt in:
-./apps/windows/start-development.ps1 -EnrollDevelopmentBrowser
+# Quit any running Storage Service instance before starting this build:
+./apps/windows/start-development.ps1
 ```
 
 Deployment layout:
 
 ```text
-apps/windows/artifacts/Browser/
-  Storage.Browser.exe / .dll and self-contained .NET/WinUI payload
+apps/windows/artifacts/Clover/
+  Storage.Service.exe / .dll and self-contained .NET/WinUI payload
   resources.pri
-  Service/
-    Storage.Service.exe / .dll and self-contained .NET/WinUI payload
-    resources.pri
-    storage_core.dll
+  storage_core.dll
 ```
 
-The service can be run independently (without grant arguments it remains locked for unpackaged callers):
-
-```powershell
-./apps/windows/artifacts/Browser/Service/Storage.Service.exe
-# Click the tray icon for Start/Stop, Restart or Quit.
-# Or exit this installation's host gracefully (also used by update/uninstall):
-./apps/windows/artifacts/Browser/Service/Storage.Service.exe --stop
-```
-
-For manual explicit development enrollment, calculate both real file hashes and use:
-
-```powershell
-$browser = (Resolve-Path ./apps/windows/artifacts/Browser/Storage.Browser.exe).Path
-$exe = (Get-FileHash $browser -Algorithm SHA256).Hash
-$dll = (Get-FileHash ([IO.Path]::ChangeExtension($browser, '.dll')) -Algorithm SHA256).Hash
-& ./apps/windows/artifacts/Browser/Service/Storage.Service.exe --dev-browser $browser --dev-sha256 $exe --dev-assembly-sha256 $dll
-```
+To stop the development host gracefully, run `./apps/windows/artifacts/Clover/Storage.Service.exe --stop`. A separately built Browser still requires an explicit service grant; starting Clover grants none.
 
 ## Installer packaging and CI lifecycle gate
 

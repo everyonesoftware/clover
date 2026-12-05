@@ -8,6 +8,16 @@ internal static class Program
     public static int Main(string[] args)
     {
         if (!OperatingSystem.IsWindows()) { Console.Error.WriteLine("Storage Service production host requires Windows. Use Storage.Tests for Linux transport/core validation."); return 2; }
+        string executable = Environment.ProcessPath!;
+        Velopack.VelopackApp.Build().SetAutoApplyOnStartup(false)
+            .OnAfterInstallFastCallback(_ => WindowsStartup.RepairLegacyRegistration(executable))
+            .OnAfterUpdateFastCallback(_ => WindowsStartup.RepairLegacyRegistration(executable))
+            .OnBeforeUpdateFastCallback(_ => ServiceLifetime.StopBundled(executable))
+            .OnBeforeUninstallFastCallback(_ =>
+            {
+                try { ServiceLifetime.StopBundled(executable); }
+                finally { WindowsStartup.Remove(executable); }
+            }).Run();
         return RunWindows(args);
     }
     [SupportedOSPlatform("windows")]
@@ -16,6 +26,7 @@ internal static class Program
         try
         {
             DevelopmentGrant? development = null;
+
             bool approve = args.SequenceEqual(new[] { "--approve-bundled-browser" });
             if (args.SequenceEqual(new[] { "--stop" })) { ServiceLifetime.StopBundled(Environment.ProcessPath!); return 0; }
             if (args.Length != 0 && !approve)

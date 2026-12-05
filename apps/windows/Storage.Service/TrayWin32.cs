@@ -47,4 +47,5 @@ internal static class TrayWin32
     [DllImport("user32.dll")] internal static extern bool KillTimer(nint hwnd, nuint id);
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)] internal static extern bool Shell_NotifyIcon(uint operation, ref NotifyIcon icon);
     [DllImport("shell32.dll")] internal static extern int Shell_NotifyIconGetRect(ref IconIdentifier identifier, out Rect rect);
+    [DllImport("user32.dll")] internal static extern int GetSystemMetrics(int index);
 }

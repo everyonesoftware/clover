@@ -12,13 +12,12 @@ $null = New-Item -ItemType Directory -Path $evidence -Force
 $installRoot = Join-Path ([IO.Path]::GetTempPath()) ('StorageWindows-smoke-' + [guid]::NewGuid().ToString('N'))
 $profile = Join-Path $env:LOCALAPPDATA 'Everyonesoftware/Storage'
 $registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StorageWindows'
-$serviceExe = Join-Path $installRoot 'current/Service/Storage.Service.exe'
-$appExe = Join-Path $installRoot 'current/Storage.Browser.exe'
+$serviceExe = Join-Path $installRoot 'current/Storage.Service.exe'
 $startupKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
 $startupValue = 'Everyonesoftware.Storage.Service'
 $startupCommand = '"' + [IO.Path]::GetFullPath($serviceExe) + '"'
 $mutated = $false
-$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; windowVerified=$false; consentVerified=$false; ipcVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
+$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
 function Write-Evidence($Value, [string]$Name) { ConvertTo-Json -InputObject $Value -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence $Name) -Encoding utf8 }
 function Get-StartupRegistration {
     $key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($startupKey)
@@ -160,15 +159,15 @@ function Approve-OwnedService {
 }
 function Save-WindowScreenshot($Window) {
     $handle=[IntPtr]::new($Window.Current.NativeWindowHandle)
-    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Browser window is hung' }
-    $null=[StorageSmoke.Native]::ShowWindow($handle,3); $null=[StorageSmoke.Native]::SetForegroundWindow($handle)
+    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Clover window is hung' }
+    $null=[StorageSmoke.Native]::SetForegroundWindow($handle)
     Start-Sleep -Milliseconds 750
-    if ([StorageSmoke.Native]::GetForegroundWindow() -ne $handle) { throw 'Cannot foreground Browser for screenshot' }
+    if ([StorageSmoke.Native]::GetForegroundWindow() -ne $handle) { throw 'Cannot foreground Clover for screenshot' }
     $rect=[StorageSmoke.Native+RECT]::new()
     if ([StorageSmoke.Native]::DwmGetWindowAttribute($handle,9,[ref]$rect,[Runtime.InteropServices.Marshal]::SizeOf($rect)) -ne 0) { throw 'DWM frame unavailable' }
     $bounds=[Windows.Forms.SystemInformation]::VirtualScreen
     $width=$rect.Right-$rect.Left; $height=$rect.Bottom-$rect.Top
-    if ($width -lt 100 -or $height -lt 100 -or $rect.Left -lt $bounds.Left -or $rect.Top -lt $bounds.Top -or $rect.Right -gt $bounds.Right -or $rect.Bottom -gt $bounds.Bottom) { throw 'Invalid/offscreen Browser bounds' }
+    if ($width -lt 100 -or $height -lt 100 -or $rect.Left -lt $bounds.Left -or $rect.Top -lt $bounds.Top -or $rect.Right -gt $bounds.Right -or $rect.Bottom -gt $bounds.Bottom) { throw 'Invalid/offscreen Clover bounds' }
     $image=[Drawing.Bitmap]::new($width,$height); $graphics=[Drawing.Graphics]::FromImage($image)
     try {
         $graphics.CopyFromScreen($rect.Left,$rect.Top,0,0,$image.Size)
@@ -178,7 +177,7 @@ function Save-WindowScreenshot($Window) {
         if ($colors.Count -lt 8) { throw 'Blank screenshot' }
         Write-Evidence @{ width=$width; height=$height; sampledColors=$colors.Count; sha256=(Get-FileHash (Join-Path $evidence 'window.png')).Hash } 'screenshot.json'
     } finally { $graphics.Dispose(); $image.Dispose() }
-    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Browser became unresponsive' }
+    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Clover became unresponsive' }
 }
 try {
     if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) { throw 'Unlocked interactive desktop required, not assumed on CI' }
@@ -274,6 +273,7 @@ namespace StorageSmoke {
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int c);
   [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h,uint m,IntPtr w,IntPtr l);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string className,string title);
   [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr c);
   [DllImport("user32.dll")] private static extern IntPtr SendMessageTimeout(IntPtr h,uint m,UIntPtr w,IntPtr l,uint f,uint t,out UIntPtr r);
   [DllImport("user32.dll")] public static extern IntPtr OpenInputDesktop(uint f,bool i,uint a);
@@ -313,51 +313,61 @@ namespace StorageSmoke {
     $mutated=$true
     Invoke-Bounded $installer @('--silent','--installto',$installRoot,'--log',(Join-Path $evidence 'install.log')) 'install' 45
     if ($null -ne (Get-StartupRegistration)) { throw 'Installation enabled startup without user opt-in' }
-    foreach ($relative in @('Update.exe','current/resources.pri','current/Storage.Browser.exe','current/Assets/Storage.ico','current/Assets/Storage.png','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Service/Storage.Service.exe','current/Service/Assets/Storage.ico','current/Service/storage_core.dll','current/Service/coreclr.dll','current/Service/resources.pri','current/Service/Microsoft.UI.Xaml.dll','current/Service/Microsoft.WindowsAppRuntime.dll')) {
+    foreach ($relative in @('Update.exe','current/Storage.Service.exe','current/Assets/Clover.ico','current/Assets/Clover.png','current/storage_core.dll','current/resources.pri','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Velopack.dll')) {
         if ((Get-Item -LiteralPath (Join-Path $installRoot $relative)).Length -le 0) { throw "Empty installed payload: $relative" }
     }
     $registration=Get-ItemProperty -LiteralPath $registry
+    if (@(Get-ChildItem -LiteralPath (Join-Path $installRoot 'current') -Recurse -File -Filter 'Storage.Browser.*').Count) { throw 'Unexpected installed Browser payload' }
     if ($registration.InstallLocation.TrimEnd('\') -ine $installRoot.TrimEnd('\')) { throw 'Registration points at a different installation' }
     $links=@(Get-StorageLinks)
     if (-not @($links | Where-Object {$_.target.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)}).Count) { throw 'No task-install shortcut' }
     Write-Evidence $links 'shortcuts.json'; $summary.installVerified=$true
-    $app=Start-Process -FilePath $appExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'browser-stdout.txt') -RedirectStandardError (Join-Path $evidence 'browser-stderr.txt')
-    $deadline=[DateTime]::UtcNow.AddSeconds(65); $window=$null
-    while([DateTime]::UtcNow -lt $deadline) {
-        $app.Refresh(); if($app.HasExited){throw "Installed Browser exited: $($app.ExitCode)"}
-        Approve-OwnedService
-        foreach ($candidate in @(Get-Elements $app.Id 'Storage')) {
-            # Fit the real UI to the runner display before checking realized controls.
-            $null=[StorageSmoke.Native]::ShowWindow([IntPtr]::new($candidate.Current.NativeWindowHandle),3)
-            $elements=$candidate.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-            $connected=@($elements | Where-Object { $_.Current.Name.Contains('Local service connected') -and -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 })
-            $empty=@($elements | Where-Object { $_.Current.Name -eq 'Your space, ready for its first item' -and -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Height -gt 0 })
-            if($connected.Count -and $empty.Count){$window=$candidate; break}
-        }
-        if($window){break}; Start-Sleep -Milliseconds 500
-    }
-    if(-not $window -or -not $summary.consentVerified){throw 'No realized connected Browser/empty state and owned-service consent'}
-    Save-WindowScreenshot $window; $summary.windowVerified=$true
-    $null=[StorageSmoke.Native]::PostMessage([IntPtr]::new($window.Current.NativeWindowHandle),0x10,[IntPtr]::Zero,[IntPtr]::Zero)
-    if(-not $app.WaitForExit(10000)){throw 'Browser did not close gracefully'}
-    # The diagnostic executable is the real installed Browser, with production OS peer checks.
-    Invoke-Bounded $appExe @('--service-health',(Join-Path $evidence 'health.json')) 'ipc-health' 15
-    $health=Get-Content (Join-Path $evidence 'health.json') -Raw | ConvertFrom-Json
-    if($health.status -ne 'healthy' -or -not $health.deviceId -or -not $health.dataStoreId){throw 'Actual service IPC health failed'}
-    # Restart the independently running service without approval arguments: persisted grant must work.
-    Invoke-Bounded $serviceExe @('--stop') 'stop-before-restart' 15
     $service=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'service-stdout.txt') -RedirectStandardError (Join-Path $evidence 'service-stderr.txt')
-    Start-Sleep -Milliseconds 750
-    Invoke-Bounded $appExe @('--service-health',(Join-Path $evidence 'health-restarted.json')) 'ipc-health-restarted' 15
-    $restarted=Get-Content (Join-Path $evidence 'health-restarted.json') -Raw | ConvertFrom-Json
-    if($restarted.status -ne 'healthy' -or $restarted.deviceId -ne $health.deviceId -or $restarted.dataStoreId -ne $health.dataStoreId){throw 'Service restart identity/authorization failed'}
-    $summary.ipcVerified=$true
+    $deadline=[DateTime]::UtcNow.AddSeconds(40); $window=$null; $open=$null
+    $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
+    $anchor=[IntPtr]::new((($area.Bottom - 1) -band 65535) * 65536L + (($area.Right - 1) -band 65535))
+    $selection=[IntPtr]::new(0x10401) # v4 notification ID 1, NIN_KEYSELECT
+    $posted=$false
+    while([DateTime]::UtcNow -lt $deadline) {
+        $service.Refresh(); if($service.HasExited){throw "Installed Clover exited: $($service.ExitCode)"}
+        foreach ($candidate in @(Get-Elements $service.Id 'Clover')) {
+            if ($candidate.Current.IsOffscreen -or -not $candidate.Current.NativeWindowHandle) { continue }
+            $elements=$candidate.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+            $shown=@($elements | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 })
+            $open=@($shown | Where-Object { $_.Current.Name -ceq 'Open Clover' -and $_.Current.IsEnabled })
+            if ($open.Count -eq 1 -and @($shown | Where-Object { $_.Current.Name -ceq 'Status: Running' }).Count -and
+                @($shown | Where-Object { $_.Current.Name -ceq 'Stop service' -and $_.Current.IsEnabled }).Count -and
+                @($shown | Where-Object { $_.Current.Name -ceq 'Restart service' -and $_.Current.IsEnabled }).Count) { $window=$candidate; break }
+        }
+        if($window){break}
+        if (-not $posted) {
+            $receiver=[StorageSmoke.Native]::FindWindow('Storage.Service.TrayHost','Clover')
+            if ($receiver -ne [IntPtr]::Zero -and ([StorageSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id) {
+                $posted=[StorageSmoke.Native]::PostMessage($receiver,0x8001,$anchor,$selection)
+            }
+        }
+        Start-Sleep -Milliseconds 250
+    }
+    if(-not $window){throw 'No realized running Clover tray menu'}
+    Save-WindowScreenshot $window; $summary.trayVerified=$true
+    $pattern=$open[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+    $pattern.Invoke()
+    $deadline=[DateTime]::UtcNow.AddSeconds(10)
+    do {
+        foreach ($candidate in @(Get-Elements $service.Id 'Clover')) {
+            if ($candidate.Current.IsOffscreen) { continue }
+            $devices=$candidate.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Paired devices'))
+            if ($devices -and -not $devices.Current.IsOffscreen) { $summary.devicesVerified=$true; break }
+        }
+        if (-not $summary.devicesVerified) { Start-Sleep -Milliseconds 200 }
+    } until ($summary.devicesVerified -or [DateTime]::UtcNow -ge $deadline)
+    if (-not $summary.devicesVerified) { throw 'Clover header did not open the Devices view' }
     # Leave the healthy service active: uninstall must run the real Velopack
     # shutdown hook rather than pass only because this test pre-stopped it.
     $ownedServices=@(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -ieq $serviceExe })
     if($ownedServices.Count -ne 1 -or $ownedServices[0].ProcessId -ne $service.Id){throw 'Expected one healthy task-owned service before uninstall'}
     $summary.uninstallStartedWithRunningService=$true
-    $grant=Join-Path $profile 'service-config/bundled-browser-grant.json'; $grantHash=(Get-FileHash -LiteralPath $grant).Hash
+
     # Seed the exact opt-in entry to exercise the real uninstall hook; this does not test the tray gesture.
     $key=[Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($startupKey)
     try {
@@ -372,7 +382,7 @@ namespace StorageSmoke {
     if($remaining.files.Count -or $remaining.registryPresent -or $remaining.shortcuts.Count -or $remaining.processes.Count){throw 'Uninstall left payload/registration/shortcuts/processes'}
     if($null -ne (Get-StartupRegistration)){throw 'Uninstall left the startup registration'}
     $summary.startupRegistrationRemoved=$true
-    if((Get-FileHash -LiteralPath $grant).Hash -ne $grantHash -or -not (Test-Path (Join-Path $profile 'repository'))){throw 'Uninstall altered service grants/repository state'}
+    if(-not (Test-Path -LiteralPath (Join-Path $profile 'repository') -PathType Container)){throw 'Uninstall removed the service repository'}
     $summary.uninstallVerified=$true; $summary.status='passed'
 } catch {
     $summary.failure=$_.ToString()

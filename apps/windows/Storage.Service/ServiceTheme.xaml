@@ -9,6 +9,10 @@
       <SolidColorBrush x:Key="TrayError" Color="#EFB779" />
       <SolidColorBrush x:Key="TrayTransition" Color="#B5CFE2" />
       <SolidColorBrush x:Key="TrayStopped" Color="#A4B7C5" />
+      <SolidColorBrush x:Key="CloverTrayBackground" Color="#222623" />
+      <SolidColorBrush x:Key="CloverTrayHeader" Color="#304237" />
+      <SolidColorBrush x:Key="CloverTrayDivider" Color="#47604C" />
+      <SolidColorBrush x:Key="CloverTrayRunning" Color="#9AD9A0" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#34434E" />
       <SolidColorBrush x:Key="SubtleButtonBackgroundPressed" Color="#40505B" />
@@ -52,6 +56,10 @@
       <StaticResource x:Key="TrayError" ResourceKey="TrayText" />
       <StaticResource x:Key="TrayTransition" ResourceKey="TrayText" />
       <StaticResource x:Key="TrayStopped" ResourceKey="TrayText" />
+      <StaticResource x:Key="CloverTrayBackground" ResourceKey="TrayBackground" />
+      <SolidColorBrush x:Key="CloverTrayHeader" Color="{ThemeResource SystemColorButtonFaceColor}" />
+      <StaticResource x:Key="CloverTrayDivider" ResourceKey="TrayDivider" />
+      <StaticResource x:Key="CloverTrayRunning" ResourceKey="TrayText" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />

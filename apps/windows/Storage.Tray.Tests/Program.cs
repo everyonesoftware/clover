@@ -239,7 +239,7 @@ public static class TrayTestSuite
     {
         var work = new TrayBounds(-1920, -120, 1920, 1080);
         var bounds = TrayPolicy.Place(-5, 955, 144, work);
-        Check(bounds.Width == 480 && bounds.Height == 465, "WinUI popup scales its 320x310 viewport at 150 percent DPI");
+        Check(bounds.Width == 465 && bounds.Height == 291, "WinUI popup scales its compact 310x194 viewport at 150 percent DPI");
         Check(bounds.X >= work.X && bounds.Y >= work.Y && bounds.X + bounds.Width <= 0 && bounds.Y + bounds.Height <= 960, "popup remains inside workarea");
         var small = TrayPolicy.Place(0, 0, 192, new(0, 0, 200, 100));
         Check(small == new TrayBounds(0, 0, 200, 100), "small workarea clamps dimensions and origin");

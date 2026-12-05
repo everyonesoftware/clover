@@ -106,7 +106,8 @@ internal sealed partial class PairingWindow
         {
             Clear();
             C<ScrollViewer>("WorkflowSection").Visibility = Visibility.Collapsed;
-            C<Grid>("DevicesSection").Visibility = Visibility.Visible;
+            if (C<ScrollViewer>("SettingsSection").Visibility != Visibility.Visible)
+                C<Grid>("DevicesSection").Visibility = Visibility.Visible;
         }
 
         public void ShowWorkflow(string title, string help)
@@ -114,6 +115,7 @@ internal sealed partial class PairingWindow
             Clear();
             C<TextBlock>("WorkflowTitle").Text = title;
             C<TextBlock>("WorkflowHelp").Text = help;
+            C<ScrollViewer>("SettingsSection").Visibility = Visibility.Collapsed;
             C<Grid>("DevicesSection").Visibility = Visibility.Collapsed;
             var workflow = C<ScrollViewer>("WorkflowSection");
             workflow.Visibility = Visibility.Visible;

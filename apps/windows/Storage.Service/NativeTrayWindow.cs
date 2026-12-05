@@ -1,6 +1,5 @@
 using System.Collections.Concurrent;
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -41,14 +40,15 @@ internal sealed class NativeTrayWindow : IDisposable
     internal NativeTrayWindow(TrayController controller, PairingManager pairing)
     {
         this.controller = controller;
-        pairingWindow = new PairingWindow(pairing, Post, () => !quitting && !operationPending && controller.Status == TrayStatus.Running);
+        pairingWindow = new PairingWindow(pairing, Post, () => !quitting && !operationPending && controller.Status == TrayStatus.Running, BeginQuit);
         procedure = WindowMessage;
     }
 
     internal void Initialize()
     {
-        icon = LoadImage(0, Path.Combine(AppContext.BaseDirectory, "Assets", "Storage.ico"), 1, 0, 0, 0x50); // LR_LOADFROMFILE | LR_DEFAULTSIZE
-        if (icon == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Storage tray icon could not be loaded.");
+        icon = LoadImage(0, Path.Combine(AppContext.BaseDirectory, "Assets", "Clover.ico"), 1,
+            GetSystemMetrics(49), GetSystemMetrics(50), 0x10); // SM_CXSMICON / SM_CYSMICON, LR_LOADFROMFILE
+        if (icon == 0) throw new Win32Exception(Marshal.GetLastWin32Error(), "Clover tray icon could not be loaded.");
         var windowClass = new WindowClass
         {
             Size = (uint)Marshal.SizeOf<WindowClass>(), Proc = Marshal.GetFunctionPointerForDelegate(procedure),
@@ -82,12 +82,10 @@ internal sealed class NativeTrayWindow : IDisposable
         internal nint Handle => WinRT.Interop.WindowNative.GetWindowHandle(Window);
         internal FrameworkElement Root { get; }
         internal TextBlock Status { get; }
-        internal Button Browse { get; }
+        internal Button OpenClover { get; }
         internal Button StartStop { get; }
         internal FontIcon StartStopGlyph { get; }
-        internal TextBlock StartStopLabel { get; }
         internal Button Restart { get; }
-        internal Button Devices { get; }
         internal ToggleSwitch Startup { get; }
         internal Button Quit { get; }
 
@@ -98,12 +96,10 @@ internal sealed class NativeTrayWindow : IDisposable
             Root = (FrameworkElement)XamlReader.Load(reader.ReadToEnd());
             T Control<T>(string name) => (T)Root.FindName(name);
             Status = Control<TextBlock>("Status");
-            Browse = Control<Button>("Browse");
+            OpenClover = Control<Button>("OpenClover");
             StartStop = Control<Button>("StartStop");
             StartStopGlyph = Control<FontIcon>("StartStopGlyph");
-            StartStopLabel = Control<TextBlock>("StartStopLabel");
             Restart = Control<Button>("Restart");
-            Devices = Control<Button>("Devices");
             Startup = Control<ToggleSwitch>("Startup");
             Quit = Control<Button>("Quit");
             Window = new Window { Title = TrayPolicy.WindowTitle };
@@ -138,18 +134,17 @@ internal sealed class NativeTrayWindow : IDisposable
             args.Handled = true;
         };
         view.Root.KeyboardAccelerators.Add(escape);
-        view.Root.Loaded += (_, _) => { if (IsWindowVisible(view.Handle)) view.Browse.Focus(FocusState.Programmatic); };
-        view.Browse.Click += (_, _) => Browse();
+        view.Root.Loaded += (_, _) => { if (IsWindowVisible(view.Handle)) FocusPrimary(view); };
         view.StartStop.Click += (_, _) => StartAction(() => controller.Status == TrayStatus.Running ? controller.StopAsync() : controller.StartAsync());
         view.Restart.Click += (_, _) => { if (controller.Status == TrayStatus.Running) StartAction(() => controller.RestartAsync()); };
-        view.Devices.Click += (_, _) =>
+        view.OpenClover.Click += (_, _) =>
         {
             if (quitting || operationPending || controller.Status != TrayStatus.Running) return;
-            try { pairingWindow.Show(anchor, icon); Hide(); }
+            try { pairingWindow.Show(anchor); Hide(); }
             catch (Exception error)
             {
                 Console.Error.WriteLine(error.GetType().Name);
-                uiError = "Couldn't open Devices. Try again.";
+                uiError = "Couldn't open Clover. Try again.";
                 Refresh();
             }
         };
@@ -173,19 +168,20 @@ internal sealed class NativeTrayWindow : IDisposable
         if (popup is { } view)
         {
             string? failure = uiError ?? controller.Error ?? startupError;
-            view.Status.Text = failure is null ? text : text + " — " + failure.Replace('\r', ' ').Replace('\n', ' ');
+            view.Status.Text = "Status: " + text + (failure is null ? "" : " — " + failure.Replace('\r', ' ').Replace('\n', ' '));
             view.Status.Style = (Style)view.Root.Resources[statusStyle];
             bool enabled = !quitting && !operationPending && status is not (TrayStatus.Starting or TrayStatus.Stopping);
             bool running = status == TrayStatus.Running;
-            view.StartStopLabel.Text = running ? "Stop service" : "Start service";
+            string startStopLabel = running ? "Stop service" : "Start service";
             view.StartStopGlyph.Glyph = running ? "\uE71A" : "\uE768";
-            AutomationProperties.SetName(view.StartStop, view.StartStopLabel.Text);
+            AutomationProperties.SetName(view.StartStop, startStopLabel);
+            ToolTipService.SetToolTip(view.StartStop, startStopLabel);
             view.StartStop.IsEnabled = enabled;
-            view.Restart.IsEnabled = view.Devices.IsEnabled = enabled && status == TrayStatus.Running;
-            view.Quit.IsEnabled = view.Browse.IsEnabled = !quitting;
+            view.Restart.IsEnabled = view.OpenClover.IsEnabled = enabled && running;
+            view.Quit.IsEnabled = !quitting;
             view.Startup.IsEnabled = !quitting && startupAvailable;
         }
-        notification.Tip = "Storage — " + text;
+        notification.Tip = "Clover — " + text;
         if (iconAdded) { notification.Flags = 0x04 | 0x80; Shell_NotifyIcon(1, ref notification); }
     }
 
@@ -194,7 +190,11 @@ internal sealed class NativeTrayWindow : IDisposable
         startupError = writeError;
         bool registeredForStartup = false;
         startupAvailable = WindowsStartup.IsInstalledService(executable);
-        try { registeredForStartup = startupAvailable && WindowsStartup.IsRegistered(executable); }
+        try
+        {
+            if (startupAvailable) WindowsStartup.RepairLegacyRegistration(executable);
+            registeredForStartup = startupAvailable && WindowsStartup.IsRegistered(executable);
+        }
         catch (Exception e) when (IsStartupError(e)) { startupError ??= "Cannot read startup setting."; }
         readingStartup = true;
         try { if (popup is { } view) view.Startup.IsOn = registeredForStartup; }
@@ -220,7 +220,7 @@ internal sealed class NativeTrayWindow : IDisposable
         {
             Size = (uint)Marshal.SizeOf<NotifyIcon>(), Hwnd = hwnd, Id = TrayPolicy.IconId,
             Flags = 0x01 | 0x02 | 0x04 | 0x80, Callback = TrayPolicy.CallbackMessage, Icon = icon,
-            Tip = "Storage — " + controller.Status, Info = "", InfoTitle = ""
+            Tip = "Clover — " + controller.Status, Info = "", InfoTitle = ""
         };
         iconAdded = Shell_NotifyIcon(0, ref notification);
         if (iconAdded)
@@ -256,28 +256,16 @@ internal sealed class NativeTrayWindow : IDisposable
         view.Window.Activate();
         if (!IsWindowVisible(target)) view.Window.AppWindow.Show();
         SetForegroundWindow(target);
-        view.Browse.Focus(FocusState.Programmatic);
+        FocusPrimary(view);
     }
+
+    private static void FocusPrimary(Popup view) =>
+        (view.OpenClover.IsEnabled ? view.OpenClover : view.StartStop.IsEnabled ? view.StartStop : view.Quit)
+            .Focus(FocusState.Programmatic);
 
     private void Hide()
     {
         if (popup is { } view && IsWindowVisible(view.Handle)) view.Window.AppWindow.Hide();
-    }
-
-    private void Browse()
-    {
-        if (quitting) return;
-        try
-        {
-            string browser = TrayPolicy.BrowserPath(AppContext.BaseDirectory);
-            if (!File.Exists(browser)) throw new FileNotFoundException("The installed Storage Browser is unavailable.");
-            var start = new ProcessStartInfo(browser) { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(browser)! };
-            start.ArgumentList.Add("--from-tray");
-            using var process = Process.Start(start) ?? throw new IOException("Storage Browser did not start.");
-            Hide();
-        }
-        catch (Exception e) when (e is IOException or Win32Exception or UnauthorizedAccessException or InvalidOperationException)
-        { uiError = e.Message; Refresh(); }
     }
 
     private async Task ConfirmQuitAsync(Popup view)
@@ -285,8 +273,8 @@ internal sealed class NativeTrayWindow : IDisposable
         if (quitting || quitDialog is not null || view.Root.XamlRoot is not { } root) return;
         var dialog = new ContentDialog
         {
-            XamlRoot = root, Title = "Quit Storage Service?",
-            Content = "Storage will stop serving applications until you start it again.",
+            XamlRoot = root, Title = "Quit Clover?",
+            Content = "Clover will stop serving applications until you start it again.",
             PrimaryButtonText = "Quit", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
         };
         quitDialog = dialog;
@@ -376,7 +364,7 @@ internal sealed class NativeTrayWindow : IDisposable
         {
             // Never unwind across the Shell WndProc.
             Console.Error.WriteLine(e);
-            uiError = "Couldn't open the Storage Service tray. Try again.";
+            uiError = "Couldn't open the Clover tray. Try again.";
         }
         return DefWindowProc(window, message, wParam, lParam);
     }

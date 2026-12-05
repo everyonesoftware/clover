@@ -52,19 +52,24 @@ internal object PairingWire {
     const val DIGEST_BYTES = 32
     const val MIN_HOST_HELLO = 18
     const val MAX_HOST_HELLO = 145
+    const val MAX_NAME_HELLO = 129
     const val MANUAL_ALPN = "storage-pairing/1"
     const val QR_ALPN = "storage-pairing-qr/1"
+    const val PEER_ALPN = "storage-peer-pairing/1"
     private const val MANUAL_ALPN_V2 = "storage-pairing/2"
     private const val QR_ALPN_V2 = "storage-pairing-qr/2"
 
     fun protocols(qr: Boolean): Array<String> =
         if (qr) arrayOf(QR_ALPN_V2, QR_ALPN) else arrayOf(MANUAL_ALPN_V2, MANUAL_ALPN)
-    private const val MAX_NAME_BYTES = 128
+    private const val MAX_NAME_BYTES = MAX_NAME_HELLO - 1
 
     private fun domain(label: String) = "$MANUAL_ALPN $label\u0000".toByteArray(Charsets.US_ASCII)
 
     fun transcript(hostPin: ByteArray, joinPin: ByteArray, hostHello: ByteArray, joinHello: ByteArray) =
         sha256(domain("transcript"), hostPin, joinPin, hostHello, joinHello)
+
+    fun peerTranscript(receiverPin: ByteArray, initiatorPin: ByteArray, receiverHello: ByteArray, initiatorHello: ByteArray) =
+        sha256("$PEER_ALPN transcript\u0000".toByteArray(Charsets.US_ASCII), receiverPin, initiatorPin, receiverHello, initiatorHello)
 
     fun commit(host: Boolean, transcript: ByteArray, nonce: ByteArray) =
         sha256(domain("commitment"), byteArrayOf(if (host) 1 else 2), transcript, nonce)
@@ -130,7 +135,7 @@ internal object PairingWire {
         val frame = DataInputStream(input)
         val type = frame.readUnsignedByte()
         val size = frame.readUnsignedByte()
-        if (type == REJECTED && size == 0 && expected == HOST_SAVED) throw PairingDeclined()
+        if (type == REJECTED && size == 0 && (expected == HOST_SAVED || expected == JOIN_APPROVED)) throw PairingDeclined()
         if (type != expected || size !in minimum..maximum) throw IOException("Unexpected pairing message type or size.")
         return ByteArray(size).also { frame.readFully(it) }
     }

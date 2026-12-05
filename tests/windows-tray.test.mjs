@@ -58,18 +58,24 @@ test('standalone executable gate rejects console service apphosts, malformed opt
 
 test('Windows publish, install and development entrypoints require the tray icon and do not advertise console control', () => {
   const packager = read('scripts/build-windows-installer.ps1');
-  assert.match(packager, /'Service\/Assets\/Storage\.ico'/);
-  assert.match(packager, /Assert-X64Pe \(Join-Path \$Directory \$name\) -RequireGui/);
-  assert.match(read('apps/windows/build.ps1'), /"Service\/Assets\/Storage\.ico"/);
-  assert.match(read('scripts/test-windows-installer.ps1'), /'current\/Service\/Assets\/Storage\.ico'/);
-  for (const payload of ['resources.pri', 'Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll']) {
-    assert.ok(packager.includes(`'Service/${payload}'`));
-    assert.ok(read('apps/windows/build.ps1').includes(`"Service/${payload}"`));
-    assert.ok(read('scripts/test-windows-installer.ps1').includes(`'current/Service/${payload}'`));
+  assert.match(packager, /Assert-X64Pe \(Join-Path \$Directory 'Storage\.Service\.exe'\) -RequireGui/);
+  for (const payload of ['Assets/Clover.ico', 'Assets/Clover.png', 'resources.pri', 'Microsoft.UI.Xaml.dll', 'Microsoft.WindowsAppRuntime.dll']) {
+    assert.ok(packager.includes(`'${payload}'`));
+    assert.ok(read('apps/windows/build.ps1').includes(`"${payload}"`));
+    assert.ok(read('scripts/test-windows-installer.ps1').includes(`'current/${payload}'`));
   }
   const development = read('apps/windows/start-development.ps1');
   assert.doesNotMatch(development, /console service|Close its console|Ctrl\+C/);
   assert.match(development, /tray/);
+});
+
+test('Windows builds publish only Clover and the installer launches the service directly', () => {
+  const build = read('apps/windows/build.ps1');
+  const installer = read('scripts/build-windows-installer.ps1');
+  assert.doesNotMatch(build, /Storage\.Browser|artifacts\/Browser/);
+  assert.doesNotMatch(installer, /'publish'[^\n]*Storage\.Browser/);
+  assert.match(installer, /'--mainExe','Storage\.Service\.exe'/);
+  assert.match(installer, /Assert-NoBrowserPayload \$publish/);
 });
 
 test('normal CI runs the tray regression guards', () => {
@@ -85,11 +91,11 @@ test('the regular Windows harness executes portable lifecycle and Browser activa
   assert.ok(entrypoint.includes('await Storage.Browser.Activation.Tests.ActivationTestSuite.Run();'), 'activation suite must be executed, not merely referenced');
 });
 
-test('header shortcut labels the Browse button without adding a helper row', () => {
+test('the header is solely the Clover launcher', () => {
   const xaml = read('apps/windows/Storage.Service/TrayPopup.xaml');
-  assert.match(xaml, /Text="Storage Service"/);
-  assert.match(xaml, /<Button x:Name="Browse"[^>]+AutomationProperties.Name="Browse"[^>]+ToolTipService.ToolTip="Open Storage Browser"/);
-  assert.match(xaml, /<TextBlock x:Name="Status" Text="Stopped"/);
+  assert.match(xaml, /Text="Clover"/);
+  assert.match(xaml, /<Button x:Name="OpenClover"[^>]+AutomationProperties.Name="Open Clover"[^>]+ToolTipService.ToolTip="Open Clover"/);
+  assert.match(xaml, /<TextBlock x:Name="Status" Text="Status: Stopped"/);
   assert.doesNotMatch(xaml, /Text="Status"|x:Name="Error"/);
 });
 
@@ -118,16 +124,16 @@ test('the tray restores its slate palette, command icons and group separators wi
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:StaticResource[@x:Key="ListViewItemBackgroundSelected" and @ResourceKey="SubtleButtonBackgroundPointerOver"]'
     Require '//ui:Style[@x:Key="ServicePrimaryButton" and @BasedOn="{StaticResource AccentButtonStyle}"]'
     $markup = $tray
-    Require '/ui:Grid/ui:Border[@Background="{ThemeResource TrayBackground}"]'
-    Require '//ui:Button[@x:Name="Browse" and @Style="{StaticResource ServicePrimaryButton}"]'
-    Require '//ui:Image[@Source="ms-appx:///Assets/Storage.ico"]'
+    Require '/ui:Grid/ui:Border[@Background="{ThemeResource CloverTrayBackground}"]'
+    Require '//ui:*[@x:Name="OpenClover" and @Style="{StaticResource ServicePrimaryButton}"][not(.//*[@x:Name="Status"])]'
+    Require '//ui:*[@Source="ms-appx:///Assets/Clover.png"]'
     Require '//ui:Ellipse[@Fill="{Binding Foreground, ElementName=Status}"]'
-    foreach ($button in 'Browse','StartStop','Restart','Devices','Quit') {
+    foreach ($button in 'OpenClover','StartStop','Restart','Quit') {
       Require "//ui:Button[@x:Name='$button']//ui:FontIcon[@Glyph and @AutomationProperties.AccessibilityView='Raw']"
     }
     Require '//ui:ToggleSwitch[@x:Name="Startup" and @AutomationProperties.Name="Launch on Startup"]/parent::ui:Grid/ui:FontIcon'
-    Require '//ui:Border[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="StartStop"]'
-    Require '//ui:Border[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
+    Require '//ui:TextBlock[@x:Name="Status"]/parent::ui:Grid[ui:Button[@x:Name="StartStop" and @Grid.Column="2"]/ui:FontIcon and ui:Button[@x:Name="Restart" and @Grid.Column="3"]/ui:FontIcon]'
+    Require '//ui:*[@Background="{ThemeResource CloverTrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
     Write-Output 'TRAY_APPEARANCE_PARSED'
   `);
   assert.match(output, /TRAY_APPEARANCE_PARSED/);
@@ -135,8 +141,9 @@ test('the tray restores its slate palette, command icons and group separators wi
   assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Storage\.Service\.ServiceTheme\.xaml[\s\S]*?Resources\.MergedDictionaries\.Add\(\(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\)\);\s*tray\.Initialize\(\)/);
   const native = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
   assert.match(native, /view\.StartStopGlyph\.Glyph = running \? "\\uE71A" : "\\uE768"/);
-  assert.match(native, /view\.StartStopLabel\.Text = running \? "Stop service" : "Start service"/);
-  assert.match(native, /AutomationProperties\.SetName\(view\.StartStop, view\.StartStopLabel\.Text\)/);
+  assert.match(native, /startStopLabel = running \? "Stop service" : "Start service"/);
+  assert.match(native, /AutomationProperties\.SetName\(view\.StartStop, startStopLabel\)/);
+  assert.match(native, /ToolTipService\.SetToolTip\(view\.StartStop, startStopLabel\)/);
   assert.doesNotMatch(native, /view\.StartStop\.Content\s*=/);
 });
 
@@ -193,8 +200,8 @@ test('startup errors are refreshed on reopen and do not hide lifecycle errors', 
 
 test('Devices routes through the native tray and closes when the service stops', () => {
   const tray = read('apps/windows/Storage.Service/NativeTrayWindow.cs');
-  assert.match(tray, /view\.Devices\.IsEnabled = enabled && status == TrayStatus\.Running/);
-  assert.match(tray, /if \(quitting \|\| operationPending \|\| controller\.Status != TrayStatus\.Running\) return;\s*try \{ pairingWindow\.Show\(anchor, icon\); Hide\(\); \}/);
+  assert.match(tray, /view\.OpenClover\.IsEnabled = enabled && running/);
+  assert.match(tray, /if \(quitting \|\| operationPending \|\| controller\.Status != TrayStatus\.Running\) return;\s*try \{ pairingWindow\.Show\(anchor\); Hide\(\); \}/);
   assert.match(tray, /if \(status != TrayStatus\.Running\) pairingWindow\.Close\(\)/);
   assert.match(tray, /operationPending = true;[^\n]*pairingWindow\.Close\(\)/);
   assert.match(tray, /quitting = true; pairingWindow\.Close\(\)/);

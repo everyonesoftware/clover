@@ -155,12 +155,14 @@ public sealed class WindowsUpdateBackend : IWindowsUpdateBackend
     private readonly Lazy<Velopack.Locators.IVelopackLocator> locator;
     private readonly Lazy<UpdateManager> manager;
     private readonly WindowsGithubSource? publicationSource;
+    private readonly Action? exitGracefully;
     public WindowsUpdateOffer? Offer { get; private set; }
 
     public WindowsUpdateBackend() : this(new WindowsGithubSource(), null) { }
 
-    internal WindowsUpdateBackend(IUpdateSource source, Velopack.Locators.IVelopackLocator? locator)
+    internal WindowsUpdateBackend(IUpdateSource source, Velopack.Locators.IVelopackLocator? locator, Action? exitGracefully = null)
     {
+        this.exitGracefully = exitGracefully;
         publicationSource = source as WindowsGithubSource;
         this.locator = new(() => locator ?? Velopack.Locators.VelopackLocator.Current);
         manager = new(() => new UpdateManager(source, Options, this.locator.Value));
@@ -193,7 +195,7 @@ public sealed class WindowsUpdateBackend : IWindowsUpdateBackend
         return offered;
     }
 
-    private void VerifyCachedPackage(VelopackAsset release)
+    private FileStream OpenVerifiedPackage(VelopackAsset release)
     {
         // Use the same SDK locator as UpdateManager, never an assumed installation/cache path.
         string packages = locator.Value.PackagesDir ?? throw new InvalidDataException("Missing Windows package cache.");
@@ -202,16 +204,20 @@ public sealed class WindowsUpdateBackend : IWindowsUpdateBackend
         // Velopack 1.2.161's internal GetLocalPackagePath combines PackagesDir with the safe filename.
         // The exact bound filename above needs no SDK sanitization or guessed installation path.
         string path = Path.Combine(packages, release.FileName);
+        FileStream? stream = null;
         try
         {
-            using var stream = File.OpenRead(path);
+            // Deny replacement/deletion until the updater has received this exact offer.
+            stream = File.OpenRead(path);
             if (stream.Length != release.Size || !string.Equals(Convert.ToHexString(SHA256.HashData(stream)), release.SHA256, StringComparison.OrdinalIgnoreCase))
                 throw new InvalidDataException("Windows package integrity check failed.");
+            return stream;
         }
         catch (Exception error) when (error is InvalidDataException or IOException or UnauthorizedAccessException)
         {
             // The SDK trusts an existing final filename. Discard only this offered package so a
             // subsequent explicit check/download can recover instead of retrying corrupt bytes forever.
+            stream?.Dispose();
             try { File.Delete(path); } catch (Exception cleanup) when (cleanup is IOException or UnauthorizedAccessException) { }
             throw new InvalidDataException("Windows package integrity check failed.", error);
         }
@@ -224,7 +230,7 @@ public sealed class WindowsUpdateBackend : IWindowsUpdateBackend
         await manager.Value.DownloadUpdatesAsync(update, progress, token);
         token.ThrowIfCancellationRequested();
         progress(100); // The SDK's cached-file fast path emits no download progress.
-        await Task.Run(() => VerifyCachedPackage(update.TargetFullRelease), token);
+        await Task.Run(() => { using var verified = OpenVerifiedPackage(update.TargetFullRelease); }, token);
         token.ThrowIfCancellationRequested();
         downloaded = true;
     }
@@ -233,8 +239,16 @@ public sealed class WindowsUpdateBackend : IWindowsUpdateBackend
     {
         var update = RequireOffer(version);
         if (!downloaded) throw new InvalidOperationException("Download the Windows update first.");
-        try { VerifyCachedPackage(update.TargetFullRelease); }
+        FileStream verified;
+        try { verified = OpenVerifiedPackage(update.TargetFullRelease); }
         catch { downloaded = false; throw; }
-        manager.Value.ApplyUpdatesAndRestart(update.TargetFullRelease, Array.Empty<string>());
+        using var package = verified;
+        if (exitGracefully is null)
+            manager.Value.ApplyUpdatesAndRestart(update.TargetFullRelease, Array.Empty<string>());
+        else
+        {
+            manager.Value.WaitExitThenApplyUpdates(update.TargetFullRelease, silent: false, restart: true, restartArgs: []);
+            exitGracefully();
+        }
     }
 }

@@ -27,19 +27,42 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
-/** Blocking, service-private joiner. Call from a background executor, never Binder or the UI thread. */
+/** Blocking, service-private enrollment and connections. Call from a background executor. */
 internal class AndroidPairing(context: Context) {
-    private val trust = PairingTrust(context.applicationContext)
-    private val connections = ConnectionStore(context.applicationContext)
-    private val network = context.getSystemService(ConnectivityManager::class.java)
+    private val appContext = context.applicationContext
+    private val trust = PairingTrust(appContext)
+    private val peerTrust = PeerTrust(appContext)
+    private val connections = ConnectionStore(appContext)
+    private val network = appContext.getSystemService(ConnectivityManager::class.java)
     private val vpn = PairingVpn(network)
     private val automaticLan = AutomaticLanPath(network, vpn)
 
     private fun currentIdentity() = DeviceIdentity.load(createIfMissing = false)
 
-    fun list(): List<PairingPeer> = listOfNotNull(trust.read(::currentIdentity)?.peer)
+    fun list(): List<PairingPeer> = listDevices().peers
 
-    fun routes(peer: PairingPeer): List<SavedConnection> = connections.read(knownCoordinator(peer).first)
+    fun listDevices(): PairingDevices = peerTrust.devices(trust.read(::currentIdentity)?.peer) { currentIdentity().fingerprint }
+
+    fun routes(peer: PairingPeer): List<SavedConnection> =
+        if (peer.isRoleFree) emptyList() else connections.read(knownCoordinator(peer).first)
+
+    fun addPeers(update: (List<String>, List<PeerCandidate>) -> Unit, select: () -> PeerCandidate?,
+        confirm: (PairingChallenge) -> Boolean, cancellation: PairingCancellation): Unit = withPairingAdmission {
+        cancellation.check()
+        val state = enrollmentSnapshot()
+        cancellation.check()
+        val identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
+        PeerLanSession.run(appContext, identity, state.known, update, select, confirm, { peer ->
+            cancellation.check()
+            try {
+                val persisted = requireSessionIdentity(identity)
+                val legacy = trust.read { persisted }?.peer
+                peerTrust.save(persisted.fingerprint, peer, legacy)
+            } catch (e: SecurityException) {
+                throw IOException("Could not save peer trust.", e)
+            }
+        }, cancellation)
+    }
 
     fun addConnection(peer: PairingPeer, target: PairingTarget, cancellation: PairingCancellation): SavedConnection =
         withConnectionAdmission {
@@ -59,6 +82,10 @@ internal class AndroidPairing(context: Context) {
     }
 
     fun removePairing(peer: PairingPeer) {
+        if (peer.isRoleFree) {
+            peerTrust.remove({ currentIdentity().fingerprint }, peer.fingerprint)
+            return
+        }
         val (stored, _) = knownCoordinator(peer)
         trust.retire(stored, ::currentIdentity)
         // Logical retirement is already durable; old route bytes are now unreachable.
@@ -196,6 +223,7 @@ internal class AndroidPairing(context: Context) {
     }
 
     private fun knownCoordinator(expected: PairingPeer): Pair<PairingEnrollment, DeviceIdentity> {
+        if (expected.isRoleFree) throw ConnectionRejected()
         lateinit var identity: DeviceIdentity
         val stored = trust.read { currentIdentity().also { identity = it } }
         if (stored == null || stored.peer.networkId != expected.networkId || stored.peer.fingerprint != expected.fingerprint) {
@@ -255,17 +283,36 @@ internal class AndroidPairing(context: Context) {
     fun joinWithOutcome(target: PairingTarget, onChallenge: (PairingChallenge) -> Boolean,
         cancellation: PairingCancellation): PairingOutcome {
         try {
-            if (Build.VERSION.SDK_INT < 29) throw IOException("Device pairing requires Android 10 (API 29) or newer.")
-            if (!admission.tryAcquire()) throw IOException("Another pairing attempt is in progress.")
-            try {
-                return Socket(Proxy.NO_PROXY).use { socket ->
+            return withPairingAdmission {
+                Socket(Proxy.NO_PROXY).use { socket ->
                     cancellation.run(socket) { connect(socket, target, cancellation, onChallenge) }
                 }
-            } finally {
-                admission.release()
             }
         } finally {
             target.offer?.secret?.fill(0)
+        }
+    }
+
+    private fun <T> withPairingAdmission(action: () -> T): T {
+        if (Build.VERSION.SDK_INT < 29) throw IOException("Device pairing requires Android 10 (API 29) or newer.")
+        if (!admission.tryAcquire()) throw IOException("Another pairing attempt is in progress.")
+        try { return action() } finally { admission.release() }
+    }
+
+    private data class EnrollmentSnapshot(val legacy: PairingPeer?, val known: Set<String>, val identity: DeviceIdentity?)
+
+    private fun enrollmentSnapshot(): EnrollmentSnapshot {
+        // Even an empty but persisted trust snapshot requires its original protected identity.
+        var identity: DeviceIdentity? = null
+        fun existing() = identity ?: currentIdentity().also { identity = it }
+        val legacy = trust.read(::existing)?.peer
+        val known = peerTrust.known(legacy) { existing().fingerprint }
+        return EnrollmentSnapshot(legacy, known, identity)
+    }
+
+    private fun requireSessionIdentity(session: DeviceIdentity): DeviceIdentity = currentIdentity().also {
+        if (!MessageDigest.isEqual(it.fingerprint, session.fingerprint)) {
+            throw IOException("The local Storage device identity changed during pairing.")
         }
     }
 
@@ -273,14 +320,17 @@ internal class AndroidPairing(context: Context) {
     private fun connect(socket: Socket, target: PairingTarget, cancellation: PairingCancellation,
         onChallenge: (PairingChallenge) -> Boolean): PairingOutcome {
         val offer = target.offer
-        val stored = list().singleOrNull()
+        val state = enrollmentSnapshot()
+        val stored = state.legacy
         val knownPin = stored?.fingerprint?.unhex()
         if (offer != null && stored != null && (offer.networkId != stored.networkId ||
                 !MessageDigest.isEqual(offer.fingerprint, knownPin))) {
             throw IOException("This device already belongs to a different Storage network.")
         }
+        val roleFreePins = if (stored == null) state.known else state.known - stored.fingerprint
+        if (offer != null && offer.fingerprint.hex() in roleFreePins) throw IOException("This device is already paired.")
         fun exchange(peer: InetAddress, local: InetAddress, checkPath: () -> Unit): PairingOutcome {
-            val identity = DeviceIdentity.load(createIfMissing = stored == null)
+            val identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
             cancellation.check()
             offer?.checkExpiry(Instant.now().epochSecond)
             socket.bind(InetSocketAddress(local, 0))
@@ -310,6 +360,7 @@ internal class AndroidPairing(context: Context) {
                 }
                 val hostPin = sha256(leaf.encoded)
                 if (!candidate.matchesAuthenticatedLeaf(hostPin)) throw IOException("Could not verify the pairing host certificate.")
+                if (hostPin.hex() in roleFreePins) throw IOException("This device is already paired.")
                 tls.soTimeout = 0 // the absolute deadline still covers the exchange and local decision
                 val routeSetup = AutomaticRouteSetup.Outcome()
                 val version2 = alpn == protocols.first()
@@ -326,7 +377,11 @@ internal class AndroidPairing(context: Context) {
                                 }
                             }
                         })
-                    }) else null) { enrollment = trust.save(identity, it) }
+                    }) else null) { approved ->
+                        val persisted = requireSessionIdentity(identity)
+                        peerTrust.checkLegacyCandidate(approved.fingerprint) { persisted.fingerprint }
+                        enrollment = trust.save(persisted, approved)
+                    }
                 return PairingOutcome(paired, routeSetup.saved, version2, routeSetup.completed, routeSetup.checks)
             } catch (_: SSLException) {
                 throw IOException("Could not establish the required secure pairing connection.")

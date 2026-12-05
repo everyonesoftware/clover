@@ -16,13 +16,13 @@ const ps = code => {
 test('native Windows packaging exists and preserves exact Storage Velopack contract', () => {
  assert.ok(existsSync(join(root,'scripts/build-windows-installer.ps1')), 'native Windows packager missing');
  const source = read('scripts/build-windows-installer.ps1');
- for (const token of ['SourceCommit','NativeDll','AllowUnsigned','StorageWindows','Storage.Browser.exe','--framework','vcredist143-x64','--skip-updates','Assert-PackagedPayload','ZipArchive','resources.pri','Microsoft.UI.Xaml.dll','Service/storage_core.dll']) assert.ok(source.includes(token), token);
+ for (const token of ['SourceCommit','NativeDll','AllowUnsigned','StorageWindows','Storage.Service.exe','--framework','vcredist143-x64','--skip-updates','Assert-PackagedPayload','ZipArchive','resources.pri','Microsoft.UI.Xaml.dll','storage_core.dll']) assert.ok(source.includes(token), token);
  assert.equal(JSON.parse(read('apps/windows/.config/dotnet-tools.json')).tools['vpk'].version,'1.2.161');
  const app = read('apps/windows/Storage.Browser/Program.cs');
  assert.ok(app.indexOf('SetAutoApplyOnStartup(false)') < app.indexOf('InitializeComWrappers'));
  assert.match(app,/OnBeforeUninstall/);
 });
-test('Windows Browser supplies the Storage icon to executable, running window and published payload', () => {
+test('standalone Browser project retains its executable and window branding', () => {
  const project=read('apps/windows/Storage.Browser/Storage.Browser.csproj');
  assert.match(project, /<ApplicationIcon>Assets\/Storage\.ico<\/ApplicationIcon>/);
  assert.match(project, /<Content Remove="Assets\/Storage\.ico"\s*\/>/);
@@ -32,7 +32,7 @@ test('Windows Browser supplies the Storage icon to executable, running window an
  assert.match(window, /AppWindow\.SetIcon\(Path\.Combine\(AppContext\.BaseDirectory, "Assets", "Storage\.ico"\)\)/);
  assert.ok(window.indexOf('AppWindow.SetIcon(') < window.indexOf('AppWindow.Resize('));
  const packager=read('scripts/build-windows-installer.ps1');
- assert.match(packager, /'Assets\/Storage\.ico'/);
+ assert.doesNotMatch(packager, /'Assets\/Storage\.png'/);
 });
 test('Storage ICO regenerates from product artwork and decodes at every taskbar and high-DPI size', t => {
  const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'storage-windows-icon-'));
@@ -141,7 +141,7 @@ test('Browser in-app branding uses its generated folder PNG without duplicate PR
   assert.ok(window.includes(`C<Image>("${name}").Source`));
  }
  assert.match(window,/new BitmapImage\(new Uri\("ms-appx:\/\/\/Assets\/Storage.png"\)\)/);
- assert.match(read('scripts/build-windows-installer.ps1'), /'Assets\/Storage.png'/);
+ assert.doesNotMatch(read('scripts/build-windows-installer.ps1'), /'Assets\/Storage\.png'/);
  const icon=readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.ico'));
  const entry=6+16*(icon.readUInt16LE(4)-1),offset=icon.readUInt32LE(entry+12),length=icon.readUInt32LE(entry+8);
  assert.deepEqual(readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.png')),icon.subarray(offset,offset+length));
@@ -252,9 +252,10 @@ test('service shutdown excludes its own CLI process and other desktop sessions',
  assert.match(source,/process\.Id == Environment\.ProcessId/);
  assert.match(source,/process\.SessionId !=/);
 });
-test('native gate requires rendered UI, own service consent, real IPC, graceful stop and independent uninstall', () => {
+test('native gate requires the installed Clover tray, Devices activation and independent uninstall', () => {
  const source = read('scripts/test-windows-installer.ps1');
- for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Storage Service — Browser approval','--service-health','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
+ for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Storage.Service.TrayHost','Status: Running','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
+ assert.ok(!source.includes('--service-health'));
  assert.ok(!source.includes('--dev-browser'));
  assert.ok(!source.includes('MUSIC_'));
 });
@@ -441,7 +442,7 @@ test('consent rejection retains target properties before ownership validation fa
  Add-Type 'namespace Windows.Automation { public enum TreeScope { Descendants } public class AutomationElement { public static object AutomationIdProperty=new object(); } public class PropertyCondition { public string Id; public PropertyCondition(object p,string id) {Id=id;} } }'
  $serviceExe='isolated/service.exe'; $appExe='isolated/browser.exe'; $script:evidence=@{}
  $dialog=[pscustomobject]@{}
- $dialog | Add-Member ScriptMethod FindAll {param($scope,$condition); return $condition.Id}
+ $dialog | Add-Member ScriptMethod FindAll {param($scope,$condition); if($condition.PSObject.Properties['Id']) { return $condition.Id }; return $condition.Value}
  function Get-OwnedProcesses { [pscustomobject]@{ProcessId=42;ExecutablePath=$serviceExe} }
  function Get-Elements { $dialog }
  function Get-ConsentElementEvidence($Element) { @{observed=$Element} }
@@ -472,7 +473,7 @@ test('consent completion does not read a destroyed dialog after the button close
  $script:dialogCurrent=[pscustomobject]@{Name='Storage Service — Browser approval';NativeWindowHandle=100}
  $script:dialog=[pscustomobject]@{}
  $script:dialog | Add-Member ScriptProperty Current {if($script:closed){throw 'ElementNotAvailable: dialog already closed'}; $script:dialogCurrent}
- $script:dialog | Add-Member ScriptMethod FindAll {param($scope,$condition); if($script:duplicate){return @('duplicate','duplicate')}; return $condition.Id}
+ $script:dialog | Add-Member ScriptMethod FindAll {param($scope,$condition); if($script:duplicate){return @('duplicate','duplicate')}; if($condition.PSObject.Properties['Id']) { return $condition.Id }; return $condition.Value}
  function Get-OwnedProcesses { [pscustomobject]@{ProcessId=42;ExecutablePath=$serviceExe} }
  function Get-Elements { if(-not $script:closed){$script:dialog} }
  function Assert-OwnedConsentTarget { }

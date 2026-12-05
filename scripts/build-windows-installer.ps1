@@ -97,27 +97,26 @@ function Rename-VersionedInstaller([string]$Directory, [string]$ReleaseVersion) 
     $installerAsset.RelativeFileName = $newName
     [IO.File]::WriteAllText($metadata, (ConvertTo-Json -InputObject $assets -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
 }
+function Assert-NoBrowserPayload([string]$Directory) {
+    foreach ($name in (Get-PayloadInventory $Directory).Keys) {
+        if ([IO.Path]::GetFileName($name) -ilike 'Storage.Browser.*') { throw "Browser payload is not allowed: $name" }
+    }
+}
 function Assert-StandalonePayload([string]$Directory, [string]$ReleaseVersion, [string]$Commit) {
-    foreach ($name in @('Storage.Browser.exe','Storage.Browser.dll','Storage.Browser.deps.json','Storage.Browser.runtimeconfig.json',
-        'EveryoneSoftware.WindowsCommon.dll','resources.pri','Assets/Storage.ico','Assets/Storage.png','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','coreclr.dll','hostfxr.dll',
-        'Service/Storage.Service.exe','Service/Storage.Service.dll','Service/Storage.Service.deps.json','Service/Storage.Service.runtimeconfig.json',
-        'Service/Assets/Storage.ico','Service/coreclr.dll','Service/hostfxr.dll','Service/storage_core.dll',
-        'Service/resources.pri','Service/Microsoft.UI.Xaml.dll','Service/Microsoft.WindowsAppRuntime.dll',
-        'Service/zxing.dll','Service/Licenses/ZXing.Net.txt')) {
+    foreach ($name in @('Storage.Service.exe','Storage.Service.dll','Storage.Service.deps.json','Storage.Service.runtimeconfig.json',
+        'Assets/Clover.ico','Assets/Clover.png','coreclr.dll','hostfxr.dll','storage_core.dll',
+        'resources.pri','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','EveryoneSoftware.WindowsCommon.dll','Velopack.dll','zxing.dll','Licenses/ZXing.Net.txt')) {
         $file = Get-Item -LiteralPath (Join-Path $Directory $name)
         if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Incomplete standalone payload: $name" }
     }
-    foreach ($name in @('Storage.Browser.exe','Service/Storage.Service.exe')) { Assert-X64Pe (Join-Path $Directory $name) -RequireGui }
-    Assert-X64Pe (Join-Path $Directory 'Service/storage_core.dll')
-    foreach ($app in @('Storage.Browser','Service/Storage.Service')) {
-        $runtime = Get-Content -LiteralPath (Join-Path $Directory "$app.runtimeconfig.json") -Raw | ConvertFrom-Json -AsHashtable
-        if ($runtime.runtimeOptions.ContainsKey('framework') -or $runtime.runtimeOptions.ContainsKey('frameworks') -or -not $runtime.runtimeOptions.includedFrameworks) { throw 'Framework-dependent runtime rejected' }
-        $deps = Get-Content -LiteralPath (Join-Path $Directory "$app.deps.json") -Raw | ConvertFrom-Json -AsHashtable
-        if ($deps.runtimeTarget.name -notmatch 'win-x64' -or -not $deps.libraries.ContainsKey("$([IO.Path]::GetFileName($app))/$ReleaseVersion")) { throw 'Wrong runtime or application version in published dependencies' }
-        $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Directory "$app.dll"))
-        if ($metadata.ProductVersion -cne "$ReleaseVersion+$Commit") { throw 'Published source/version metadata mismatch' }
-    }
-    $null = Get-PayloadInventory $Directory
+    Assert-X64Pe (Join-Path $Directory 'Storage.Service.exe') -RequireGui
+    Assert-X64Pe (Join-Path $Directory 'storage_core.dll')
+    $runtime = Get-Content -LiteralPath (Join-Path $Directory 'Storage.Service.runtimeconfig.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($runtime.runtimeOptions.ContainsKey('framework') -or $runtime.runtimeOptions.ContainsKey('frameworks') -or -not $runtime.runtimeOptions.includedFrameworks) { throw 'Framework-dependent runtime rejected' }
+    $deps = Get-Content -LiteralPath (Join-Path $Directory 'Storage.Service.deps.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($deps.runtimeTarget.name -notmatch 'win-x64' -or -not $deps.libraries.ContainsKey("Storage.Service/$ReleaseVersion")) { throw 'Wrong runtime or application version in published dependencies' }
+    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Directory 'Storage.Service.dll'))
+    if ($metadata.ProductVersion -cne "$ReleaseVersion+$Commit") { throw 'Published source/version metadata mismatch' }
 }
 
 if (-not $IsWindows) { throw 'Installer packaging requires native Windows; Linux compile/pack probes are not release builds.' }
@@ -144,16 +143,16 @@ try {
     Invoke-Checked dotnet @('tool','restore','--tool-manifest',(Join-Path $root 'apps/windows/.config/dotnet-tools.json'))
     Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Storage.Tests'),'-c','Release','--',$native)
     $properties = @('-p:ContinuousIntegrationBuild=true',"-p:Version=$Version", "-p:InformationalVersion=$Version+$SourceCommit",'-p:IncludeSourceRevisionInInformationalVersion=false')
-    Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Storage.Browser/Storage.Browser.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-p:WindowsAppSDKSelfContained=true','-o',$publish) + $properties)
-    Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Storage.Service/Storage.Service.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-o',(Join-Path $publish 'Service')) + $properties)
+    Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Storage.Service/Storage.Service.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-o',$publish) + $properties)
     } finally { Pop-Location }
-    Copy-Item -LiteralPath $native -Destination (Join-Path $publish 'Service/storage_core.dll')
+    Copy-Item -LiteralPath $native -Destination (Join-Path $publish 'storage_core.dll')
+    Assert-NoBrowserPayload $publish
     Assert-StandalonePayload $publish $Version $SourceCommit
     Push-Location (Join-Path $root 'apps/windows')
     try {
-        # Preserve every published byte, including nested Service and symbols.
+        # Preserve every published byte, including the native runtime and symbols.
         Invoke-Checked dotnet @('tool','run','vpk','--','[win]','pack','--packId','StorageWindows','--packVersion',$Version,'--packDir',$publish,
-            '--mainExe','Storage.Browser.exe','--packTitle','Storage','--packAuthors','Everyone Software','--runtime','win-x64','--channel','win-x64',
+            '--mainExe','Storage.Service.exe','--packTitle','Storage','--packAuthors','Everyone Software','--runtime','win-x64','--channel','win-x64',
             '--framework','vcredist143-x64','--noPortable','--noDefaultExclude','--delta','None','--exclude','(?!)','--shortcuts','StartMenuRoot','--outputDir',$output,'--yes','--skip-updates')
     } finally { Pop-Location }
     Assert-PackagedPayload $publish (Join-Path $output "StorageWindows-$Version-win-x64-full.nupkg")

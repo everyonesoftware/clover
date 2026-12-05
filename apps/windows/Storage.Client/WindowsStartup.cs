@@ -12,9 +12,8 @@ public static class WindowsStartup
     {
         var service = new FileInfo(executable);
         var directory = service.Directory;
-        var current = directory?.Parent;
+        var current = directory?.Name.Equals("Service", StringComparison.OrdinalIgnoreCase) == true ? directory.Parent : directory;
         return service.Name.Equals("Storage.Service.exe", StringComparison.OrdinalIgnoreCase)
-            && directory?.Name.Equals("Service", StringComparison.OrdinalIgnoreCase) == true
             && current?.Name.Equals("current", StringComparison.OrdinalIgnoreCase) == true
             && current.Parent is { } root && File.Exists(Path.Combine(root.FullName, "Update.exe"))
             && service.Exists;
@@ -30,7 +29,11 @@ public static class WindowsStartup
     }
 
     [SupportedOSPlatform("windows")]
-    internal static bool IsRegistered(RegistryKey? key, string executable) => Owns(Read(key), Command(executable));
+    internal static bool IsRegistered(RegistryKey? key, string executable)
+    {
+        var existing = Read(key);
+        return Owns(existing, Command(executable)) || OwnsLegacy(existing, executable);
+    }
 
     [SupportedOSPlatform("windows")]
     public static void SetEnabled(string executable, bool enabled)
@@ -50,13 +53,14 @@ public static class WindowsStartup
         string command = Command(executable);
         object? existing = read();
         bool owned = Owns(existing, command);
+        bool legacy = OwnsLegacy(existing, executable);
         if (!enabled)
         {
-            if (owned) delete();
+            if (owned || legacy) delete();
             return;
         }
         if (owned) return;
-        if (existing is not null) throw new IOException("A different Storage startup entry already exists.");
+        if (existing is not null && !legacy) throw new IOException("A different Storage startup entry already exists.");
         if (command.Length > 260) throw new IOException("The Storage installation path is too long for Windows startup.");
         write(command);
     }
@@ -73,6 +77,19 @@ public static class WindowsStartup
     {
         if (IsRegistered(key, executable)) key.DeleteValue(ValueName, throwOnMissingValue: false);
     }
+
+    [SupportedOSPlatform("windows")]
+    public static void RepairLegacyRegistration(string executable)
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(RunKey, writable: true);
+        if (key is not null && OwnsLegacy(Read(key), executable)) SetEnabled(key, executable, enabled: true);
+    }
+
+    private static bool OwnsLegacy(object? existing, string executable) =>
+        Path.GetDirectoryName(Path.GetFullPath(executable)) is { } current
+        && Path.GetFileName(current).Equals("current", StringComparison.OrdinalIgnoreCase)
+        && IsInstalledService(executable)
+        && Owns(existing, Command(Path.Combine(current, "Service", "Storage.Service.exe")));
 
     [SupportedOSPlatform("windows")]
     private static object? Read(RegistryKey? key) => key?.GetValue(ValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames);

@@ -5,6 +5,7 @@
     <Grid.RowDefinitions>
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="172" />
@@ -43,7 +44,8 @@
       </StackPanel>
     </ScrollViewer>
     <StackPanel x:Name="DeviceStatus" Grid.Row="1" Grid.ColumnSpan="3" AutomationProperties.LiveSetting="Polite" />
-
+    <Button x:Name="SettingsButton" Grid.Row="2" HorizontalAlignment="Left" Content="Settings"
+            Style="{StaticResource ServiceSecondaryButton}" />
   </Grid>
   <ScrollViewer x:Name="WorkflowSection" Visibility="Collapsed" Padding="20"
                 HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
@@ -64,6 +66,15 @@
       <Image x:Name="PairingQr" Visibility="Collapsed" HorizontalAlignment="Center"
              AutomationProperties.Name="One-time pairing QR code" />
       <StackPanel x:Name="WorkflowCommands" Spacing="6" />
+    </StackPanel>
+  </ScrollViewer>
+  <ScrollViewer x:Name="SettingsSection" Visibility="Collapsed" Padding="20"
+                HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
+    <StackPanel Spacing="14">
+      <Button x:Name="BackToDevices" Content="Back to Devices" Style="{StaticResource ServiceSecondaryButton}" />
+      <TextBlock Text="Settings" FontSize="26" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}"
+                 AutomationProperties.HeadingLevel="Level1" />
+      <ContentControl x:Name="UpdatesHost" HorizontalContentAlignment="Stretch" />
     </StackPanel>
   </ScrollViewer>
 </Grid>
