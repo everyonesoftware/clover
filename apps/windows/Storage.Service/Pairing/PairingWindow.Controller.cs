@@ -48,11 +48,12 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         return () => { if (Current(page)) action(); };
     }
 
-    private void ShowPairingChoices()
+    private void ShowPairingChoices(bool canConnect)
     {
         if (attempt is not null || !running()) return;
-        Page("Pair a device", "Open Storage Service on the other device. Both devices must approve the pairing.");
+        Page("Compatibility pairing", "Use these options only with devices that don't support the new Add Device flow. Both devices must approve.");
         Button("Add device", ShowHost);
+        if (canConnect) Button("Connect to a device", ShowJoin);
         Button("Add Android phone", ShowQrAddresses);
         Button("Back", () => ShowDevices());
     }
@@ -100,12 +101,12 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
     private void ShowJoin()
     {
         if (attempt is not null || !running()) return;
-        Page("Join a network", "Use the same connection mode as the device hosting the offer.");
+        Page("Connect to a device", "Use the same connection mode as the device hosting the offer.");
         Button("Nearby LAN", ShowNearby);
         Button("Manual LAN", () => ShowManual(false, PairingMode.Lan));
         Button("Tailscale", () => ShowManual(false, PairingMode.Tailscale));
         view.Label("Nearby LAN scans your local network. Manual LAN and Tailscale connect directly to an address you enter.");
-        Button("Back", () => ShowDevices());
+        Button("Back", () => ShowPairingChoices(true));
     }
 
     private void ShowNearby()
@@ -283,7 +284,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         }
         else Page(host ? "Add device" : "Connecting…", host
             ? endpoint?.Mode == PairingMode.Tailscale ? "Choose Tailscale on the other device and enter the address below."
-                : "Choose Join a network on the other device. For manual LAN, use the address and TCP port shown here."
+                : "In older versions of Storage Service for Windows, choose Devices → Join a network. In newer versions, choose Devices → + → Compatibility options → Connect to a device. For manual LAN, use the address and TCP port shown here."
             : "Keep both devices open. Compare the confirmation codes when they appear.");
         if (host && endpoint is not null)
         {
@@ -328,7 +329,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
     {
         if (attempt is null) return;
         attempt.Cancel();
-        ShowDevices("Pairing cancelled. Refresh paired devices to check the current trust list.");
+        ShowDevices();
     }
 
     private async Task PairAsync(int startPage, CancellationTokenSource operation, string? address, IPAddress? qrAddress, IPairingText? qrStatus,
@@ -337,7 +338,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         bool host = address is null;
         bool rejected = false;
         bool uncertain = false;
-        string outcome;
+        string? outcome;
         try
         {
             void DisplayQr(BitMatrix? modules) => post(() =>
@@ -383,7 +384,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
                 _ when rejected => "Codes didn't match. No device was approved.",
                 TimeoutException => "Pairing timed out. Check both devices and try again.",
                 PairingEndpointException endpointError => endpointError.Message,
-                OperationCanceledException => "Pairing stopped. Check the paired list before trying again.",
+                OperationCanceledException => null,
                 _ when endpoint?.Mode == PairingMode.Tailscale => "Couldn't complete pairing. Check Tailscale connectivity, the port and Windows Firewall.",
                 _ => "Couldn't complete pairing. Check the local network and firewall, then try again."
             };

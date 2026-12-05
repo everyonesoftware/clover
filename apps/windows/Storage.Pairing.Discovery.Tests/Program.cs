@@ -8,7 +8,9 @@ using Storage.Service.Pairing;
 [
     ("private IPv4 scope and broadcast boundaries", TestScope),
     ("bounded versioned discovery packets", TestPackets),
+    ("peer discovery binds the candidate fingerprint and rejects legacy or stale replies", TestPeerPackets),
     ("real UDP solicitation and source-address response", TestUdp),
+    ("real peer UDP discovery returns the selected address and fingerprint", () => TestUdpCore(new string('A', 64))),
     ("UDP scan ignores foreign rounds and malformed packets and deduplicates replies", TestIgnoredReplies),
     ("manual resolution filters candidates and opens an owned TCP client", TestTcp),
     ("TCP admission requires the exact local destination subnet", TestTcpAdmission),
@@ -74,6 +76,22 @@ static async Task TestTcpAdmission()
         "TCP listener admitted a peer from a different local destination subnet");
 }
 
+static Task TestPeerPackets()
+{
+    Guid nonce = Guid.NewGuid();
+    string pin = new('A', 64);
+    byte[] query = PairingLanProtocol.PeerQuery(nonce);
+    byte[] reply = PairingLanProtocol.PeerReply(nonce, "Peer", pin);
+    Check(query.Length == reply.Length && PairingLanProtocol.TryReadPeerQuery(query, out var seen) && seen == nonce,
+        "Peer query must round-trip without enlarging a reply");
+    Check(PairingLanProtocol.TryReadPeerReply(reply, nonce, out var name, out var fingerprint) && name == "Peer" && fingerprint == pin,
+        "Peer response must retain its TLS candidate pin");
+    Check(!PairingLanProtocol.TryReadPeerReply(reply, Guid.NewGuid(), out _, out _) &&
+          !PairingLanProtocol.TryReadPeerReply(PairingLanProtocol.Reply(nonce, "Legacy"), nonce, out _, out _) &&
+          !PairingLanProtocol.TryReadQuery(query, out _), "Stale and cross-protocol packets must be ignored");
+    return Task.CompletedTask;
+}
+
 static Task TestPackets()
 {
     var nonce = Guid.NewGuid();
@@ -104,7 +122,9 @@ static PairingLanScope LoopbackScope(string address) => new(Ip(address), 8,
     NetworkInterface.GetAllNetworkInterfaces().Single(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
         .GetIPProperties().GetIPv4Properties().Index);
 
-static async Task TestUdp()
+static Task TestUdp() => TestUdpCore(null);
+
+static async Task TestUdpCore(string? fingerprint)
 {
     var finder = LoopbackScope("127.0.0.1");
     var responder = LoopbackScope("127.0.0.2");
@@ -113,14 +133,15 @@ static async Task TestUdp()
     inbound.Bind(new IPEndPoint(IPAddress.Any, 0));
     int port = ((IPEndPoint)inbound.LocalEndPoint!).Port;
     using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
-    var advertising = PairingDiscovery.AdvertiseAsync("  Nearby\n PC ", [responder], inbound, stop.Token);
+    var advertising = PairingDiscovery.AdvertiseAsync("  Nearby\n PC ", [responder], inbound, stop.Token, fingerprint);
     try
     {
         // Linux additionally exercises real directed broadcast. Use unicast to the
         // same responder on Windows, where loopback is not a broadcast test LAN.
         var target = OperatingSystem.IsLinux() ? finder.Broadcast! : responder.Address;
-        var devices = await PairingDiscovery.FindAsync([finder], _ => target, port, TimeSpan.FromMilliseconds(550), stop.Token);
-        Check(devices.Count == 1 && devices[0] == new NearbyDevice("Nearby PC", responder.Address),
+        var devices = await PairingDiscovery.FindAsync([finder], _ => target, port, TimeSpan.FromMilliseconds(550), stop.Token,
+            peerMode: fingerprint is not null);
+        Check(devices.Count == 1 && devices[0] == new NearbyDevice("Nearby PC", responder.Address, fingerprint),
             "discovery did not return the UDP sender address and display name");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();

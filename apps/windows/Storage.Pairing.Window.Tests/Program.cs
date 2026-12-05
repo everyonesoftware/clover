@@ -3,6 +3,7 @@ using System.Net;
 using Storage.Service.Pairing;
 
 // Execute the real controller and posted callbacks through a portable semantic view.
+PeerEnrollmentWindowTests.Run();
 
 foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
 {
@@ -39,6 +40,20 @@ foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
 }
 Console.WriteLine("Refresh shows mixed per-transport outcomes and no routine success banner.");
 
+{
+    var manager = new PairingManager();
+    using var queue = new BlockingCollection<Action>();
+    var view = new TestPairingView();
+    using var window = new PairingWindowController(manager, view, queue.Add, () => true);
+    window.Open();
+    if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing device inventory");
+    loaded();
+    if (view.HasText("Join a network") || view.HasText("Refresh") || !view.HasText("Add Device"))
+        throw new Exception("The paired-device list must use the plus as its only pairing entry point, without Refresh.");
+    view.Click("Add Device");
+    if (!view.HasText("same local network")) throw new Exception("The plus must open pairing.");
+}
+
 DevicesXamlContract.Check();
 const string Warning = "Pairing could not be confirmed. Check the paired-device lists on both devices before trying again.";
 {
@@ -50,7 +65,7 @@ const string Warning = "Pairing could not be confirmed. Check the paired-device 
     if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing device inventory");
     loaded();
     if (!view.HasText("No device selected.") || view.HasText("Trusted listener") ||
-        !view.HasText("Pair a device"))
+        !view.HasText("Add Device"))
         throw new Exception("Devices should start with an empty detail panel and only the host pairing action.");
     view.Select(TestPairingView.PeersName, 1);
     if (!view.HasText($"Routes from {Environment.MachineName} to Travel PC") ||
@@ -235,7 +250,7 @@ foreach (bool host in new[] { true, false })
     }
     else
     {
-        if (!view.HasText("Studio PC") || !view.Disabled("Test connections") || view.HasText("Pair a device"))
+        if (!view.HasText("Studio PC") || !view.Disabled("Test connections") || !view.HasText("Add Device"))
             throw new Exception("No routes on joined coordinator yet");
         view.Click("Add connection");
         if (!view.HasText("Manual LAN") || !view.HasText("Tailscale"))
@@ -341,8 +356,8 @@ foreach (bool host in new[] { false, true })
     }
     window.Open();
     Dispatch();
-    if (host) view.Click("Pair a device");
-    view.Click(host ? "Add device" : "Join a network");
+    OpenCompatibility(view, manager, Dispatch);
+    view.Click(host ? "Add device" : "Connect to a device");
     if (!view.HasText("Tailscale") || view.HasText("Looking for nearby devices"))
         throw new Exception("Mode choice must offer explicit Tailscale without triggering discovery");
     view.Click("Tailscale");
@@ -393,7 +408,7 @@ foreach (bool close in new[] { false, true })
     }
     window.Open();
     Dispatch();
-    view.Click("Pair a device");
+    OpenCompatibility(view, manager, Dispatch);
     view.Click("Add Android phone");
     if (!view.Disabled("Show pairing QR")) throw new Exception("QR is unavailable until the address list loads.");
     Dispatch();
@@ -413,7 +428,7 @@ foreach (bool close in new[] { false, true })
         Dispatch();
         manager.DisplayQr(modules);
         Dispatch();
-        if (view.Qr is not null || !manager.Token.IsCancellationRequested || view.HasText("Pair a device"))
+        if (view.Qr is not null || !manager.Token.IsCancellationRequested || view.HasText("Add Device"))
             throw new Exception("Reopen must not resurrect a retired QR or start a new attempt early.");
         manager.Completion.SetCanceled(manager.Token);
     }
@@ -456,7 +471,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
 
     Show();
     Dispatch(); // Initial device list.
-    view.Click("Pair a device");
+    OpenCompatibility(view, manager, Dispatch);
     view.Click("Add device");
     view.Click("Nearby LAN");
     Dispatch(); // Local addresses.
@@ -473,7 +488,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
     if (view.IsOpen)
     {
         Dispatch(); // Device list while the old pairing attempt is still pending.
-        Check(!view.HasText("Pair a device") && view.Disabled("Join a network"),
+        Check(!view.HasText("Add Device") && !view.HasText("Join a network"),
             "new pairing must be blocked until the previous attempt completes");
     }
 
@@ -484,7 +499,8 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
     Check(view.HasText(Warning), "both-device warning lost on completion");
 
     manager.FailRead = true;
-    view.Click("Refresh");
+    window.Close();
+    Show();
     Dispatch();
     Check(view.HasText(Warning) && view.HasText("Couldn't read"), "a failed refresh must not erase the warning or hide the read error");
 
@@ -508,7 +524,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
     }
     window.Open();
     Dispatch();
-    view.Click("Pair a device");
+    OpenCompatibility(view, manager, Dispatch);
     view.Click("Add device");
     view.Click("Nearby LAN");
     Dispatch();
@@ -517,10 +533,23 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
     manager.Completion.SetCanceled(manager.Token);
     Dispatch();
     Dispatch();
-    if (view.HasText(Warning) || !view.HasText("Pairing stopped."))
-        failures.Add("pre-save cancellation should show the ordinary cancellation status, not the both-device warning");
+    if (view.HasText(Warning) || view.HasText("Pairing stopped.") || view.HasText("Pairing cancelled.") || !view.HasText("Add Device"))
+        failures.Add("pre-save cancellation should return silently to a usable device list");
 }
 
 if (failures.Count > 0) throw new Exception(string.Join(Environment.NewLine, failures));
 Console.WriteLine("Pairing window explicit Tailscale host/join, no discovery, endpoint and port validation passed.");
 Console.WriteLine("Pairing window warning lifecycle passed.");
+
+static void OpenCompatibility(TestPairingView view, PairingManager manager, Action dispatch)
+{
+    view.Click("Add Device");
+    manager.PeerReady.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+    view.Click("Compatibility options");
+    if (!manager.PeerToken.IsCancellationRequested || view.HasText("Compatibility pairing") ||
+        manager.Requested is not null || manager.QrAddress is not null)
+        throw new Exception("Compatibility must wait for the symmetric session to stop and must not start an offer automatically.");
+    manager.PeerCompletion.SetCanceled(manager.PeerToken);
+    dispatch();
+    if (!view.HasText("Compatibility pairing")) throw new Exception("Explicit compatibility choice did not open.");
+}

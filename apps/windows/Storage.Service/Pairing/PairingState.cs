@@ -1,5 +1,7 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -12,12 +14,76 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     private sealed record SavedTrust(string LocalFingerprint, List<TrustRecord> Peers,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? RouteGeneration = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, Guid>? HostedRouteGenerations = null);
+    private sealed record SavedPeerEnrollments(string LocalFingerprint, List<PairingPeer> Peers);
     private const int MaxRecords = 64;
-    private readonly object gate = new();
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+    private static readonly JsonSerializerOptions PeerJson = new()
+    {
+        AllowDuplicateProperties = false,
+        UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow,
+    };
+    // One per-user Service process owns the files. Serialize mutations even when
+    // it opens more than one state object for the same profile.
+    private static readonly object gate = new();
     private readonly string path = Path.Combine(directory, "peers.json");
+    private readonly string peerPath = Path.Combine(directory, "peer-enrollments.json");
 
     internal static Guid HostedNetworkId(X509Certificate2 identity) =>
         new(identity.GetCertHash(HashAlgorithmName.SHA256).AsSpan(0, 16));
+
+    internal IReadOnlyList<PairingPeer> ListPeerEnrollments()
+    {
+        lock (gate)
+        {
+            var saved = LoadPeerEnrollments();
+            if (saved is null) return [];
+            using var identity = openIdentity(false);
+            ValidateLocalFingerprint(saved.LocalFingerprint, identity);
+            if (saved.Peers.Count != 0 && Load() is { } legacy)
+            {
+                ValidateBinding(legacy, identity);
+                ValidateSeparateTrust(legacy.Peers, saved.Peers);
+            }
+            return saved.Peers;
+        }
+    }
+
+    internal void SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct)
+    {
+        lock (gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            var saved = LoadPeerEnrollments();
+            var legacy = Load();
+            using var persisted = openIdentity(false);
+            if (saved is not null) ValidateLocalFingerprint(saved.LocalFingerprint, persisted);
+            if (legacy is not null) ValidateBinding(legacy, persisted);
+            string fingerprint = identity.GetCertHashString(HashAlgorithmName.SHA256);
+            if (!persisted.HasPrivateKey || fingerprint != persisted.GetCertHashString(HashAlgorithmName.SHA256))
+                throw new IOException("The local Storage device identity changed during pairing.");
+            var peers = saved?.Peers ?? [];
+            peers.RemoveAll(p => p.Fingerprint == peer.Fingerprint);
+            peers.Add(peer);
+            var updated = new SavedPeerEnrollments(fingerprint, peers);
+            ValidatePeerEnrollments(updated);
+            if (legacy is not null) ValidateSeparateTrust(legacy.Peers, peers);
+            WritePeerEnrollments(updated, ct);
+        }
+    }
+
+    internal void RemovePeerEnrollment(string fingerprint, CancellationToken ct)
+    {
+        lock (gate)
+        {
+            ct.ThrowIfCancellationRequested();
+            var saved = LoadPeerEnrollments() ?? throw MissingPeer();
+            using var identity = openIdentity(false);
+            ValidateLocalFingerprint(saved.LocalFingerprint, identity);
+            if (saved.Peers.RemoveAll(p => p.Fingerprint == fingerprint) == 0) throw MissingPeer();
+            // Keep even an empty snapshot bound to the persisted identity.
+            WritePeerEnrollments(saved, ct);
+        }
+    }
 
     internal IReadOnlyList<TrustRecord> List()
     {
@@ -41,10 +107,13 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             var saved = Load();
             if (requireEnrollment && (saved is null || saved.Peers.Count == 0))
                 throw new IOException("Pair this device before checking trusted connections.");
-            var identity = openIdentity(saved is null);
+            var enrolled = requireEnrollment ? null : LoadPeerEnrollments();
+            var identity = openIdentity(saved is null && enrolled is null);
             try
             {
                 if (saved is not null) ValidateBinding(saved, identity);
+                if (enrolled is not null) ValidateLocalFingerprint(enrolled.LocalFingerprint, identity);
+                if (saved is not null && enrolled is not null) ValidateSeparateTrust(saved.Peers, enrolled.Peers);
                 peers = saved?.Peers ?? [];
                 routeGeneration = saved?.RouteGeneration;
                 return identity;
@@ -65,10 +134,13 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             string fingerprint = identity.GetCertHashString(HashAlgorithmName.SHA256);
             if (fingerprint != sessionIdentity.GetCertHashString(HashAlgorithmName.SHA256))
                 throw new IOException("The local Storage device identity changed during pairing.");
+            var enrolled = LoadPeerEnrollments();
+            if (enrolled is not null) ValidateLocalFingerprint(enrolled.LocalFingerprint, identity);
             var peers = saved?.Peers ?? [];
             peers.RemoveAll(p => string.Equals(p.Fingerprint, record.Fingerprint, StringComparison.Ordinal));
             peers.Add(record);
             Validate(peers);
+            if (enrolled is not null) ValidateSeparateTrust(peers, enrolled.Peers);
             var hosted = saved?.HostedRouteGenerations;
             if (!record.IsCoordinator)
             {
@@ -138,6 +210,58 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         saved.HostedRouteGenerations?.TryGetValue(peer.Fingerprint, out var generation) == true ? generation : null;
 
     private static IOException MissingPeer() => new("The selected device is no longer paired. Refresh the device list.");
+
+    private SavedPeerEnrollments? LoadPeerEnrollments()
+    {
+        try
+        {
+            var saved = JsonSerializer.Deserialize<SavedPeerEnrollments>(PairingFiles.Read(peerPath, 128 * 1024), PeerJson);
+            if (saved is null) throw new IOException("Invalid peer enrollment list.");
+            ValidatePeerEnrollments(saved);
+            return saved;
+        }
+        catch (FileNotFoundException) { return null; }
+        catch (DirectoryNotFoundException) { return null; }
+        catch (JsonException error) { throw new IOException("Could not read peer enrollments. Existing state was not changed.", error); }
+    }
+
+    private void WritePeerEnrollments(SavedPeerEnrollments saved, CancellationToken ct) =>
+        PairingFiles.Write(peerPath, JsonSerializer.SerializeToUtf8Bytes(saved, PeerJson), replace: true, ct);
+
+    private static void ValidateSeparateTrust(List<TrustRecord> legacy, List<PairingPeer> enrolled)
+    {
+        if (legacy.Any(old => enrolled.Any(peer => old.Fingerprint == peer.Fingerprint)))
+            throw new IOException("A device cannot be enrolled both as a Storage peer and through a Storage network.");
+    }
+
+    private static void ValidatePeerEnrollments(SavedPeerEnrollments saved)
+    {
+        if (!IsFingerprint(saved.LocalFingerprint) || saved.Peers is null || saved.Peers.Count > MaxRecords)
+            throw new IOException("Invalid peer enrollment list.");
+        var pins = new HashSet<string>(StringComparer.Ordinal) { saved.LocalFingerprint };
+        foreach (var peer in saved.Peers)
+            if (peer is null || !IsFingerprint(peer.Fingerprint) || !pins.Add(peer.Fingerprint) || !IsPeerName(peer.Name))
+                throw new IOException("Invalid peer enrollment list.");
+    }
+
+    private static bool IsFingerprint(string? value) => value is { Length: 64 } &&
+        value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
+
+    private static bool IsPeerName(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value) || value.Length > 128 || value.AsSpan().Trim().Length != value.Length) return false;
+        foreach (var rune in value.EnumerateRunes())
+            if (Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format or
+                UnicodeCategory.LineSeparator or UnicodeCategory.ParagraphSeparator) return false;
+        try { return StrictUtf8.GetByteCount(value) <= 128; }
+        catch (EncoderFallbackException) { return false; }
+    }
+
+    private static void ValidateLocalFingerprint(string expected, X509Certificate2 identity)
+    {
+        if (!identity.HasPrivateKey || expected != identity.GetCertHashString(HashAlgorithmName.SHA256))
+            throw new IOException("Paired devices do not match the local Storage device identity.");
+    }
 
     private SavedTrust? Load()
     {

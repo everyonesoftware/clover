@@ -5,7 +5,6 @@
     <Grid.RowDefinitions>
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
-      <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
     <Grid.ColumnDefinitions>
       <ColumnDefinition Width="172" />
@@ -44,8 +43,7 @@
       </StackPanel>
     </ScrollViewer>
     <StackPanel x:Name="DeviceStatus" Grid.Row="1" Grid.ColumnSpan="3" AutomationProperties.LiveSetting="Polite" />
-    <StackPanel x:Name="DevicesCommands" Grid.Row="2" Grid.ColumnSpan="3" Orientation="Horizontal"
-                HorizontalAlignment="Right" Spacing="8" />
+
   </Grid>
   <ScrollViewer x:Name="WorkflowSection" Visibility="Collapsed" Padding="20"
                 HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
@@ -55,6 +53,14 @@
                  AutomationProperties.HeadingLevel="Level1" />
       <TextBlock x:Name="WorkflowHelp" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
       <StackPanel x:Name="WorkflowBody" Spacing="8" />
+      <Grid x:Name="AddPeerColumns" ColumnSpacing="20" Visibility="Collapsed">
+        <Grid.ColumnDefinitions>
+          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="*" />
+        </Grid.ColumnDefinitions>
+        <StackPanel x:Name="PairingDetails" Spacing="8" />
+        <StackPanel x:Name="OtherDevices" Grid.Column="1" Spacing="8" />
+      </Grid>
       <Image x:Name="PairingQr" Visibility="Collapsed" HorizontalAlignment="Center"
              AutomationProperties.Name="One-time pairing QR code" />
       <StackPanel x:Name="WorkflowCommands" Spacing="6" />

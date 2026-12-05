@@ -4,6 +4,7 @@ using ZXing.Common;
 namespace Storage.Service.Pairing;
 
 internal sealed record PairingChallenge(string PeerName, string Code);
+
 internal sealed record PairedDevice(string Name, string Fingerprint, Guid NetworkId, bool IsCoordinator)
 {
     internal PairedDevice(string name, bool coordinator) : this(name, Guid.NewGuid().ToString(), Guid.Empty, coordinator) { }
@@ -24,6 +25,24 @@ internal sealed class PairingManager
     internal Action<BitMatrix?>? DisplayQr;
     internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmQr;
     internal IReadOnlyList<PairedDevice> Devices = [];
+    internal readonly TaskCompletionSource PeerCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal readonly TaskCompletionSource PeerReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>>? UpdatePeers;
+    internal Func<CancellationToken, Task<PeerCandidate>>? SelectPeer;
+    internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmPeer;
+    internal CancellationToken PeerToken;
+
+    internal Task AddPeersAsync(Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update,
+        Func<CancellationToken, Task<PeerCandidate>> select, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
+        CancellationToken ct)
+    {
+        UpdatePeers = update;
+        SelectPeer = select;
+        ConfirmPeer = confirm;
+        PeerToken = ct;
+        PeerReady.TrySetResult();
+        return PeerCompletion.Task;
+    }
     internal readonly List<ConnectionRoute> Routes = [];
     internal readonly List<PairedDevice> RemovedDevices = [];
 
@@ -84,7 +103,11 @@ internal sealed class PairingManager
         Routes.Remove(route);
         return Task.CompletedTask;
     }
-    internal IReadOnlyList<PairedDevice> List() => FailRead ? throw new IOException() : Devices;
+    internal IReadOnlyList<PairedDevice> List(out bool peerStoreUnavailable)
+    {
+        peerStoreUnavailable = false;
+        return FailRead ? throw new IOException() : Devices;
+    }
     internal Task HostAsync(Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
         PairingEndpoint? endpoint, int port)
     {

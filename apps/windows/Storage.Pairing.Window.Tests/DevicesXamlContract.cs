@@ -25,13 +25,24 @@ internal static class DevicesXamlContract
             throw new Exception("Devices captions must distinguish inactive windows and defer to Windows in high contrast.");
         foreach (Match binding in Regex.Matches(view, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
             RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
-        foreach (var name in new[] { "DeviceStatus", "DevicesCommands", "DetailActions", "Details", "DetailCommands", "WorkflowBody", "WorkflowCommands" })
+        if (names.ContainsKey("DevicesCommands"))
+            throw new Exception("The retired Devices footer must not reserve a row for pairing commands.");
+        foreach (var name in new[] { "DeviceStatus", "DetailActions", "Details", "DetailCommands", "WorkflowBody", "WorkflowCommands" })
             RequireType(name, "StackPanel");
         if (!view.Contains("new MenuFlyout()", StringComparison.Ordinal) ||
             !view.Contains("button.Flyout = flyout", StringComparison.Ordinal) ||
             !view.Contains("DefaultButton = ContentDialogButton.Close", StringComparison.Ordinal) ||
             !view.Contains("confirming.ShowAsync() == ContentDialogResult.Primary", StringComparison.Ordinal))
             throw new Exception("Delete must use native overflow and require Primary, with Cancel as the default.");
+
+        var promptStart = view.IndexOf("public async Task<bool> ConfirmPeerAsync", StringComparison.Ordinal);
+        var promptEnd = view.IndexOf("public IPairingText Label(", StringComparison.Ordinal);
+        if (promptStart < 0 || promptEnd <= promptStart) throw new Exception("Missing native peer confirmation.");
+        var prompt = view[promptStart..promptEnd];
+        foreach (var required in new[] { "new ContentDialog", "challenge.PeerName", "challenge.Code",
+                     "DefaultButton = ContentDialogButton.Close", "confirming.ShowAsync() == ContentDialogResult.Primary",
+                     "ReferenceEquals(dialog, confirming)", "confirming.Hide()" })
+            if (!prompt.Contains(required, StringComparison.Ordinal)) throw new Exception("Missing peer confirmation guard: " + required);
 
         void RequireType(string name, string type)
         {

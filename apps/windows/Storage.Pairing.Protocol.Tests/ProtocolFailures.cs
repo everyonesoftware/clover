@@ -1,6 +1,9 @@
+using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Storage.Service.Pairing;
 
@@ -34,6 +37,14 @@ internal sealed class ProtocolFailures(X509Certificate2 hostIdentity, X509Certif
         Console.WriteLine("PASS wrong nonce commitment rejected before prompting");
         await tests.InterruptedSaveAsync();
         Console.WriteLine("PASS reciprocal save interruption reports local-only trust");
+        await tests.MalformedInboundKeepsOfferOpenAsync();
+        Console.WriteLine("PASS malformed inbound peer does not close Add Device or retain admission");
+        await tests.CancelSessionAfterSaveAsync();
+        Console.WriteLine("PASS cancelling Add Device after saving but before acknowledgment reports uncertainty");
+        await tests.InitiatorEndpointLossAfterAckAsync(peerEnrollment: true);
+        await tests.InitiatorEndpointLossAfterAckAsync(peerEnrollment: false);
+        await tests.InitiatorEndpointLossAfterAckAsync(peerEnrollment: true, new CryptographicException("Protected identity unavailable."));
+        Console.WriteLine("PASS peer initiator's endpoint loss at save reports uncertainty without changing legacy save errors");
     }
 
     private async Task DeclineAsync(bool hostDeclines)
@@ -190,6 +201,138 @@ internal sealed class ProtocolFailures(X509Certificate2 hostIdentity, X509Certif
         Check(local is not null, "Host must have completed its own write before reporting partial trust");
     }
 
+    private async Task MalformedInboundKeepsOfferOpenAsync()
+    {
+        using var clock = Deadline();
+        var (endpoint, port) = SessionAddress();
+        int prompts = 0;
+        PairingPeer? saved = null;
+        var session = RunReceiver(endpoint, port, (_, _) => { prompts++; return Task.FromResult(true); },
+            peer => saved = peer, clock.Token);
+
+        using (var invalid = await ConnectToSessionAsync(endpoint, port, clock.Token))
+        using (var tls = new SslStream(invalid.GetStream()))
+        {
+            var options = ClientOptions(joinIdentity);
+            options.ApplicationProtocols = [new("storage-peer-pairing/1")];
+            await tls.AuthenticateAsClientAsync(options, clock.Token);
+            Check(tls.IsEncrypted && tls.IsMutuallyAuthenticated, "Expected mutual TLS before testing frame rejection");
+            await ReadFrameAsync(tls, 1, clock.Token);
+            await tls.WriteAsync(new byte[] { 2, 2, 2, 65 }, clock.Token); // Invalid JoinHello name length.
+            Check(await tls.ReadAsync(new byte[1], clock.Token) == 0, "Malformed request did not close its socket");
+        }
+
+        if (session.IsCompleted) await session;
+        Check(prompts == 0 && saved is null, "Malformed inbound peer reached approval or saved trust");
+        using var valid = await ConnectToSessionAsync(endpoint, port, clock.Token);
+        await PairingProtocol.RequestPeerAsync(valid, joinIdentity, "Valid peer", Fingerprint(hostIdentity),
+            Accept, _ => { }, clock.Token);
+        await session.WaitAsync(clock.Token);
+        Check(prompts == 1 && saved == new PairingPeer("Valid peer", Fingerprint(joinIdentity)),
+            "The same Add Device offer must admit and save the next valid peer");
+    }
+
+    private async Task CancelSessionAfterSaveAsync()
+    {
+        using var clock = Deadline();
+        using var operation = CancellationTokenSource.CreateLinkedTokenSource(clock.Token);
+        var (endpoint, port) = SessionAddress();
+        PairingPeer? saved = null;
+        var session = RunReceiver(endpoint, port, Accept, peer => saved = peer, operation.Token);
+        var beforeFinalAck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim();
+        using var client = await ConnectToSessionAsync(endpoint, port, clock.Token);
+        var requesting = PairingProtocol.RequestPeerAsync(client, joinIdentity, "Initiator", Fingerprint(hostIdentity),
+            Accept, _ =>
+            {
+                // The receiver has acknowledged its save, but can't receive JoinSaved while this callback is held.
+                beforeFinalAck.SetResult();
+                release.Wait(clock.Token);
+                throw new IOException("Fixture did not save");
+            }, clock.Token);
+
+        try
+        {
+            await beforeFinalAck.Task.WaitAsync(clock.Token);
+            operation.Cancel();
+            await RejectAsync<PairingUncertainException>(session, clock.Token, "Local trust was saved");
+            Check(saved == new PairingPeer("Initiator", Fingerprint(joinIdentity)), "The receiver must have saved the initiator");
+        }
+        finally
+        {
+            release.Set();
+            await RejectAsync<PairingUncertainException>(requesting, clock.Token, "could not save");
+        }
+        using var reopened = PairingDiscovery.ListenManual(endpoint, port);
+    }
+
+    private async Task InitiatorEndpointLossAfterAckAsync(bool peerEnrollment, Exception? failure = null)
+    {
+        using var clock = Deadline();
+        var (host, join) = await connect(clock.Token);
+        using var h = host;
+        using var j = join;
+        bool receiverSaved = false;
+        var lost = failure ?? new PairingEndpointException("The selected adapter or address is no longer available.");
+        void CheckIngress()
+        {
+            Check(receiverSaved, "Initiator save must only run after the receiver's save acknowledgment");
+            throw lost;
+        }
+
+        var receiver = peerEnrollment
+            ? PairingProtocol.ReceivePeerAsync(host, hostIdentity, "Receiver", Accept, _ => receiverSaved = true, clock.Token)
+            : Host(host, clock.Token, Accept, _ => receiverSaved = true);
+        var initiator = peerEnrollment
+            ? PairingProtocol.RequestPeerAsync(join, joinIdentity, "Initiator", Fingerprint(hostIdentity), Accept, _ => CheckIngress(), clock.Token)
+            : Join(join, clock.Token, Accept, _ => CheckIngress());
+
+        try
+        {
+            var observed = peerEnrollment
+                ? (await RejectAsync<PairingUncertainException>(initiator, clock.Token, "could not save")).InnerException
+                : await RejectAsync<PairingEndpointException>(initiator, clock.Token);
+            Check(ReferenceEquals(observed, lost), "Expected the original save-boundary endpoint error");
+        }
+        finally
+        {
+            join.Dispose();
+            await RejectAsync<PairingUncertainException>(receiver, clock.Token, "Local trust was saved");
+        }
+    }
+
+    private Task RunReceiver(PairingEndpoint endpoint, int port,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairingPeer> save, CancellationToken ct) =>
+        PeerPairingSession.RunAsync(hostIdentity, "Receiver", new HashSet<string>(), [endpoint], _ => [endpoint],
+            (_, _) => { }, async token => { await Task.Delay(Timeout.InfiniteTimeSpan, token); throw new InvalidOperationException(); },
+            confirm, (peer, _) => save(peer), ct, port,
+            advertise: (_, _, _, token) => Task.Delay(Timeout.InfiniteTimeSpan, token),
+            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]));
+
+    private static (PairingEndpoint Endpoint, int Port) SessionAddress()
+    {
+        var iface = NetworkInterface.GetAllNetworkInterfaces().Single(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            .GetIPProperties().GetIPv4Properties().Index;
+        PairingEndpoint endpoint = new(PairingMode.Lan, "receiver", "Receiver", new(IPAddress.Parse("127.0.0.21"), 24, iface));
+        using var listener = new TcpListener(endpoint.Scope.Address, 0);
+        listener.Start();
+        return (endpoint, ((IPEndPoint)listener.LocalEndpoint).Port);
+    }
+
+    private static async Task<TcpClient> ConnectToSessionAsync(PairingEndpoint endpoint, int port, CancellationToken ct)
+    {
+        var client = new TcpClient(new IPEndPoint(IPAddress.Loopback, 0));
+        try
+        {
+            await client.ConnectAsync(endpoint.Scope.Address, port, ct);
+            return client;
+        }
+        catch { client.Dispose(); throw; }
+    }
+
+    private static string Fingerprint(X509Certificate2 identity) =>
+        identity.GetCertHashString(System.Security.Cryptography.HashAlgorithmName.SHA256);
+
     private Task Host(TcpClient client, CancellationToken ct,
         Func<PairingChallenge, CancellationToken, Task<bool>>? confirm = null, Action<PairedDevice>? save = null) =>
         PairingProtocol.HostAsync(client, hostIdentity, "Host machine", network, confirm ?? UnexpectedPrompt, save ?? UnexpectedSave, ct);
@@ -218,12 +361,12 @@ internal sealed class ProtocolFailures(X509Certificate2 hostIdentity, X509Certif
         await stream.ReadExactlyAsync(new byte[header[1]], ct);
     }
 
-    private static async Task RejectAsync<T>(Task task, CancellationToken deadline, string? message = null) where T : Exception
+    private static async Task<T> RejectAsync<T>(Task task, CancellationToken deadline, string? message = null) where T : Exception
     {
         try { await task.WaitAsync(deadline); }
         catch (T ex) when (!deadline.IsCancellationRequested && (message is null || ex.Message.Contains(message, StringComparison.Ordinal)))
         {
-            return;
+            return ex;
         }
         throw new InvalidOperationException($"Expected pairing failure {typeof(T).Name}");
     }

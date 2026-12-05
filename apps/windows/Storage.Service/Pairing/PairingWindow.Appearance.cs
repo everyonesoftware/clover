@@ -131,7 +131,8 @@ internal sealed partial class PairingWindow
             peers?.ResetPeerList();
             var actions = C<StackPanel>("PairActions").Children;
             while (actions.Count > 1) actions.RemoveAt(actions.Count - 1);
-            foreach (string name in new[] { "DeviceStatus", "DevicesCommands", "WorkflowBody", "WorkflowCommands" })
+            C<Grid>("AddPeerColumns").Visibility = Visibility.Collapsed;
+            foreach (string name in new[] { "DeviceStatus", "WorkflowBody", "WorkflowCommands", "PairingDetails", "OtherDevices" })
                 C<StackPanel>(name).Children.Clear();
         }
 
@@ -149,7 +150,7 @@ internal sealed partial class PairingWindow
 
         public IPairingControl PairAction(Action action)
         {
-            var button = IconButton("Pair a device", "\uE710");
+            var button = IconButton("Add Device", "\uE710");
             button.Click += (_, _) => action();
             C<StackPanel>("PairActions").Children.Add(button);
             return new ViewControl(button);
@@ -203,11 +204,51 @@ internal sealed partial class PairingWindow
             finally { if (ReferenceEquals(dialog, confirming)) dialog = null; }
         }
 
+        public async Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct)
+        {
+            if (ct.IsCancellationRequested || root?.XamlRoot is not { } current || dialog is not null) return false;
+            var content = new StackPanel { Spacing = 12 };
+            content.Children.Add(new TextBlock { Text = challenge.PeerName, TextWrapping = TextWrapping.Wrap });
+            content.Children.Add(new TextBlock { Text = challenge.Code, FontFamily = new FontFamily("Consolas"), FontSize = 38 });
+            content.Children.Add(new TextBlock
+            {
+                Text = "Only approve if this code matches the code on the other device. Both devices must approve.",
+                TextWrapping = TextWrapping.Wrap
+            });
+            var confirming = new ContentDialog
+            {
+                XamlRoot = current,
+                RequestedTheme = root.RequestedTheme,
+                Title = "Do these codes match?",
+                Content = content,
+                CloseButtonText = "Cancel",
+                PrimaryButtonText = "Codes match",
+                DefaultButton = ContentDialogButton.Close
+            };
+            var dispatcher = root.DispatcherQueue;
+            dialog = confirming;
+            using var registration = ct.Register(() => dispatcher.TryEnqueue(() =>
+            {
+                if (ReferenceEquals(dialog, confirming)) confirming.Hide();
+            }));
+            try
+            {
+                return await confirming.ShowAsync() == ContentDialogResult.Primary &&
+                    ReferenceEquals(dialog, confirming) && !ct.IsCancellationRequested;
+            }
+            finally { if (ReferenceEquals(dialog, confirming)) dialog = null; }
+        }
+
         public IPairingText Label(string text, PairingArea area, PairingTextStyle style)
         {
             if (area == PairingArea.Detail && style == PairingTextStyle.Heading)
                 return new ViewText(C<TextBlock>("PeerTitle"), text);
             var label = new TextBlock { TextWrapping = TextWrapping.Wrap, Style = ServiceStyle("ServiceLabel") };
+            if (style == PairingTextStyle.Heading)
+            {
+                label.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
+                AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level2);
+            }
             if (style == PairingTextStyle.Code)
             {
                 label.FontFamily = new FontFamily("Consolas");
@@ -248,16 +289,22 @@ internal sealed partial class PairingWindow
             return new ViewInput(edit);
         }
 
-        private StackPanel Panel(PairingArea area) => C<StackPanel>(area switch
+        private StackPanel Panel(PairingArea area)
         {
-            PairingArea.Body => "WorkflowBody",
-            PairingArea.Commands => "WorkflowCommands",
-            PairingArea.Detail => "Details",
-            PairingArea.DetailCommands => "DetailCommands",
-            PairingArea.DeviceStatus => "DeviceStatus",
-            PairingArea.DeviceCommands => "DevicesCommands",
-            _ => throw new ArgumentOutOfRangeException(nameof(area))
-        });
+            if (area is PairingArea.PairingDetails or PairingArea.OtherDevices)
+                C<Grid>("AddPeerColumns").Visibility = Visibility.Visible;
+            return C<StackPanel>(area switch
+            {
+                PairingArea.Body => "WorkflowBody",
+                PairingArea.Commands => "WorkflowCommands",
+                PairingArea.Detail => "Details",
+                PairingArea.DetailCommands => "DetailCommands",
+                PairingArea.DeviceStatus => "DeviceStatus",
+                PairingArea.PairingDetails => "PairingDetails",
+                PairingArea.OtherDevices => "OtherDevices",
+                _ => throw new ArgumentOutOfRangeException(nameof(area))
+            });
+        }
 
         public void ShowQr(BitMatrix? modules)
         {

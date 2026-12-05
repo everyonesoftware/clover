@@ -11,13 +11,30 @@ internal sealed class TestPairingView : IPairingView
     private bool menuOpen;
     internal Confirmation? Pending { get; private set; }
     internal BitMatrix? Qr { get; private set; }
+    internal PeerConfirmation? PeerPrompt { get; private set; }
+    internal sealed record PeerConfirmation(string PeerName, string Code)
+    {
+        internal TaskCompletionSource<bool> Decision { get; } = new();
+    }
+    public Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct)
+    {
+        if (PeerPrompt is not null) throw new Exception("A second pairing dialog was opened.");
+        PeerPrompt = new(challenge.PeerName, challenge.Code);
+        return PeerPrompt.Decision.Task.WaitAsync(ct);
+    }
+    internal void ResolvePeer(bool approve)
+    {
+        var pending = PeerPrompt ?? throw new Exception("No pairing dialog to resolve.");
+        PeerPrompt = null;
+        pending.Decision.SetResult(approve);
+    }
     internal bool IsOpen { get; private set; }
     public IPairingList Peers { get; private set; } = null!;
 
     public void ShowDevices()
     {
         Reset();
-        Peers = List(PeersName, 0, PairingArea.DeviceCommands);
+        Peers = List(PeersName, 0);
     }
 
     public void ShowWorkflow(string title, string help)
@@ -41,13 +58,14 @@ internal sealed class TestPairingView : IPairingView
         focused = null;
         menuOpen = false;
         Pending = null; // The old dialog result can still be injected by the test.
+        PeerPrompt = null;
         controls.Clear();
         inputs.Clear();
         Qr = null;
         IsOpen = true;
     }
 
-    public IPairingControl PairAction(Action action) => Button("Pair a device", action, PairingArea.DeviceCommands);
+    public IPairingControl PairAction(Action action) => Button("Add Device", action);
     public IPairingControl DeviceActions(Action delete)
     {
         Button("Delete device", () => { menuOpen = false; delete(); }, PairingArea.DetailCommands).Visible = false;

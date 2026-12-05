@@ -1,6 +1,6 @@
 # Storage: proposed first-release architecture
 
-Status: architecture approved by Dan on November 17, 2026. Approval includes the recommended stack, initial Windows metadata coordinator limitation, and explicitly authorized offline pin reads with delayed remote revocation. Implementation is in progress; approval is not evidence of completed features. Sections retaining proposal wording below describe the original decision rationale.
+Status: Dan approved the stack and owner-authorized offline pin reads with delayed remote revocation. The subsequent peer-to-peer decision supersedes the initial Windows metadata coordinator. The decentralized protocol and replication described below are implementation targets, not shipped behavior.
 
 ## Scope and environment
 
@@ -64,7 +64,7 @@ Only create directories as real code or documentation arrives. No placeholder pl
 
 ## 4. Core entity relationships
 
-- `StorageNetwork`: stable network ID, owner principal, coordinator device, protocol version.
+- `StorageNetwork`: if needed, a stable authorization scope identifier, not the identity of a first device or a holder of authority. No coordinator or required central service.
 - `Device`: stable cryptographic identity, platform/capabilities, trust state. Connectivity is observed separately, not a claim a remote caller can assert.
 - `DataStore`: stable random ID and medium identity where available, associated with a device. A mount/path is a mutable service-private binding. A missing medium must not silently become a new empty store with the old identity.
 - `ApplicationIdentity` and `ApplicationGrant`: OS-bound app identity and independently mutable operation capabilities.
@@ -115,25 +115,22 @@ The service is bound while clients are active, persists durable jobs, and uses a
 
 ## 7. Pairing, communication and authority
 
-### Pairing
+### Pairing (target)
 
-The native enrollment slice uses [the service-private device pairing contract](../contracts/device-pairing.md) for LAN discovery, manual addressing and Android QR interoperability. Its device records do not implement the replication or authority roadmap below.
+The current [enrollment](../contracts/device-pairing.md) and [trusted connections](../contracts/device-connections.md) contracts describe the legacy implementation. The new protocol must preserve existing pins and saved routes without widening trust, changing a pinned identity, or treating old enrollment as data access.
 
-[Trusted device connections](../contracts/device-connections.md) define saved routes and a mutually authenticated connectivity check for an already paired coordinator. This is separate from initial enrollment and from the replication and authority roadmap.
-
-1. Windows service creates a short-lived single-use offer, shown by its trusted UI as a QR code.
-2. QR includes protocol/network identity, connection hints, a pinned service public-key fingerprint, expiry and a high-entropy bootstrap secret. Connection hints are not exposed in the application Storage API.
-3. Android service generates its own device key and connects to the pinned Windows endpoint.
-4. Both trusted UIs show device identity and a matching confirmation value. Windows explicitly approves the new device; possessing a photographed QR alone does not complete trust enrollment.
-5. Persist reciprocal trust records only after confirmation. Invalidate the offer, exchange capabilities, and switch to mutually authenticated device communication. Support cancellation, replay rejection and interrupted-pairing cleanup.
+1. On Windows and Android, **Add Device** starts discovery and makes the device available to receive a request while the screen stays open. Show local pairing addresses and port and a live list of other devices with their LAN and Tailscale discovery sources. Discovery never establishes trust.
+2. The device that requests pairing is the initiator; the other is the receiver. Resolve simultaneous requests to one attempt. Both Services display the same short code bound to the encrypted session and candidate identities, and both require explicit approval. Neither role survives pairing.
+3. Save peer identity pins only after both approvals. Close or expire offers and reject replays. If the final save cannot be confirmed on both peers, distinguish that outcome from both successful pairing and ordinary cancellation; do not replay it automatically.
+4. After enrollment, automatically verify available supported routes in both directions against the saved peer pins. Save only verified routes. Route failure does not imply trust failure. Pairing is not transitive and does not grant file or metadata access.
 
 Keys remain in service-owned platform-protected storage. Revoking a device removes its protocol access; deleting already exported plaintext is not promised. Discovery uses authenticated connection/heartbeat observations, LAN hints and explicit fallback connection hints. LAN multicast never establishes trust. No cross-NAT availability or cloud relay is promised for release one.
 
-### Metadata authority proposal
+### Decentralized metadata (target)
 
-One selected Windows device coordinates network metadata for release one. Both clients use the same API; service forwarding hides the coordinator from applications. The coordinator serializes accepted mutations, checks revisions, records an ordered outbox, and peers replay durable idempotent changes. No automatic coordinator promotion or consensus is claimed.
+There is no designated coordinator or global write sequence. Services exchange authenticated, authorized changes directly over verified peer routes. No particular device has to be online; remote bytes still require a reachable, authorized replica. A paired device key authenticates the peer but does not by itself establish an owner principal, application capability, or grant to an Item.
 
-With the coordinator unavailable, verified pinned content is intended to remain readable subject to the offline authorization decision below. New uploads may stage durably as pending operations, not appear as globally committed Items. Metadata edits and policy changes do not pretend to commit offline. Pending operations are reauthorized on replay and stale edits return conflicts. This is a proposed availability limitation requiring agreement before implementation.
+Peers can record authorized local edits durably without claiming other devices have seen or accepted them. The sync contract must distinguish retries, causal successors and concurrent edits, and converge regardless of delivery order. Merge independent edits, retain competing immutable file versions, and surface conflicts without using wall-clock order to discard a version. Authorize incoming changes rather than trusting a peer's assertion of authority. A stale or concurrent grant must not undo a revocation; any later regrant must be explicit, authorized and account for that revocation. Offline reads of verified pins remain subject to the decision below.
 
 ### Replication
 
@@ -148,16 +145,14 @@ A disconnected device cannot learn a revocation that happened elsewhere. Consequ
 - always read pinned content while disconnected;
 - immediately enforce a new remote AccessPolicy against every read everywhere.
 
-Do not disguise this as a cache implementation detail. Obtain approval for a defined offline-access model before implementing it. Options are strict online authorization (fails closed offline, compromising offline pin reads) or explicitly authorized offline reads with acknowledged revocation propagation delay. Do not introduce time-based pinning as a workaround. On connected services, policy updates invalidate authorization state and reads check current policy revisions, including historical versions. Transfer streams require defined revocation checkpoints; previously delivered bytes and external file exports cannot be recalled.
-
-The suggested product choice is owner-authorized offline pin reads with clearly disclosed delayed remote revocation, but this is a proposed amendment/clarification of the brief, not an accepted shortcut.
+The approved model is owner-authorized offline reads of verified pins with clearly disclosed delayed remote revocation. Apply a learned revocation to authorization state and check current policy on reads, including historical versions. Do not introduce time-based pinning as a workaround. Transfer streams require defined revocation checkpoints; previously delivered bytes and external file exports cannot be recalled.
 
 ## 9. Implementation roadmap and acceptance gates
 
-0. Approve stack, single-coordinator/offline-write limitation, and offline authorization semantics. Prove Windows C ABI and Android JNI repository integration. Pin tested tool/dependency versions, not floating latest versions.
+0. Prove Windows C ABI and Android JNI repository integration. Pin tested tool/dependency versions, not floating latest versions.
 1. Local Windows vertical slice: shared engine, migrations, identity, one Data Store, transactional import/versioning, secure local client, real WinUI drag/drop, browsing, preview and export. Verify actual GUI and restart persistence.
 2. Android local slice: dedicated service APK, authenticated Binder SDK, native Browser, file picker/import/export, collections and offline repository restart tests. Verify on an owned emulator and then a physical phone.
-3. Network slice: native QR pairing and confirmations, TLS peer identity, durable metadata propagation, verified bidirectional transfer, placements, interrupted-transfer retry. Demonstrate both directions using the GUIs.
+3. Network slice: unified native Add Device and confirmations, mutually authenticated peer routes, durable decentralized metadata propagation, verified bidirectional transfer, placements, and interrupted-transfer retry. Verify pairing in both directions on Windows and Android. Use three devices to demonstrate operation without a required hub, no implicit transitive trust, and reconnection after concurrent edits and revocation.
 4. Abstractions: full inspectors, properties/attributes, collections, structured Queries, independent AccessPolicies, replication/locality policies and Item/Collection/Query pinning.
 5. Hardening: denied-app tests; current/historical revocation tests under the approved model; concurrent revisions; corrupt/interrupted transfer and crash recovery; offline/online and service lifecycle tests; real Windows and phone demonstration. Settings include honest update checking states; no fake update feed.
 
@@ -175,4 +170,4 @@ Platform references retrieved during preparation:
 6. SQLite, Atomic Commit — `https://sqlite.org/atomiccommit.html`
 7. SQLite, Isolation — `https://sqlite.org/isolation.html`
 
-These support platform feasibility and constraints, not the product-specific design choices. WinUI selection is informed by [1]; explicit named-pipe security by [2]; AIDL transport and caller-derived identity by [3][4]; Android lifecycle limitations by [5]; database transaction isolation and recovery considerations by [6][7]. All architectural decisions remain proposals.
+These support platform feasibility and constraints, not implementation or runtime acceptance. WinUI selection is informed by [1]; explicit named-pipe security by [2]; Android lifecycle limitations by [5]; database transaction isolation and recovery considerations by [6][7].

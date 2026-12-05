@@ -15,13 +15,14 @@ internal interface IPairingView
     IPairingControl DeviceActions(Action delete);
     IPairingControl CloseDetails(Action action);
     Task<bool> ConfirmDeletionAsync(string peerName);
+    Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct);
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
     IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false);
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
     IPairingInput Edit(string name, int limit, string placeholder = "");
 }
 
-internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, DeviceCommands }
+internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, PairingDetails, OtherDevices }
 internal enum PairingTextStyle { Normal, Heading, Code }
 internal interface IPairingControl
 {

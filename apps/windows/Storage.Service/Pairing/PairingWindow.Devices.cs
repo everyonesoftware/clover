@@ -25,9 +25,7 @@ internal sealed partial class PairingWindowController
         list.Enabled = false;
         var status = view.Label(notice ?? "Loading paired devices…", PairingArea.DeviceStatus);
         var page = devicesPage = new DevicesPage(generation, status, list);
-        var join = Button("Join a network", ShowJoin, PairingArea.DeviceCommands, primary: true);
-        join.Visible = join.Enabled = false;
-        var refresh = Button("Refresh", () => ShowDevices(notice, page.Selected), PairingArea.DeviceCommands);
+
         list.SelectionChanged += () =>
         {
             if (!Current(page.Generation) || page.Confirming || attempt is not null) return;
@@ -37,16 +35,18 @@ internal sealed partial class PairingWindowController
         };
         RenderDevice(page, null);
         if (attempt is not null) status.Text = "Finishing the previous operation…";
-        refresh.Focus();
-        _ = LoadDevicesAsync(page, join, refresh, notice, select);
+        _ = LoadDevicesAsync(page, notice, select);
     }
 
-    private async Task LoadDevicesAsync(DevicesPage page, IPairingControl join, IPairingControl refresh,
-        string? notice, PairedDevice? select)
+    private async Task LoadDevicesAsync(DevicesPage page, string? notice, PairedDevice? select)
     {
         try
         {
-            var devices = await Task.Run(pairing.List).ConfigureAwait(false);
+            var (devices, peerStoreUnavailable) = await Task.Run(() =>
+            {
+                var listed = pairing.List(out bool unavailable);
+                return (listed, unavailable);
+            }).ConfigureAwait(false);
             post(() =>
             {
                 if (!Current(page.Generation)) return;
@@ -55,13 +55,17 @@ internal sealed partial class PairingWindowController
                 if (attempt is not null) return;
                 bool hasPeers = devices.Count > 0;
                 page.List.Enabled = hasPeers;
-                join.Visible = join.Enabled = !hasPeers;
-                var pair = devices.Any(d => d.IsCoordinator) ? null : view.PairAction(OnCurrentPage(ShowPairingChoices));
-                page.Status.Text = notice ?? (!hasPeers ? "No paired devices yet." : "");
+                var legacyDevices = devices.Where(d => !IsCoordinatorFree(d)).ToArray();
+                var pair = view.PairAction(OnCurrentPage(() => ShowAddPeers(
+                    canHostLegacy: !legacyDevices.Any(d => d.IsCoordinator), canJoinLegacy: legacyDevices.Length == 0)));
+                const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
+                page.Status.Text = peerStoreUnavailable ? (notice is null ? peerStoreNotice : $"{notice}\r\n{peerStoreNotice}")
+                    : notice ?? (!hasPeers ? "No paired devices yet." : "");
                 if (select is not null)
                     for (int index = 0; index < devices.Count; index++)
                         if (SameDevice(devices[index], select)) { page.List.SelectedIndex = index; break; }
-                if (refresh.HasFocus) (hasPeers ? page.List : pair ?? refresh).Focus();
+                if (hasPeers) page.List.Focus();
+                else pair.Focus();
             });
         }
         catch
@@ -70,13 +74,16 @@ internal sealed partial class PairingWindowController
             {
                 if (Current(page.Generation) && attempt is null)
                     page.Status.Text = pairingUncertain ? $"Couldn't read paired devices.\r\n{UncertainNotice}"
-                        : "Couldn't read the paired devices. Refresh to try again.";
+                        : "Couldn't read the paired devices. Reopen Devices to try again.";
             });
         }
     }
 
     private static bool SameDevice(PairedDevice first, PairedDevice second) =>
         first.Fingerprint == second.Fingerprint && first.NetworkId == second.NetworkId && first.IsCoordinator == second.IsCoordinator;
+
+    private static bool IsCoordinatorFree(PairedDevice peer) => peer.NetworkId == Guid.Empty &&
+        peer.Fingerprint.Length == 64 && peer.Fingerprint.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
 
     private bool CurrentDetail(DevicesPage page, PairedDevice peer, int version) =>
         Current(page.Generation) && ReferenceEquals(devicesPage, page) && page.DetailVersion == version &&
@@ -108,7 +115,9 @@ internal sealed partial class PairingWindowController
             page.List.SelectedIndex = -1;
             page.List.Focus();
         });
-        ShowDeviceRoutes(page, peer, version);
+        if (IsCoordinatorFree(peer))
+            view.Label("Route verification isn't available yet for devices paired through Add Device.", PairingArea.Detail);
+        else ShowDeviceRoutes(page, peer, version);
     }
 
     private async Task ConfirmDeviceDeletionAsync(DevicesPage page, PairedDevice peer, int version, IPairingControl more)

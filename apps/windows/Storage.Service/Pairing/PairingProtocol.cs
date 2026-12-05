@@ -10,6 +10,7 @@ using System.Text;
 namespace Storage.Service.Pairing;
 
 internal sealed record PairingChallenge(string PeerName, string Code);
+internal sealed record PairingPeer(string Name, string Fingerprint);
 internal sealed record PairedDevice(string Name, string Fingerprint, Guid NetworkId, bool IsCoordinator);
 internal sealed class PairingUncertainException(string message, Exception cause) : IOException(message, cause);
 internal delegate Task PairingRouteExchange(Stream stream, bool host, PairedDevice peer, CancellationToken ct);
@@ -22,6 +23,7 @@ internal static class PairingProtocol
     private static readonly SslApplicationProtocol QrProtocol = new("storage-pairing-qr/1");
     private static readonly SslApplicationProtocol ProtocolV2 = new("storage-pairing/2");
     private static readonly SslApplicationProtocol QrProtocolV2 = new("storage-pairing-qr/2");
+    private static readonly SslApplicationProtocol PeerProtocol = new("storage-peer-pairing/1");
     private static readonly UTF8Encoding Utf8 = new(false, true);
     private const int DigestBytes = 32;
     private const int NetworkBytes = 16;
@@ -35,6 +37,59 @@ internal static class PairingProtocol
     }
 
     private sealed class PeerDeclinedException() : OperationCanceledException("Pairing was declined on the other device.");
+
+    internal static Task ReceivePeerAsync(TcpClient connection, X509Certificate2 identity, string localName,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairingPeer> save, CancellationToken ct,
+        Func<string, bool>? admit = null) =>
+        ExchangePeersAsync(connection, identity, localName, receiver: true, null, confirm, save, ct, admit);
+
+    internal static Task RequestPeerAsync(TcpClient connection, X509Certificate2 identity, string localName,
+        string expectedFingerprint, Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairingPeer> save,
+        CancellationToken ct)
+    {
+        if (expectedFingerprint is not { Length: 64 } ||
+            expectedFingerprint.Any(c => c is not (>= '0' and <= '9' or >= 'A' and <= 'F')))
+            throw new ArgumentException("Expected a canonical SHA-256 certificate fingerprint.", nameof(expectedFingerprint));
+        return ExchangePeersAsync(connection, identity, localName, receiver: false, expectedFingerprint, confirm, save, ct);
+    }
+
+    private static async Task ExchangePeersAsync(TcpClient connection, X509Certificate2 identity, string localName,
+        bool receiver, string? expectedFingerprint, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
+        Action<PairingPeer> save, CancellationToken ct, Func<string, bool>? admit = null)
+    {
+        ct.ThrowIfCancellationRequested();
+        var name = EncodeName(localName);
+        byte[] localHello = [(byte)name.Length, ..name];
+        if (!identity.HasPrivateKey) throw new AuthenticationException("Pairing requires a local device private key.");
+        using var tls = new SslStream(connection.GetStream(), leaveInnerStreamOpen: true);
+        await AuthenticateAsync(tls, identity, receiver, PeerProtocol, PeerProtocol, ct, expectedFingerprint).ConfigureAwait(false);
+        using var remote = tls.RemoteCertificate ?? throw new AuthenticationException("Missing peer certificate.");
+        var localDigest = identity.GetCertHash(HashAlgorithmName.SHA256);
+        var peerDigest = remote.GetCertHash(HashAlgorithmName.SHA256);
+        if (CryptographicOperations.FixedTimeEquals(localDigest, peerDigest))
+            throw new AuthenticationException("Cannot pair a device with itself.");
+        string fingerprint = Convert.ToHexString(peerDigest);
+        if (admit is not null && !admit(fingerprint)) throw new AuthenticationException("Pairing request was not admitted.");
+
+        byte[] remoteHello;
+        if (receiver)
+        {
+            await WriteAsync(tls, Frame.HostHello, localHello, ct).ConfigureAwait(false);
+            remoteHello = await ReadAsync(tls, Frame.JoinHello, 2, MaxNameBytes + 1, ct).ConfigureAwait(false);
+        }
+        else
+        {
+            remoteHello = await ReadAsync(tls, Frame.HostHello, 2, MaxNameBytes + 1, ct).ConfigureAwait(false);
+            await WriteAsync(tls, Frame.JoinHello, localHello, ct).ConfigureAwait(false);
+        }
+        string peerName = DecodeName(remoteHello);
+        var transcript = SHA256.HashData([.."storage-peer-pairing/1 transcript\0"u8,
+            ..(receiver ? localDigest : peerDigest), ..(receiver ? peerDigest : localDigest),
+            ..(receiver ? localHello : remoteHello), ..(receiver ? remoteHello : localHello)]);
+        string code = await CompareCodeAsync(tls, receiver, transcript, ct).ConfigureAwait(false);
+        await ApproveAsync(tls, receiver, new(peerName, code), confirm,
+            () => save(new(peerName, fingerprint)), ct, peerEnrollment: true).ConfigureAwait(false);
+    }
 
     internal static Task HostAsync(TcpClient connection, X509Certificate2 identity, string localName,
         Guid networkId, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
@@ -111,6 +166,28 @@ internal static class PairingProtocol
         var joinDigest = host ? peerDigest : localDigest;
         var transcript = SHA256.HashData([.."storage-pairing/1 transcript\0"u8, ..hostDigest, ..joinDigest,
             ..hostHello, ..joinHello]);
+        string code = await CompareCodeAsync(tls, host, transcript, ct).ConfigureAwait(false);
+        var peer = new PairedDevice(peerName, Convert.ToHexString(peerDigest), networkId, IsCoordinator: !host);
+        if (expectedCoordinator is not null && (peer.Fingerprint != expectedCoordinator.Fingerprint || peer.NetworkId != expectedCoordinator.NetworkId))
+            throw new IOException("This PC already belongs to a different Storage network.");
+        await ApproveAsync(tls, host, new PairingChallenge(peerName, code), confirm, () => save(peer), ct).ConfigureAwait(false);
+        if (tls.NegotiatedApplicationProtocol == v2)
+        {
+            // Failures in optional route setup cannot undo acknowledged trust saves.
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(AutomaticRouteSetup.Budget);
+            try
+            {
+                if (setupRoutes is null)
+                    await AutomaticRouteSetup.ExchangeAsync(tls, host, [], (_, _) => Task.CompletedTask, deadline.Token).ConfigureAwait(false);
+                else await setupRoutes(tls, host, peer, deadline.Token).ConfigureAwait(false);
+            }
+            catch (Exception error) when (AutomaticRouteSetup.IsRouteFailure(error)) { }
+        }
+    }
+
+    private static async Task<string> CompareCodeAsync(SslStream tls, bool host, byte[] transcript, CancellationToken ct)
+    {
         var localNonce = RandomNumberGenerator.GetBytes(DigestBytes);
         var commitment = Commit(host, transcript, localNonce);
         byte[] peerCommitment, peerNonce;
@@ -133,33 +210,17 @@ internal static class PairingProtocol
 
         var codeHash = SHA256.HashData([.."storage-pairing/1 code\0"u8, ..transcript,
             ..(host ? localNonce : peerNonce), ..(host ? peerNonce : localNonce)]);
-        var code = (BinaryPrimitives.ReadUInt64BigEndian(codeHash) % 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
-        var peer = new PairedDevice(peerName, Convert.ToHexString(peerDigest), networkId, IsCoordinator: !host);
-        if (expectedCoordinator is not null && (peer.Fingerprint != expectedCoordinator.Fingerprint || peer.NetworkId != expectedCoordinator.NetworkId))
-            throw new IOException("This PC already belongs to a different Storage network.");
-        await ApproveAsync(tls, host, new PairingChallenge(peerName, code), peer, confirm, save, ct).ConfigureAwait(false);
-        if (tls.NegotiatedApplicationProtocol == v2)
-        {
-            // Preserve the approval durability/uncertainty boundary: failures in this
-            // optional phase cannot turn acknowledged trust saves into failed pairing.
-            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            deadline.CancelAfter(AutomaticRouteSetup.Budget);
-            try
-            {
-                if (setupRoutes is null)
-                    await AutomaticRouteSetup.ExchangeAsync(tls, host, [], (_, _) => Task.CompletedTask, deadline.Token).ConfigureAwait(false);
-                else await setupRoutes(tls, host, peer, deadline.Token).ConfigureAwait(false);
-            }
-            catch (Exception error) when (AutomaticRouteSetup.IsRouteFailure(error)) { }
-        }
+        return (BinaryPrimitives.ReadUInt64BigEndian(codeHash) % 1_000_000).ToString("D6", CultureInfo.InvariantCulture);
     }
 
     private static async Task AuthenticateAsync(SslStream tls, X509Certificate2 identity, bool host,
-        SslApplicationProtocol v1, SslApplicationProtocol v2, CancellationToken ct)
+        SslApplicationProtocol v1, SslApplicationProtocol v2, CancellationToken ct, string? expectedFingerprint = null)
     {
         // TLS proves possession. There is no CA or DNS identity in pairing; only the
         // handshake leaf and the user's out-of-band code comparison can enroll trust.
-        static bool Candidate(object _, X509Certificate? cert, X509Chain? _chain, SslPolicyErrors _errors) => cert is not null;
+        bool Candidate(object _, X509Certificate? cert, X509Chain? _chain, SslPolicyErrors _errors) => cert is not null &&
+            (expectedFingerprint is null || cert.GetCertHashString(HashAlgorithmName.SHA256) == expectedFingerprint);
+        List<SslApplicationProtocol> protocols = v1 == v2 ? [v1] : [v2, v1];
         var chain = new X509ChainPolicy { DisableCertificateDownloads = true, RevocationMode = X509RevocationMode.NoCheck };
         if (host)
         {
@@ -170,7 +231,7 @@ internal static class PairingProtocol
                 RemoteCertificateValidationCallback = Candidate,
                 CertificateChainPolicy = chain,
                 EnabledSslProtocols = Versions,
-                ApplicationProtocols = [v2, v1],
+                ApplicationProtocols = protocols,
                 AllowTlsResume = false,
                 AllowRenegotiation = false,
             }, ct).ConfigureAwait(false);
@@ -185,7 +246,7 @@ internal static class PairingProtocol
                 RemoteCertificateValidationCallback = Candidate,
                 CertificateChainPolicy = chain,
                 EnabledSslProtocols = Versions,
-                ApplicationProtocols = [v2, v1],
+                ApplicationProtocols = protocols,
                 AllowTlsResume = false,
                 AllowRenegotiation = false,
             }, ct).ConfigureAwait(false);
@@ -197,8 +258,8 @@ internal static class PairingProtocol
             throw new AuthenticationException("TLS did not use the configured device identity.");
     }
 
-    private static async Task ApproveAsync(SslStream tls, bool host, PairingChallenge challenge, PairedDevice peer,
-        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairedDevice> save, CancellationToken ct)
+    private static async Task ApproveAsync(SslStream tls, bool host, PairingChallenge challenge,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action save, CancellationToken ct, bool peerEnrollment = false)
     {
         using var approval = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = approval.Token;
@@ -245,9 +306,10 @@ internal static class PairingProtocol
             try
             {
                 token.ThrowIfCancellationRequested();
-                save(peer);
+                save();
             }
-            catch (Exception ex) when (!host && ex is (IOException or UnauthorizedAccessException or OperationCanceledException))
+            catch (Exception ex) when (!host && (ex is IOException or UnauthorizedAccessException or OperationCanceledException ||
+                (peerEnrollment && ex is (PairingEndpointException or CryptographicException))))
             {
                 throw new PairingUncertainException("The host saved trust, but this PC could not save its paired device.", ex);
             }

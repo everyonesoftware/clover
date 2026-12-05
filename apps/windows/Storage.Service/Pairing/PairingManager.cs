@@ -13,8 +13,33 @@ internal sealed partial class PairingManager(string directory)
     private readonly PairingState state = new(directory, allowCreate => PairingIdentity.Open(directory, allowCreate));
     private int inProgress;
 
-    internal IReadOnlyList<PairedDevice> List() => state.List()
-        .Select(p => new PairedDevice(p.Name, p.Fingerprint, p.NetworkId, p.IsCoordinator)).ToArray();
+    internal IReadOnlyList<PairedDevice> List(out bool peerStoreUnavailable)
+    {
+        var legacy = state.List().Select(p => new PairedDevice(p.Name, p.Fingerprint, p.NetworkId, p.IsCoordinator)).ToArray();
+        try
+        {
+            var peers = state.ListPeerEnrollments();
+            peerStoreUnavailable = false;
+            return legacy.Concat(peers.Select(p => new PairedDevice(p.Name, p.Fingerprint, Guid.Empty, false))).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
+        {
+            peerStoreUnavailable = true;
+            return legacy;
+        }
+    }
+
+    internal Task AddPeersAsync(Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update,
+        Func<CancellationToken, Task<PeerCandidate>> select,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
+    {
+        using var identity = state.OpenIdentity(out var legacy);
+        var known = legacy.Select(p => p.Fingerprint).Concat(state.ListPeerEnrollments().Select(p => p.Fingerprint))
+            .ToHashSet(StringComparer.Ordinal);
+        await PeerPairingSession.RunAsync(identity, Environment.MachineName, known, PairingNetwork.Current(PairingMode.Lan),
+            CurrentSelected, update, select, confirm, (peer, session) => state.SavePeerEnrollment(peer, identity, session), token)
+            .ConfigureAwait(false);
+    }, ct);
 
     private TrustedRoutes Routes => new(directory, state, (route, selected, identity, peer, ct) =>
         TrustedRouteTransport.CheckAsync(route, selected, identity, peer, PairingNetwork.Current, ct));

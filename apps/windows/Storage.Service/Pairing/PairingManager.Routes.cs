@@ -10,14 +10,17 @@ internal sealed partial class PairingManager
     // Local information only; null means v2 route setup did not run.
     internal PairingRouteOutcome? LastRouteSetup { get; private set; }
 
-    internal PeerRoutes ListRoutes(PairedDevice peer) => Routes.ListForPeer(ToTrust(peer));
+    internal PeerRoutes ListRoutes(PairedDevice peer) => peer.NetworkId == Guid.Empty
+        ? new([], false)
+        : Routes.ListForPeer(ToTrust(peer));
 
     internal Task<ConnectionRoute> AddRouteAsync(PairedDevice peer, PairingEndpoint endpoint, string address, int port, CancellationToken ct) =>
         RunAsync(async token =>
         {
+            var trusted = ToTrust(peer);
             var parsed = PairingDiscovery.ParseManualAddress(address, port, endpoint.Mode);
             var route = new ConnectionRoute(endpoint.Mode, parsed.Host, parsed.Port);
-            var snapshot = state.WithPeer(ToTrust(peer), (active, current, generation) =>
+            var snapshot = state.WithPeer(trusted, (active, current, generation) =>
                 (Identity: new X509Certificate2(active), Peer: current, Generation: generation));
             using var identity = snapshot.Identity;
             await Routes.CheckAndSaveAsync(route, identity, snapshot.Peer, snapshot.Generation, token, endpoint).ConfigureAwait(false);
@@ -50,10 +53,10 @@ internal sealed partial class PairingManager
     internal Task<PairingRouteOutcome> RefreshRoutesAsync(PairedDevice peer, PairingEndpoint endpoint, string address,
         int port, CancellationToken ct) => RunAsync(async token =>
         {
+            var trusted = ToTrust(peer);
             var parsed = PairingDiscovery.ParseManualAddress(address, port, endpoint.Mode);
             if (parsed.Port == AutomaticRouteSetup.Port)
                 throw new PairingEndpointException("Use the peer's trusted listener port, not automatic check port 48555.");
-            var trusted = ToTrust(peer);
             var snapshot = state.WithPeer(trusted, (active, _, generation) => (new X509Certificate2(active), generation));
             using var identity = snapshot.Item1;
             if (!Routes.ListForPeer(trusted).CanAdd) throw new PairingEndpointException(TrustedRoutes.OlderPairingNotice);
@@ -93,7 +96,9 @@ internal sealed partial class PairingManager
         }
     }
 
-    private static TrustRecord ToTrust(PairedDevice peer) => new(peer.Name, peer.Fingerprint, peer.NetworkId, peer.IsCoordinator);
+    private static TrustRecord ToTrust(PairedDevice peer) => peer.NetworkId == Guid.Empty
+        ? throw new PairingEndpointException("Saved connections are not yet supported for this peer pairing.")
+        : new(peer.Name, peer.Fingerprint, peer.NetworkId, peer.IsCoordinator);
 
     private static IReadOnlyList<PairingEndpoint> ReceiveCandidates(IPAddress? enrollmentAddress)
     {

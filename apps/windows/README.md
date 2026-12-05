@@ -11,8 +11,14 @@
 
 ## Pair two Windows PCs
 
+On each PC, open **Storage Service → Devices → +**. Keep **Add Device** open on both PCs on the same LAN. Select the other PC, choose **Request pairing**, and confirm the matching six-digit code on both PCs. The pairing stores both device identities without assigning a coordinator. It does not verify or save connection routes yet.
+
+### Legacy compatibility
+
+Use **Devices → + → Compatibility options** when pairing with an older version or using Android QR. These options use the legacy protocol and are only offered where the existing network role permits them.
+
 1. On the host, open the Storage Service tray icon, choose **Devices → Add device**, then choose **Nearby LAN**, **Manual LAN**, or **Tailscale**. Leave the offer open.
-2. On the joiner, open **Devices → Join a network**. Use **Nearby LAN** to select the host from the scan, **Manual LAN** to enter its local hostname or IPv4 address, or **Tailscale** to enter its Tailscale IPv4 address. In manual modes, select this PC's matching adapter and use the host's TCP port (default **48553**). You can also type `host:port` or `storage://host[:port]`; if you enter the port twice, both entries must match. In Windows Tailscale mode, use the numeric address in those forms: Storage rejects hostnames (including MagicDNS) without a DNS lookup because Windows system DNS is not confined to the selected adapter.
+2. On the joiner, open **Devices → + → Connect to a device**. Use **Nearby LAN** to select the host from the scan, **Manual LAN** to enter its local hostname or IPv4 address, or **Tailscale** to enter its Tailscale IPv4 address. In manual modes, select this PC's matching adapter and use the host's TCP port (default **48553**). You can also type `host:port` or `storage://host[:port]`; if you enter the port twice, both entries must match. In Windows Tailscale mode, use the numeric address in those forms: Storage rejects hostnames (including MagicDNS) without a DNS lookup because Windows system DNS is not confined to the selected adapter.
 3. Compare the device names and six-digit codes on both screens. Confirm the match on the joining PC and choose **Approve device** on the hosting PC. If the codes differ, cancel and start again. The code is not a password or a typed invitation.
 
 LAN requires both devices on the same direct private or link-local IPv4 subnet. Legacy discovery uses UDP 48554 and always points to TCP 48553; custom-port offers are not advertised. Tailscale requires both devices to be connected to the tailnet and allowed to reach the selected TCP port; it does not use nearby discovery or fall back to LAN. Windows hosts a manual offer only on the selected IPv4 address and refuses it if another Windows interface permits weak-host receive. Storage does not add firewall rules or change network settings. If the connection drops at the end, check **Devices** on both PCs before retrying. Pairing saves device trust, not files, folder shares or ongoing online status.

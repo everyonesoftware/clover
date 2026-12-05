@@ -32,9 +32,13 @@ try
     Require(File.ReadAllText(Path.Combine(root, "peers.json")) == "not a state file", "must not replace broken state with new trust");
     Console.WriteLine("Pairing state: empty, persisted reload, idempotent retry, peer preservation, invalid update and corruption checks passed.");
     TestIdentityBinding(Path.Combine(root, "bound"));
+    PeerEnrollmentTests.Run(Path.Combine(root, "role-free"), identity);
+    await PeerEnrollmentTests.TestSeparatedTrustAsync(Path.Combine(root, "separate-trust"), identity);
+    PeerEnrollmentTests.TestRejectedUpdates(Path.Combine(root, "rejected-peer-updates"), identity);
     await PairingRemovalTests.RunAsync(Path.Combine(root, "removal"), identity);
     if (OperatingSystem.IsWindows())
     {
+        await PeerEnrollmentTests.TestRouteBoundaryAsync(Path.Combine(root, "manager"));
         string identityRoot = Path.Combine(root, "identity-profile");
         Reject(() => { using var _ = PairingIdentity.Open(identityRoot, allowCreate: false); });
         byte[] firstCertificate;
