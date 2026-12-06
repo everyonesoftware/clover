@@ -116,8 +116,25 @@ internal sealed partial class PairingWindowController
             page.List.Focus();
         });
         if (IsCoordinatorFree(peer))
-            view.Label("Route verification isn't available yet for devices paired through Add Device.", PairingArea.Detail);
+            _ = ShowVerifiedPeerRoutesAsync(page, peer, version);
         else ShowDeviceRoutes(page, peer, version);
+    }
+
+    private async Task ShowVerifiedPeerRoutesAsync(DevicesPage page, PairedDevice peer, int version)
+    {
+        var status = view.Label("Reading routes…", PairingArea.Detail);
+        PeerRoutes? saved = null;
+        try { saved = await Task.Run(() => pairing.ListRoutes(peer)).ConfigureAwait(false); }
+        catch { /* Never display another selection's routes as this peer's. */ }
+        post(() =>
+        {
+            if (!CurrentDetail(page, peer, version)) return;
+            status.Text = saved is null ? "Couldn't read routes for this device." :
+                saved.Routes.Count == 0 ? "No verified routes from this PC." : "Verified during pairing";
+            if (saved is null) return;
+            foreach (var route in saved.Routes.OrderBy(route => route.Mode))
+                view.Label($"{ModeLabel(route.Mode)} · {route.Host}:{route.Port}", PairingArea.Detail);
+        });
     }
 
     private async Task ConfirmDeviceDeletionAsync(DevicesPage page, PairedDevice peer, int version, IPairingControl more)

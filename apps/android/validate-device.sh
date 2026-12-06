@@ -3,11 +3,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 serial=${1:?Usage: bash validate-device.sh <task-owned-serial>}
-out="build/device-validation"
+out="${CLOVER_ANDROID_DEVICE_LOG_DIR:-build/device-validation}"
 mkdir -p "$out"
 adb -s "$serial" get-state
-for apk in service/build/outputs/apk/debug/service-debug.apk browser/build/outputs/apk/debug/browser-debug.apk denied/build/outputs/apk/debug/denied-debug.apk service/build/outputs/apk/androidTest/debug/service-debug-androidTest.apk browser/build/outputs/apk/androidTest/debug/browser-debug-androidTest.apk denied/build/outputs/apk/androidTest/debug/denied-debug-androidTest.apk; do
- adb -s "$serial" install -r "$apk"
+for module in service browser denied; do
+ apk_root="$module/build/outputs/apk"
+ if [[ -n ${CLOVER_ANDROID_BUILD_ROOT:-} ]]; then apk_root="$CLOVER_ANDROID_BUILD_ROOT/$module/outputs/apk"; fi
+ adb -s "$serial" install -r "$apk_root/debug/$module-debug.apk"
+ adb -s "$serial" install -r "$apk_root/androidTest/debug/$module-debug-androidTest.apk"
 done
 run_test() {
  local label=$1 package=$2 class=$3 expected=$4
@@ -52,7 +55,7 @@ fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 26
+run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 27
 run_test denied-caller com.everyonesoftware.clover.denied com.everyonesoftware.clover.denied.DeniedCallerTest 1
 adb -s "$serial" shell am force-stop com.everyonesoftware.clover.browser
 run_test cold-seed com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase seed

@@ -17,11 +17,15 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.time.Instant
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.Semaphore
 import java.util.concurrent.SynchronousQueue
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
@@ -43,9 +47,16 @@ internal class AndroidPairing(context: Context) {
 
     fun listDevices(): PairingDevices = peerTrust.devices(trust.read(::currentIdentity)?.peer) { currentIdentity().fingerprint }
 
-    fun routes(peer: PairingPeer): List<SavedConnection> =
-        if (peer.isRoleFree) emptyList() else connections.read(knownCoordinator(peer).first)
+    private fun currentPin() = currentIdentity().fingerprint
 
+    fun routes(peer: PairingPeer): List<SavedConnection> {
+        if (!peer.isRoleFree) return connections.read(knownCoordinator(peer).first)
+        val enrollment = peerTrust.enrollment(peer, ::currentPin)
+        if (enrollment.generation == null) return emptyList()
+        return peerTrust.withCurrent(enrollment, ::currentPin) { connections.readPeer(enrollment) }
+    }
+
+    @TargetApi(29)
     fun addPeers(update: (List<String>, List<PeerCandidate>) -> Unit, select: () -> PeerCandidate?,
         confirm: (PairingChallenge) -> Boolean, cancellation: PairingCancellation): Unit = withPairingAdmission {
         cancellation.check()
@@ -61,7 +72,254 @@ internal class AndroidPairing(context: Context) {
             } catch (e: SecurityException) {
                 throw IOException("Could not save peer trust.", e)
             }
-        }, cancellation)
+        }, cancellation) { control, enrollment -> peerRouteExchange(control, enrollment, identity) }
+    }
+
+    @TargetApi(29)
+    fun showPeerQr(display: (String?) -> Unit, confirm: (PairingChallenge) -> Boolean,
+        cancellation: PairingCancellation): Unit = withPairingAdmission {
+        val state = enrollmentSnapshot()
+        val identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
+        val pin = identity.fingerprint.hex()
+        val opened = mutableListOf<PeerQrListener>()
+        try {
+            vpn.binding()?.let { binding ->
+                PeerQrListener.open(PeerQrEndpoint(PairingMode.TAILSCALE, binding.local, PAIRING_PORT), binding.device,
+                    live = { vpn.binding() == binding }, watchPeer = { remote, lost ->
+                        val exact = vpn.ingress(remote)?.takeIf(binding::matches) ?: throw ConnectionUnavailable()
+                        vpn.monitorIngress(exact, remote, lost)
+                    }) { remote ->
+                    vpn.ingress(remote)?.takeIf(binding::matches)?.let { exact -> { vpn.ingress(remote) == exact } }
+                }?.let(opened::add)
+            }
+            for (binding in automaticLan.bindings()) {
+                cancellation.check()
+                if (opened.size == 8) break
+                PeerQrListener.open(PeerQrEndpoint(PairingMode.LAN, binding.local, PAIRING_PORT), binding.device,
+                    live = { binding in automaticLan.bindings() }) { remote ->
+                    automaticLan.select(remote)?.takeIf(binding::matches)?.let { exact -> { automaticLan.select(remote) == exact } }
+                }?.let(opened::add)
+            }
+            val end = SystemClock.elapsedRealtime() + PeerQr.OFFER_SECONDS * 1000
+            PeerQr.publish(pin, opened.filter { it.live() }.map { it.endpoint }, Instant.now().epochSecond).use { offer ->
+                receivePeerQr(offer, opened, end, identity, state.known, display, confirm, cancellation)
+            }
+        } finally { opened.forEach { it.close() } }
+    }
+
+    @TargetApi(29)
+    private fun receivePeerQr(offer: PeerQr, opened: List<PeerQrListener>, end: Long, identity: DeviceIdentity,
+        known: Set<String>, display: (String?) -> Unit, confirm: (PairingChallenge) -> Boolean,
+        cancellation: PairingCancellation) {
+        val advertised = opened.filter { it.endpoint in offer.endpoints }
+        val claim = PeerQrClaim(offer, { SystemClock.elapsedRealtime() < end },
+            advertisedScopesLive = { advertised.all { it.scopeIsLive() } })
+        val result = CompletableFuture<Unit>()
+        val workers = Executors.newFixedThreadPool(8) { work -> Thread(work, "clover-peer-qr-ingress").apply { isDaemon = true } }
+        runPeerQrWorkers(workers, result, stop = { opened.forEach { it.close() } }, hide = { display(null) }) {
+            cancellation.withChildren(advertised.size) { sessions ->
+                advertised.zip(sessions).forEach { (listener, parent) ->
+                    workers.execute {
+                        listener.serve { socket, live ->
+                            var won = false
+                            try {
+                                parent.withChild { session ->
+                                    try {
+                                        listener.watchPeer(socket.inetAddress) { session.networkLost(); listener.close() }.use {
+                                            val control = PeerLanRouteControl(true, socket.localAddress, socket.inetAddress) {
+                                                if (!live()) throw ConnectionUnavailable()
+                                            }
+                                            exchangeQr(socket, control, listener.endpoint.mode, identity, known, session,
+                                                PeerQrAuthentication.Receive { proof ->
+                                                    claim.claim(proof).also { won = it }
+                                                }, confirm)
+                                        }
+                                    } finally {
+                                        if (session.confirmedEnrollment) cancellation.markEnrollmentConfirmed()
+                                    }
+                                }
+                                if (won) result.complete(Unit)
+                            } catch (failure: Exception) {
+                                if (won) {
+                                    if (cancellation.confirmedEnrollment) result.complete(Unit)
+                                    else result.completeExceptionally(failure)
+                                }
+                            }
+                        }
+                    }
+                }
+                display(offer.encode())
+                var visible = true
+                while (!result.isDone) {
+                    opened.forEach { it.retireLostScope() }
+                    when (claim.refresh()) {
+                        PeerQrClaim.State.RETIRED -> throw PeerQr.invalid()
+                        PeerQrClaim.State.PROVEN -> if (visible) {
+                            display(null)
+                            visible = false
+                        }
+                        PeerQrClaim.State.OPEN -> Unit
+                    }
+                    cancellation.awaitUntil(result, 100)
+                }
+                cancellation.await(result)
+            }
+        }
+    }
+
+    @TargetApi(29)
+    fun scanPeerQr(offer: PeerQr, confirm: (PairingChallenge) -> Boolean,
+        cancellation: PairingCancellation): Unit = offer.use { withPairingAdmission {
+        val state = enrollmentSnapshot()
+        val identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
+        if (offer.pin in state.known || offer.pin == identity.fingerprint.hex()) throw PeerQr.invalid()
+        val ranked = offer.endpoints.filter { endpoint ->
+            endpoint.mode != PairingMode.TAILSCALE || vpn.ingress(endpoint.address) != null
+        }.sortedByDescending { endpoint ->
+            if (endpoint.mode == PairingMode.LAN) automaticLan.select(endpoint.address)?.prefix ?: -1 else -1
+        }
+        connectPeerQr(ranked, SystemClock::elapsedRealtime, checkCurrent = {
+            cancellation.check()
+            if (!offer.isCurrent(Instant.now().epochSecond)) throw PeerQr.invalid()
+        }) { endpoint, limit ->
+            cancellation.withChild { path ->
+                val verification = ConnectionVerification()
+                val prePin = AtomicBoolean(true)
+                val deadline = qrTimer.schedule({
+                    if (prePin.compareAndSet(true, false)) path.networkLost(ConnectionUnavailable())
+                }, limit, TimeUnit.MILLISECONDS)
+                Socket(Proxy.NO_PROXY).use { socket ->
+                    try {
+                        path.run(socket) {
+                            fun exchange(local: InetAddress, check: () -> Unit) {
+                                try {
+                                    socket.bind(InetSocketAddress(local, 0))
+                                    check()
+                                    socket.connect(InetSocketAddress(endpoint.address, endpoint.port), limit.toInt())
+                                } catch (_: SocketException) { throw ConnectionUnavailable() }
+                                catch (_: SocketTimeoutException) { throw ConnectionUnavailable() }
+                                check()
+                                path.withChild { session ->
+                                    val control = PeerLanRouteControl(false, local, endpoint.address, check)
+                                    try {
+                                        exchangeQr(socket, control, endpoint.mode, identity, state.known, session,
+                                            PeerQrAuthentication.Scan(offer) {
+                                                verification.sawCertificate()
+                                                prePin.set(false)
+                                                deadline.cancel(false)
+                                            }, confirm)
+                                    } catch (_: SSLException) { throw ConnectionRejected() }
+                                    if (session.confirmedEnrollment) cancellation.markEnrollmentConfirmed()
+                                }
+                            }
+                            when (endpoint.mode) {
+                                PairingMode.LAN -> automaticLan.bind(endpoint.address, socket, path, verification, ::exchange)
+                                PairingMode.TAILSCALE -> {
+                                    val exact = vpn.ingress(endpoint.address) ?: throw ConnectionUnavailable()
+                                    vpn.bindExact(exact, endpoint.address, socket, path, verification) { check ->
+                                        exchange(exact.local, check)
+                                    }
+                                }
+                            }
+                        }
+                    } catch (failure: ConnectionUnavailable) {
+                        cancellation.check()
+                        throw verification.interrupted()
+                    } finally {
+                        prePin.set(false)
+                        deadline.cancel(false)
+                    }
+                }
+            }
+        }
+    } }
+
+    @TargetApi(29)
+    private fun exchangeQr(socket: Socket, control: PeerLanRouteControl, mode: PairingMode, identity: DeviceIdentity,
+        known: Set<String>, session: PairingCancellation, authentication: PeerQrAuthentication,
+        confirm: (PairingChallenge) -> Boolean) {
+        lateinit var enrollment: PairingEnrollment
+        PeerExchange.run(socket, identity, deviceName(), control.receiver, (authentication as? PeerQrAuthentication.Scan)?.offer?.pin,
+            session, admit = { it !in known }, confirm = { control.checkScope(); confirm(it) }, save = { peer ->
+                control.checkScope()
+                val persisted = requireSessionIdentity(identity)
+                val legacy = trust.read { persisted }?.peer
+                enrollment = peerTrust.save(persisted.fingerprint, peer, legacy)
+            }, routes = { input, output, phase -> peerRouteExchange(control, enrollment, identity, mode, qr = true)(input, output, phase) },
+            qr = authentication, checkScope = control.checkScope)
+    }
+
+    @TargetApi(29)
+    private fun peerRouteExchange(control: PeerLanRouteControl, enrollment: PairingEnrollment,
+        identity: DeviceIdentity, enrollmentMode: PairingMode = PairingMode.LAN, qr: Boolean = false): PeerRouteExchange = { input, output, phase ->
+        fun current() = peerTrust.withCurrent(enrollment, ::currentPin) { phase.check() }
+        fun checkControl() { phase.check(); control.checkScope(); current() }
+        val lanHint = if (qr && enrollmentMode != PairingMode.LAN) automaticLan.bindings().firstOrNull()?.local else control.local
+        val peerLanHint = if (qr) {
+            checkControl()
+            exchangePeerLanHint(input, output, lanHint)
+        } else null
+        val hint = if (qr && enrollmentMode == PairingMode.TAILSCALE) control.local else vpn.localHint()
+        val verifiedScopes = ConcurrentHashMap<SavedConnection, () -> Boolean>()
+        val responder = TrustedConnection.Responder(identity.keyManager(serveChecks = true), identity.certificate, enrollment.peer)
+        val result = AutomaticRouteSetup.peer(input, output, phase, control.receiver, hint,
+            open = { peerHint ->
+                checkControl()
+                fun open(mode: PairingMode, remote: InetAddress, local: InetAddress) = openScopedListener(
+                    mode, remote, AutomaticRouteSetup.PORT, live = { runCatching { checkControl() }.isSuccess },
+                    exactLocal = local) { socket, withPath ->
+                    responder.respond(socket) { answer ->
+                        peerTrust.withCurrent(enrollment, ::currentPin) { phase.check(); withPath(answer) }
+                    }
+                }
+                val lanPeer = if (enrollmentMode == PairingMode.LAN) control.remote else peerLanHint
+                val tailPeer = if (qr && enrollmentMode == PairingMode.TAILSCALE) control.remote else peerHint
+                listOfNotNull(if (lanPeer != null && lanHint != null) open(PairingMode.LAN, lanPeer, lanHint) else null,
+                    if (tailPeer != null && hint != null) open(PairingMode.TAILSCALE, tailPeer, hint) else null)
+            }, probe = { route, child ->
+                try {
+                    current()
+                    verifiedScopes[route] = probePeerRoute(enrollment.peer, identity, route, child)
+                    current()
+                } catch (error: ConnectionRejected) { throw error }
+                catch (_: IOException) { throw ConnectionUnavailable() }
+                catch (_: SecurityException) { throw ConnectionUnavailable() }
+            }, checkControl = ::checkControl)
+        val live = result.verified.filter { verifiedScopes[it]?.invoke() == true }
+        if (live.isNotEmpty()) peerTrust.withCurrent(enrollment, ::currentPin) {
+            connections.savePeer(enrollment, phase, live) {
+                checkControl()
+                if (live.any { verifiedScopes[it]?.invoke() != true }) throw ConnectionUnavailable()
+            }
+        }
+    }
+
+    @TargetApi(29)
+    private fun probePeerRoute(peer: PairingPeer, identity: DeviceIdentity, route: SavedConnection,
+        cancellation: PairingCancellation): () -> Boolean {
+        val target = route.target()
+        val remote = target.address ?: throw ConnectionUnavailable()
+        val local: InetAddress
+        val isLive: () -> Boolean
+        val exactVpn = if (route.mode == PairingMode.TAILSCALE) vpn.ingress(remote) ?: throw ConnectionUnavailable() else null
+        when (route.mode) {
+            PairingMode.LAN -> {
+                val scope = automaticLan.select(remote) ?: throw ConnectionUnavailable()
+                local = scope.local
+                isLive = { automaticLan.select(remote) == scope }
+            }
+            PairingMode.TAILSCALE -> {
+                val scope = checkNotNull(exactVpn)
+                local = scope.local
+                isLive = { vpn.ingress(remote) == scope }
+            }
+        }
+        connectTrusted(target, cancellation, TrustedConnection.ROUTE_DEADLINE_MS, automatic = true, exactVpn = exactVpn) { socket, _, _, verification ->
+            if (socket.localAddress != local || !isLive()) throw ConnectionUnavailable()
+            TrustedConnection.authenticate(socket, identity.keyManager(), identity.certificate, peer, cancellation, verification)
+        }
+        if (!isLive()) throw ConnectionUnavailable()
+        return isLive
     }
 
     fun addConnection(peer: PairingPeer, target: PairingTarget, cancellation: PairingCancellation): SavedConnection =
@@ -83,7 +341,8 @@ internal class AndroidPairing(context: Context) {
 
     fun removePairing(peer: PairingPeer) {
         if (peer.isRoleFree) {
-            peerTrust.remove({ currentIdentity().fingerprint }, peer.fingerprint)
+            val removed = peerTrust.remove(::currentPin, peer.fingerprint)
+            try { connections.retirePeer(removed) } catch (_: SecurityException) { }
             return
         }
         val (stored, _) = knownCoordinator(peer)
@@ -206,15 +465,16 @@ internal class AndroidPairing(context: Context) {
 
     @TargetApi(29)
     private fun openScopedListener(mode: PairingMode, remote: InetAddress, port: Int, live: () -> Boolean,
-        control: Boolean = false, respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
+        control: Boolean = false, exactLocal: InetAddress? = null,
+        respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
         return when (mode) {
             PairingMode.LAN -> {
-                val scope = automaticLan.select(remote) ?: return null
+                val scope = automaticLan.select(remote)?.takeIf { exactLocal == null || it.local == exactLocal } ?: return null
                 ScopedRouteListener.open(mode, scope.local, scope.device, remote, port,
                     live = { live() && automaticLan.select(remote) == scope }, control = control, respond = respond)
             }
             PairingMode.TAILSCALE -> {
-                val scope = vpn.ingress(remote) ?: return null
+                val scope = vpn.ingress(remote)?.takeIf { exactLocal == null || it.local == exactLocal } ?: return null
                 ScopedRouteListener.open(mode, scope.local, scope.device, remote, port,
                     live = { live() && vpn.ingress(remote) == scope }, control = control,
                     monitor = { lost -> vpn.monitorIngress(scope, remote, lost) }, respond = respond)
@@ -247,6 +507,7 @@ internal class AndroidPairing(context: Context) {
 
     @TargetApi(29)
     private fun <T> connectTrusted(target: PairingTarget, cancellation: PairingCancellation, timeout: Long, automatic: Boolean,
+        exactVpn: PairingVpn.Ingress? = null,
         operation: (Socket, InetAddress, () -> Unit, ConnectionVerification) -> T): T {
         val verification = ConnectionVerification()
         return Socket(Proxy.NO_PROXY).use { socket ->
@@ -271,7 +532,15 @@ internal class AndroidPairing(context: Context) {
                 if (automatic && target.mode == PairingMode.LAN) {
                     val remote = target.address ?: resolveLan(target, cancellation, checking = true).first
                     automaticLan.bind(remote, socket, cancellation, verification) { local, check -> exchange(remote, local, check) }
-                } else scoped(socket, target, cancellation, verification, ::exchange)
+                } else withTrustedPairingPath(legacy = { scoped(socket, target, cancellation, verification, ::exchange) },
+                    exact = exactVpn?.let { selected ->
+                        {
+                            val remote = checkNotNull(target.address)
+                            vpn.bindExact(selected, remote, socket, cancellation, verification) { check ->
+                                exchange(remote, selected.local, check)
+                            }
+                        }
+                    })
             }
         }
     }
@@ -477,6 +746,8 @@ internal class AndroidPairing(context: Context) {
     private companion object {
         const val REOPEN_MS = 60_000L
         val admission = Semaphore(1)
+        val qrTimer = ScheduledThreadPoolExecutor(1) { work -> Thread(work, "clover-peer-qr-deadline").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
         // A system resolver may not respond to interrupt. Bound abandoned LAN lookups;
         // numeric Tailscale fallback never queues here.
         val resolver = ThreadPoolExecutor(0, 1, 20, TimeUnit.SECONDS, SynchronousQueue()) {
@@ -484,6 +755,8 @@ internal class AndroidPairing(context: Context) {
         }
     }
 }
+
+internal fun <T> withTrustedPairingPath(legacy: () -> T, exact: (() -> T)?): T = (exact ?: legacy)()
 
 internal data class PairingOutcome(val peer: PairingPeer, val automaticallySaved: List<SavedConnection>?,
     val automaticNegotiated: Boolean = false, val automaticCompleted: Boolean = false,

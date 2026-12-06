@@ -164,7 +164,7 @@ internal static class PeerEnrollmentTests
         var peer = new PairingPeer("Same display name", new string('D', 64));
         var legacy = new TrustRecord(peer.Name, new string('E', 64), PairingState.HostedNetworkId(identity), false);
         var generation = state.Save(legacy, identity) ?? throw new InvalidOperationException("Missing hosted route generation.");
-        state.SavePeerEnrollment(peer, identity, default);
+        var originalPeerGeneration = state.SavePeerEnrollment(peer, identity, default);
         var route = new ConnectionRoute(PairingMode.Lan, "192.168.1.10", 48555);
         var routes = new TrustedRoutes(root, state, (_, _, _, _, _) => Task.CompletedTask);
         routes.PublishVerified([route], identity, legacy, generation, default);
@@ -180,6 +180,15 @@ internal static class PeerEnrollmentTests
             "The legacy device must retain its existing routes.");
         var noRoutes = manager.ListRoutes(newDevice);
         Require(noRoutes.Routes.Count == 0 && !noRoutes.CanAdd, "A role-free peer must offer no legacy routes.");
+        var tail = new ConnectionRoute(PairingMode.Tailscale, "100.70.1.10", 48555);
+        Reject(() => state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route], default,
+            () => throw new IOException("Lost scope before publication")));
+        Require(manager.ListRoutes(newDevice).Routes.Count == 0, "A scope failure must leave role-free routes empty.");
+        state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route, tail], default, () => { });
+        Require(new PairingManager(root).ListRoutes(newDevice) is { CanAdd: false } roleFree &&
+            roleFree.Routes.ToHashSet().SetEquals([route, tail]), "Reopening must show verified role-free routes without legacy actions.");
+        string peerRoutePath = Directory.EnumerateFiles(root, "role-free-routes-*.json").Single();
+        byte[] oldPeerRoutes = File.ReadAllBytes(peerRoutePath);
         await RouteUnavailable(() => manager.AddRouteAsync(newDevice, null!, route.Host, route.Port, default));
         await RouteUnavailable(() => manager.TestRoutesAsync(newDevice, default));
         await RouteUnavailable(() => manager.RemoveRouteAsync(newDevice, route, default));
@@ -192,6 +201,11 @@ internal static class PeerEnrollmentTests
             "The legacy device with the same name must remain listed.");
         Require(File.ReadAllBytes(legacyPath).SequenceEqual(legacyBefore) && File.ReadAllBytes(routePath).SequenceEqual(routeBefore),
             "Role-free route operations and removal must not modify legacy trust or route bytes.");
+        var newPeerGeneration = state.SavePeerEnrollment(peer, identity, default);
+        Require(originalPeerGeneration != newPeerGeneration, "Re-enrolling the same pin must allocate a fresh generation.");
+        File.WriteAllBytes(peerRoutePath, oldPeerRoutes);
+        Reject(() => state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route], default, () => { }));
+        Require(manager.ListRoutes(newDevice).Routes.Count == 0, "Neither stale publication nor restored route bytes may cross enrollment generations.");
         File.WriteAllText(Path.Combine(root, "peer-enrollments.json"), "{");
         Require(manager.List(out unavailable).SequenceEqual([oldDevice]) && unavailable,
             "An unreadable peer store must be reported without hiding valid legacy devices.");

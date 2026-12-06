@@ -13,14 +13,23 @@ Console.WriteLine("PASS reciprocal trust after matching codes and both approvals
 await EqualPeers(hostIdentity, joinIdentity, true);
 await EqualPeers(joinIdentity, hostIdentity, true);
 await EqualPeers(hostIdentity, joinIdentity, false);
+await PostPairingExchange(true, true);
+await PostPairingExchange(true, false);
+await PostPairingExchange(false, true);
+await PostPairingExchange(true, true, malformedHint: true);
+await PeerCheckWire();
+await ScopedPeerCheck();
+await PeerRoutePublicationTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
 await SelectedIdentityMismatch();
 Console.WriteLine("PASS peer enrollment has reciprocal pins regardless of who initiates, and rejects a different TLS identity before prompting");
 await PeerCrossRuntimeTests.RunIfConfiguredAsync(hostIdentity);
 await AddDeviceSession(false);
 await AddDeviceSession(true);
-Console.WriteLine("PASS Add Device LAN sessions use real coordinator-free TLS with one click or simultaneous clicks");
+await AddDeviceSession(false, cancelRoutes: true);
+Console.WriteLine("PASS Add Device sessions reach role-free Done for one or simultaneous clicks; post-save cancellation preserves trust");
 await ProtocolFailures.RunAsync(hostIdentity, joinIdentity, network, Connect);
 await QrPairingTests.RunAsync(hostIdentity, joinIdentity, network, Connect);
+await PeerQrTests.RunAsync(hostIdentity, joinIdentity, Connect);
 await AutomaticRouteTests.RunAsync(hostIdentity, joinIdentity, Connect);
 await TrustedConnectionTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
 await TrustedRouteTests.RunAsync(hostIdentity, joinIdentity);
@@ -101,6 +110,126 @@ async Task EqualPeers(X509Certificate2 receiverIdentity, X509Certificate2 initia
     }
 }
 
+async Task PostPairingExchange(bool receiverSupports, bool initiatorSupports, bool malformedHint = false)
+{
+    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var (receiver, initiator) = await Connect(ct.Token);
+    using (receiver)
+    using (initiator)
+    {
+        int saved = 0, done = 0;
+        Task<bool> Confirm(PairingChallenge _, CancellationToken token) => Task.FromResult(true);
+        void Save(PairingPeer _) => Interlocked.Increment(ref saved);
+        async Task Exchange(Stream stream, bool host, PairingPeer peer, CancellationToken token)
+        {
+            Check(Volatile.Read(ref saved) == 2, "Routes must run after both trust saves");
+            Check(((System.Net.Security.SslStream)stream).NegotiatedApplicationProtocol == new System.Net.Security.SslApplicationProtocol("storage-peer-pairing/2"), "Routes need the dedicated peer v2 ALPN");
+            if (host)
+            {
+                Check(await AutomaticRouteSetup.ExchangePeerHintsAsync(stream, IPAddress.Parse("100.71.2.3"), token) == null,
+                    "An all-zero peer hint must represent unavailable Tailscale");
+            }
+            else
+            {
+                await stream.WriteAsync(new byte[] { malformedHint ? (byte)0x44 : (byte)0x48, 0, 0, 0, 0 }, token);
+                var hint = new byte[5];
+                await stream.ReadExactlyAsync(hint, token);
+                Check(hint.SequenceEqual(new byte[] { 0x48, 100, 71, 2, 3 }), "The hint must be five exact bytes before Ready");
+                if (malformedHint) return;
+            }
+            await AutomaticRouteSetup.ExchangeAsync(stream, host, [], (_, _) => Task.CompletedTask, token);
+            Interlocked.Increment(ref done);
+        }
+        await Task.WhenAll(
+            PairingProtocol.ReceivePeerAsync(receiver, hostIdentity, "Receiver", Confirm, Save, ct.Token,
+                setupRoutes: receiverSupports ? Exchange : null),
+            PairingProtocol.RequestPeerAsync(initiator, joinIdentity, "Initiator", Fingerprint(hostIdentity), Confirm, Save, ct.Token,
+                setupRoutes: initiatorSupports ? Exchange : null));
+        Check(saved == 2 && done == (receiverSupports && initiatorSupports && !malformedHint ? 2 : 0),
+            "Compatible peers must exchange Ready and Done; mixed peers must pair on the original TLS connection without extension frames");
+    }
+}
+
+async Task PeerCheckWire()
+{
+    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+    var (host, join) = await Connect(ct.Token);
+    byte[] check = [1, ..new byte[16]];
+    var protocol = new System.Net.Security.SslApplicationProtocol("storage-peer-connection/1");
+    using (host)
+    using (join)
+    using (var tls = new System.Net.Security.SslStream(join.GetStream()))
+    {
+        var reply = TrustedConnectionProtocol.ReplyPeerAsync(host, hostIdentity, pin => pin == Fingerprint(joinIdentity), ct.Token);
+        if (reply.IsCompleted) await reply;
+        await tls.AuthenticateAsClientAsync(new System.Net.Security.SslClientAuthenticationOptions
+        {
+            TargetHost = "fixture", ClientCertificates = [joinIdentity],
+            LocalCertificateSelectionCallback = (_, _, _, _, _) => joinIdentity,
+            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && cert.GetCertHashString(HashAlgorithmName.SHA256) == Fingerprint(hostIdentity),
+            ApplicationProtocols = [protocol],
+        }, ct.Token);
+        Check(tls.IsMutuallyAuthenticated && tls.NegotiatedApplicationProtocol == protocol, "Peer checks must use dedicated pinned mutual TLS");
+        await tls.WriteAsync(check, ct.Token);
+        var echo = new byte[17];
+        await tls.ReadExactlyAsync(echo, ct.Token);
+        await reply.WaitAsync(ct.Token);
+        Check(echo.SequenceEqual(check) && await tls.ReadAsync(new byte[1], ct.Token) == 0,
+            "The role-free responder must send the exact reserved frame then EOF");
+    }
+    var (receiver, requester) = await Connect(ct.Token);
+    using (receiver)
+    using (requester)
+    {
+        await Task.WhenAll(
+            TrustedConnectionProtocol.ReplyPeerAsync(receiver, hostIdentity, pin => pin == Fingerprint(joinIdentity), ct.Token),
+            TrustedConnectionProtocol.CheckPeerAsync(requester, joinIdentity, Fingerprint(hostIdentity), ct.Token));
+    }
+    Console.WriteLine("PASS role-free checks use dedicated ALPN and exact reserved echo followed by EOF");
+}
+
+async Task ScopedPeerCheck()
+{
+    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    var iface = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().Single(n =>
+        n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback).GetIPProperties().GetIPv4Properties().Index;
+    var local = IPAddress.Parse("127.0.0.31");
+    var allowed = IPAddress.Parse("127.0.0.32");
+    var otherSource = IPAddress.Parse("127.0.0.33");
+    PairingEndpoint endpoint = new(PairingMode.Lan, "fixture", "Scoped fixture", new(local, 24, iface));
+    bool isCurrent = true;
+    string pin = Fingerprint(joinIdentity);
+    await TrustedListener.RunPeerAutomaticAsync([endpoint], hostIdentity,
+        candidate => Volatile.Read(ref isCurrent) && candidate == pin, _ => [endpoint],
+        async (offered, token) =>
+        {
+            Check(offered.SequenceEqual([new(PairingMode.Lan, local.ToString(), AutomaticRouteSetup.Port)]),
+                "Only the real bound endpoint may be offered by the listener helper");
+            using (var rejected = await ConnectFrom(otherSource, token))
+            {
+                var data = new byte[1];
+                Check(await rejected.GetStream().ReadAsync(data, token) == 0, "A different source must be dropped before TLS");
+            }
+            using (var accepted = await ConnectFrom(allowed, token))
+                await TrustedConnectionProtocol.CheckPeerAsync(accepted, joinIdentity, Fingerprint(hostIdentity), token);
+            Volatile.Write(ref isCurrent, false);
+            using (var revoked = await ConnectFrom(allowed, token))
+            {
+                try
+                {
+                    await TrustedConnectionProtocol.CheckPeerAsync(revoked, joinIdentity, Fingerprint(hostIdentity), token);
+                    throw new InvalidOperationException("A retired enrollment completed the scoped check");
+                }
+                catch (Exception error) when (error is IOException or AuthenticationException or InvalidDataException) { }
+            }
+        }, ct.Token, new Dictionary<PairingMode, IPAddress> { [PairingMode.Lan] = allowed });
+    using var rebound = PairingDiscovery.ListenManual(endpoint, AutomaticRouteSetup.Port);
+    Console.WriteLine("PASS temporary peer check scopes the exact source, rejects revoked trust, and releases TCP 48555");
+
+    Task<TcpClient> ConnectFrom(IPAddress source, CancellationToken ct) => PairingDiscovery.ConnectAsync(local.ToString(),
+        () => [new(source, 24, iface)], AutomaticRouteSetup.Port, TimeSpan.FromSeconds(2), ct, PairingMode.Lan);
+}
+
 static async Task ExpectDecline(Task attempt)
 {
     try { await attempt; throw new Exception("A declined attempt must not succeed"); }
@@ -131,9 +260,10 @@ async Task SelectedIdentityMismatch()
     }
 }
 
-async Task AddDeviceSession(bool bothClick)
+async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+    using var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
     var iface = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().Single(n =>
         n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback).GetIPProperties().GetIPv4Properties().Index;
     PairingEndpoint a = new(PairingMode.Lan, "a", "A", new(IPAddress.Parse("127.0.0.21"), 24, iface));
@@ -151,9 +281,15 @@ async Task AddDeviceSession(bool bothClick)
     var promptB = new TaskCompletionSource<PairingChallenge>(TaskCreationOptions.RunContinuationsAsynchronously);
     var approve = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
     PairingPeer? savedA = null, savedB = null;
+    int completedRoutes = 0;
+    int routesStarted = 0;
+    var routeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var root = Path.Combine(Path.GetTempPath(), "clover-peer-session-" + Guid.NewGuid().ToString("N"));
     Task Run(PairingEndpoint local, PairingEndpoint remote, X509Certificate2 localIdentity, X509Certificate2 remoteIdentity,
         TaskCompletionSource<PeerCandidate> found, TaskCompletionSource<PairingChallenge> prompt, bool click, Action<PairingPeer> save)
-        => PeerPairingSession.RunAsync(localIdentity, local.Name, new HashSet<string>(), [local], _ => [local],
+    {
+        var state = new PairingState(Path.Combine(root, local.AdapterId), _ => new X509Certificate2(localIdentity));
+        return PeerPairingSession.RunAsync(localIdentity, local.Name, new HashSet<string>(), [local], _ => [local],
             (addresses, candidates) =>
             {
                 Check(addresses.SequenceEqual([local.Scope.Address]), "Only the bound pairing address should be shown");
@@ -164,9 +300,24 @@ async Task AddDeviceSession(bool bothClick)
                 await start.Task.WaitAsync(ct);
                 return await found.Task.WaitAsync(ct);
             }, (challenge, ct) => { prompt.SetResult(challenge); return approve.Task.WaitAsync(ct); },
-            (peer, _) => save(peer), deadline.Token, port,
+            (peer, ct) => { save(peer); return state.SavePeerEnrollment(peer, localIdentity, ct); }, cancel.Token, port,
             advertise: (_, _, _, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct),
-            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([new(remote.Name, remote.Scope.Address, Fingerprint(remoteIdentity))]));
+            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([new(remote.Name, remote.Scope.Address, Fingerprint(remoteIdentity))]),
+            setupRoutes: async (socket, endpoint, stream, receiver, peer, generation, requireScope, ct) =>
+            {
+                Check(endpoint == local && peer.Fingerprint == Fingerprint(remoteIdentity) &&
+                    ((IPEndPoint)socket.Client.RemoteEndPoint!).Address.Equals(remote.Scope.Address), "Route callback must receive the admitted peer and exact control endpoints");
+                if (cancelRoutes)
+                {
+                    if (Interlocked.Increment(ref routesStarted) == 2) routeGate.SetResult();
+                    await Task.Delay(Timeout.InfiniteTimeSpan, ct);
+                }
+                await AutomaticRouteSetup.RunPeerAsync(((IPEndPoint)socket.Client.RemoteEndPoint!).Address,
+                    endpoint, stream, receiver, localIdentity, peer,
+                    generation, state, _ => [], _ => [local], requireScope, ct, tailRoute: null,
+                    report: outcome => { if (outcome.Completed) Interlocked.Increment(ref completedRoutes); });
+            });
+    }
 
     var runA = Run(a, b, hostIdentity, joinIdentity, foundA, promptA, true, peer => savedA = peer);
     var runB = Run(b, a, joinIdentity, hostIdentity, foundB, promptB, bothClick, peer => savedB = peer);
@@ -180,9 +331,19 @@ async Task AddDeviceSession(bool bothClick)
         "Both Add Device sessions must present one matching challenge");
     Check(savedA is null && savedB is null, "No session state may commit before approvals");
     approve.SetResult(true);
+    if (cancelRoutes)
+    {
+        await routeGate.Task.WaitAsync(deadline.Token);
+        await cancel.CancelAsync();
+    }
     await running.WaitAsync(deadline.Token);
+    Check(new PairingState(Path.Combine(root, a.AdapterId), _ => new X509Certificate2(hostIdentity)).ListPeerEnrollments().SequenceEqual([savedA!]) &&
+        new PairingState(Path.Combine(root, b.AdapterId), _ => new X509Certificate2(joinIdentity)).ListPeerEnrollments().SequenceEqual([savedB!]),
+        "Both peer trust records must reopen after route completion or cancellation");
+    Directory.Delete(root, recursive: true);
     Check(savedA == new PairingPeer("B", Fingerprint(joinIdentity)) && savedB == new PairingPeer("A", Fingerprint(hostIdentity)),
         "Add Device must save reciprocal, role-free trust");
+    Check(completedRoutes == (cancelRoutes ? 0 : 2), "Both Add Device sessions must await Done unless the post-pairing phase is canceled");
     using var againA = PairingDiscovery.ListenManual(a, port);
     using var againB = PairingDiscovery.ListenManual(b, port);
 }

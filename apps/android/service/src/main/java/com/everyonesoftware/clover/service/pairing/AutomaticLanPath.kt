@@ -34,6 +34,28 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
     data class Scope(val network: Network, val device: String, val index: Int, val local: InetAddress, val prefix: Int,
         val routes: Set<RouteInfo>)
 
+    data class Binding(val network: Network, val device: String, val index: Int, val local: InetAddress, val prefix: Int) {
+        fun matches(scope: Scope?) = scope != null && scope.network == network && scope.device == device &&
+            scope.index == index && scope.local == local && scope.prefix == prefix
+    }
+
+    @Suppress("DEPRECATION")
+    @RequiresApi(29)
+    fun bindings(): List<Binding> = connectivity.allNetworks.flatMap { network ->
+        if (connectivity.getNetworkCapabilities(network)?.eligible() != true) return@flatMap emptyList()
+        val link = connectivity.getLinkProperties(network) ?: return@flatMap emptyList()
+        val device = link.interfaceName ?: return@flatMap emptyList()
+        val index = Os.if_nametoindex(device).takeIf { it > 0 } ?: return@flatMap emptyList()
+        link.linkAddresses.mapNotNull { address ->
+            val local = address.address
+            val prefix = address.prefixLength
+            if (prefix !in PairingLan.minimumPrefix(local)..31 || link.routes.none {
+                    it.`interface` == device && !it.hasGateway() && it.destination.prefixLength == prefix &&
+                        it.destination.contains(local) && (Build.VERSION.SDK_INT < 33 || it.type == RouteInfo.RTN_UNICAST)
+                }) null else Binding(network, device, index, local, prefix)
+        }
+    }.groupBy { it.local }.values.mapNotNull { it.singleOrNull() }.sortedBy { it.local.hostAddress }
+
     @Suppress("DEPRECATION") // API 29: a non-default Wi-Fi/Ethernet network may be selected.
     @RequiresApi(29)
     fun select(remote: InetAddress): Scope? = try {

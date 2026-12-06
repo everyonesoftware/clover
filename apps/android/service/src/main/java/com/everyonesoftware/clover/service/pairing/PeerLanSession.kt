@@ -31,6 +31,8 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 internal data class PeerCandidate(val name: String, val fingerprint: String, val address: InetAddress)
+internal data class PeerLanRouteControl(val receiver: Boolean, val local: InetAddress, val remote: InetAddress,
+    val checkScope: () -> Unit)
 
 /** Owns discovery and pairing sockets for exactly one foreground Add Device session. */
 internal object PeerLanSession {
@@ -46,15 +48,17 @@ internal object PeerLanSession {
 
     fun run(context: Context, identity: DeviceIdentity, known: Set<String>,
         update: (List<String>, List<PeerCandidate>) -> Unit, select: () -> PeerCandidate?,
-        confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> Unit, cancellation: PairingCancellation) {
+        confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> PairingEnrollment, cancellation: PairingCancellation,
+        routes: (PeerLanRouteControl, PairingEnrollment) -> PeerRouteExchange) {
         if (Build.VERSION.SDK_INT < 29) throw IOException("LAN pairing requires Android 10 or later.")
-        runLan(context, identity, known, update, select, confirm, save, cancellation)
+        runLan(context, identity, known, update, select, confirm, save, cancellation, routes)
     }
 
     @RequiresApi(29)
     private fun runLan(context: Context, identity: DeviceIdentity, known: Set<String>,
         update: (List<String>, List<PeerCandidate>) -> Unit, select: () -> PeerCandidate?,
-        confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> Unit, cancellation: PairingCancellation) {
+        confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> PairingEnrollment, cancellation: PairingCancellation,
+        routes: (PeerLanRouteControl, PairingEnrollment) -> PeerRouteExchange) {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
         val path = AutomaticLanPath(connectivity, PairingVpn(connectivity))
         val name = PeerLanPackets.displayName(listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" "))
@@ -86,6 +90,16 @@ internal object PeerLanSession {
                 } == true
             fun ensure(endpoint: Endpoint, peer: InetAddress) {
                 if (!inScope(endpoint, peer)) throw IOException("The LAN pairing address changed or is no longer available.")
+            }
+            fun exchange(connection: Socket, endpoint: Endpoint, receiver: Boolean, expected: String?,
+                session: PairingCancellation, admit: (String) -> Boolean, prompted: () -> Unit = {}) {
+                val remote = connection.inetAddress
+                lateinit var enrollment: PairingEnrollment
+                val control = PeerLanRouteControl(receiver, endpoint.address, remote) { ensure(endpoint, remote) }
+                PeerExchange.run(connection, identity, name, receiver, expected, session, admit,
+                    confirm = { challenge -> control.checkScope(); prompted(); confirm(challenge) },
+                    save = { peer -> control.checkScope(); enrollment = save(peer) },
+                    routes = { input, output, phase -> routes(control, enrollment)(input, output, phase) })
             }
             fun report(error: Throwable) {
                 if (error is PairingUncertain) uncertainty.compareAndSet(null, error)
@@ -151,19 +165,15 @@ internal object PeerLanSession {
                                 socket.use { connection ->
                                     try {
                                         parent.withChild { session ->
-                                            PeerExchange.run(connection, identity, name, receiver = true, expectedFingerprint = null,
-                                                cancellation = session, admit = { remote ->
+                                            exchange(connection, endpoint, receiver = true, expected = null,
+                                                session = session, admit = { remote ->
                                                     synchronized(gate) {
                                                         val pending = requested
                                                         if (receiving || remote in known || (pending != null &&
                                                                 (pending.fingerprint != remote || pin < remote))) false
                                                         else { receiving = true; admitted = true; true }
                                                     }
-                                                }, confirm = { challenge ->
-                                                    ensure(endpoint, connection.inetAddress)
-                                                    shown = true
-                                                    confirm(challenge)
-                                                }, save = { peer -> ensure(endpoint, connection.inetAddress); save(peer) })
+                                                }, prompted = { shown = true })
                                         }
                                         success()
                                     } catch (error: PairingUncertain) { report(error) }
@@ -210,10 +220,8 @@ internal object PeerLanSession {
                                         socket.connect(InetSocketAddress(choice.address, PORT), 4000)
                                         ensure(endpoint, choice.address)
                                         outbound.withChild { session ->
-                                            PeerExchange.run(socket, identity, name, receiver = false, expectedFingerprint = choice.fingerprint,
-                                                cancellation = session, admit = { true }, confirm = {
-                                                    ensure(endpoint, choice.address); confirm(it)
-                                                }, save = { ensure(endpoint, choice.address); save(it) })
+                                            exchange(socket, endpoint, receiver = false, expected = choice.fingerprint,
+                                                session = session, admit = { true })
                                         }
                                     }
                                 }

@@ -14,8 +14,36 @@ import java.net.InetAddress
 import java.net.Socket
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 internal class PairingVpnUnavailable(message: String, cause: IOException? = null) : IOException(message, cause)
+
+internal fun awaitInitialVpnPath(initial: CompletableFuture<Boolean>, timeoutMs: Long): Boolean =
+    try { initial.get(timeoutMs, TimeUnit.MILLISECONDS) }
+    catch (_: TimeoutException) { throw PairingVpn.unavailable() }
+
+internal fun <Scope : Any, T> withMonitoredVpnPath(selected: Scope, socket: Socket, cancellation: PairingCancellation,
+    verification: ConnectionVerification, readScope: () -> Scope?, monitor: (() -> Unit) -> AutoCloseable,
+    bind: (Scope, Socket) -> Unit, exchange: (() -> Unit) -> T): T {
+    fun checkPath() {
+        cancellation.check()
+        if (readScope() != selected) throw verification.interrupted()
+    }
+    checkPath()
+    try {
+        monitor { cancellation.networkLost(verification.interrupted()) }.use {
+            checkPath()
+            try { bind(selected, socket) }
+            catch (_: IOException) { cancellation.check(); throw verification.interrupted() }
+            catch (_: SecurityException) { cancellation.check(); throw verification.interrupted() }
+            checkPath()
+            return exchange(::checkPath)
+        }
+    } catch (_: PairingVpnUnavailable) {
+        cancellation.check()
+        throw verification.interrupted()
+    }
+}
 
 /** Scope pairing to the caller's active VPN with a tailnet source address and an installed TUN route.
  * Android redacts the owner UID of another app's VPN; this is route validation, not app attestation.
@@ -40,6 +68,35 @@ internal class PairingVpn(private val connectivity: ConnectivityManager) {
 
     data class Ingress(val network: Network, val device: String, val index: Int, val local: InetAddress,
         val routes: Set<RouteInfo>)
+
+    data class Binding(val network: Network, val device: String, val index: Int, val local: InetAddress) {
+        fun matches(scope: Ingress?) = scope != null && scope.network == network && scope.device == device &&
+            scope.index == index && scope.local == local
+    }
+
+    @RequiresApi(29)
+    fun binding(): Binding? = runCatching {
+        val network = activeNetwork() ?: return null
+        val link = requireLink(network)
+        val device = link.interfaceName ?: return null
+        val source = link.tailnetSources().singleOrNull(PairingTailnet::isDeviceAddress) ?: return null
+        val index = Os.if_nametoindex(device).takeIf { it > 0 } ?: return null
+        if (link.routes.none { it.`interface` == device && !it.hasGateway() && it.destination.prefixLength >= 10 &&
+                PairingTailnet.isDeviceAddress(it.destination.address) && it.destination.address != source &&
+                (Build.VERSION.SDK_INT < 33 || it.type == RouteInfo.RTN_UNICAST) } &&
+            link.routes.none { it.`interface` == device && !it.hasGateway() && it.destination.prefixLength == 10 &&
+                it.destination.contains(source) && (Build.VERSION.SDK_INT < 33 || it.type == RouteInfo.RTN_UNICAST) }) return null
+        Binding(network, device, index, source).takeIf { activeNetwork() == network }
+    }.getOrNull()
+
+    @RequiresApi(29)
+    fun localHint(): InetAddress? = runCatching {
+        val network = activeNetwork() ?: return null
+        val link = requireLink(network)
+        val device = link.interfaceName ?: return null
+        val source = link.tailnetSources().singleOrNull(PairingTailnet::isDeviceAddress) ?: return null
+        source.takeIf { Os.if_nametoindex(device) > 0 && activeNetwork() == network }
+    }.getOrNull()
 
     @RequiresApi(29)
     fun ingress(peer: InetAddress): Ingress? = runCatching {
@@ -86,13 +143,19 @@ internal class PairingVpn(private val connectivity: ConnectivityManager) {
         connectivity.registerDefaultNetworkCallback(callback)
         val subscription = AutoCloseable { connectivity.unregisterNetworkCallback(callback) }
         try {
-            if (!initial.get(1, TimeUnit.SECONDS) || ingress(peer) != selected) throw unavailable()
+            if (!awaitInitialVpnPath(initial, 1_000) || ingress(peer) != selected) throw unavailable()
             return subscription
         } catch (failure: Exception) {
             runCatching { subscription.close() }
             throw failure
         }
     }
+
+    @RequiresApi(29)
+    fun <T> bindExact(selected: Ingress, peer: InetAddress, socket: Socket, cancellation: PairingCancellation,
+        verification: ConnectionVerification, exchange: (() -> Unit) -> T): T =
+        withMonitoredVpnPath(selected, socket, cancellation, verification, { ingress(peer) },
+            { lost -> monitorIngress(selected, peer, lost) }, { scope, raw -> scope.network.bindSocket(raw) }, exchange)
 
     fun <T> bind(network: Network, peer: InetAddress, local: InetAddress, socket: Socket,
         cancellation: PairingCancellation, verification: ConnectionVerification?, connection: (checkRoute: () -> Unit) -> T): T {

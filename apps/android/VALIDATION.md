@@ -1,5 +1,11 @@
 # Android validation evidence
 
+## Role-free LAN/Tailscale QR
+
+- Behavioral RED: the mixed LAN/Tailscale invitation acceptance test rejected a valid invitation before the parser implementation. GREEN: 93 Service and 46 Browser JVM tests passed, including live loopback TLS proof, wrong pin, replay, ALPN isolation, LAN hint/Done ordering and real TCP refusal fallback. Service and Browser lint and native-containing debug APK assembly passed; both app IDs and the matching debug signer were verified.
+- The production C# and Kotlin JVM fixtures completed QR enrollment in both directions on Windows. They matched both approval codes, saved both identities, and completed LAN/Tailscale Hint/Ready/Done. This used public test keys and loopback, not AndroidKeyStore, camera or live Tailnet ingress.
+- The full `validate-device.sh` wrapper passed on owned API 29 `CloverPeerQrOwned` (`emulator-5584`): 73 successful method invocations across 16 groups, including 27 pairing methods and shared repository conformance. The QR window test decoded the rendered synthetic offer and checked the screenshot flag. A separate production scanner launch reached CameraX, but the emulator rejected camera open as disabled by policy. Physical camera scanning and pairing through a live Tailscale VPN remain unverified. No live offer screenshots were captured.
+
 ## Folder + engine product icons — November 19, 2026
 
 - Strict test-first source/resource gates: the Service canonical geometry test

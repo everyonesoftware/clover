@@ -14,7 +14,9 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     private sealed record SavedTrust(string LocalFingerprint, List<TrustRecord> Peers,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Guid? RouteGeneration = null,
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, Guid>? HostedRouteGenerations = null);
-    private sealed record SavedPeerEnrollments(string LocalFingerprint, List<PairingPeer> Peers);
+    private sealed record SavedPeerEnrollments(string LocalFingerprint, List<PairingPeer> Peers,
+        [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] Dictionary<string, Guid>? RouteGenerations = null);
+    private sealed record SavedPeerRoutes(string LocalFingerprint, string PeerFingerprint, Guid Generation, ConnectionRoute[] Routes);
     private const int MaxRecords = 64;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
     private static readonly JsonSerializerOptions PeerJson = new()
@@ -48,7 +50,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         }
     }
 
-    internal void SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct)
+    internal Guid SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct)
     {
         lock (gate)
         {
@@ -64,10 +66,69 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             var peers = saved?.Peers ?? [];
             peers.RemoveAll(p => p.Fingerprint == peer.Fingerprint);
             peers.Add(peer);
-            var updated = new SavedPeerEnrollments(fingerprint, peers);
+            var generations = saved?.RouteGenerations ?? new Dictionary<string, Guid>(StringComparer.Ordinal);
+            if (!generations.TryGetValue(peer.Fingerprint, out var generation))
+                generations.Add(peer.Fingerprint, generation = Guid.NewGuid());
+            var updated = new SavedPeerEnrollments(fingerprint, peers, generations);
             ValidatePeerEnrollments(updated);
             if (legacy is not null) ValidateSeparateTrust(legacy.Peers, peers);
             WritePeerEnrollments(updated, ct);
+            return generation;
+        }
+    }
+
+    internal IReadOnlyList<ConnectionRoute> ListPeerRoutes(string fingerprint) =>
+        WithPeerEnrollment<IReadOnlyList<ConnectionRoute>>(fingerprint, (local, generation) =>
+        {
+            if (generation is not { } id) return [];
+            try
+            {
+                var saved = JsonSerializer.Deserialize<SavedPeerRoutes>(PairingFiles.Read(PeerRoutePath(id), 8 * 1024), PeerJson);
+                if (saved is null || saved.LocalFingerprint != local || saved.PeerFingerprint != fingerprint ||
+                    saved.Generation != id || !AutomaticRouteSetup.ValidRoutes(saved.Routes))
+                    throw new IOException("Saved routes do not match this peer enrollment.");
+                return saved.Routes;
+            }
+            catch (FileNotFoundException) { return []; }
+            catch (DirectoryNotFoundException) { return []; }
+            catch (JsonException error) { throw new IOException("Could not read saved peer routes.", error); }
+        });
+
+    internal bool IsCurrentPeerEnrollment(PairingPeer peer, X509Certificate2 identity, Guid generation) =>
+        WithPeerEnrollment(peer.Fingerprint, (local, active) =>
+            active == generation && local == identity.GetCertHashString(HashAlgorithmName.SHA256));
+
+    internal void PublishPeerRoutes(PairingPeer peer, X509Certificate2 identity, Guid generation,
+        IReadOnlyCollection<ConnectionRoute> routes, CancellationToken ct, Action requireScope) =>
+        WithPeerEnrollment(peer.Fingerprint, (local, active) =>
+        {
+            if (active != generation || local != identity.GetCertHashString(HashAlgorithmName.SHA256))
+                throw new IOException("The peer enrollment changed during route verification.");
+            ct.ThrowIfCancellationRequested();
+            if (!AutomaticRouteSetup.ValidRoutes(routes)) throw new InvalidDataException("Invalid verified peer routes.");
+            if (routes.Count == 0) requireScope();
+            else PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
+                new SavedPeerRoutes(local, peer.Fingerprint, generation, routes.OrderBy(r => r.Mode).ToArray()), PeerJson),
+                replace: true, ct, beforePublish: requireScope);
+            return true;
+        });
+
+    private string PeerRoutePath(Guid generation) => Path.Combine(directory, $"role-free-routes-{generation:N}.json");
+
+    private T WithPeerEnrollment<T>(string fingerprint, Func<string, Guid?, T> use)
+    {
+        lock (gate)
+        {
+            var saved = LoadPeerEnrollments() ?? throw MissingPeer();
+            if (!saved.Peers.Any(peer => peer.Fingerprint == fingerprint)) throw MissingPeer();
+            using var identity = openIdentity(false);
+            ValidateLocalFingerprint(saved.LocalFingerprint, identity);
+            if (Load() is { } legacy)
+            {
+                ValidateBinding(legacy, identity);
+                ValidateSeparateTrust(legacy.Peers, saved.Peers);
+            }
+            return use(saved.LocalFingerprint, saved.RouteGenerations?.TryGetValue(fingerprint, out var id) == true ? id : null);
         }
     }
 
@@ -80,8 +141,11 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             using var identity = openIdentity(false);
             ValidateLocalFingerprint(saved.LocalFingerprint, identity);
             if (saved.Peers.RemoveAll(p => p.Fingerprint == fingerprint) == 0) throw MissingPeer();
+            Guid retired = Guid.Empty;
+            saved.RouteGenerations?.Remove(fingerprint, out retired);
             // Keep even an empty snapshot bound to the persisted identity.
             WritePeerEnrollments(saved, ct);
+            if (retired != Guid.Empty) PairingFiles.TryDelete(PeerRoutePath(retired));
         }
     }
 
@@ -242,6 +306,10 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         foreach (var peer in saved.Peers)
             if (peer is null || !IsFingerprint(peer.Fingerprint) || !pins.Add(peer.Fingerprint) || !IsPeerName(peer.Name))
                 throw new IOException("Invalid peer enrollment list.");
+        if (saved.RouteGenerations is { } generations && (generations.Count > saved.Peers.Count ||
+            generations.Any(entry => entry.Value == Guid.Empty || entry.Key == saved.LocalFingerprint || !pins.Contains(entry.Key)) ||
+            generations.Values.Distinct().Count() != generations.Count))
+            throw new IOException("Invalid peer route generations.");
     }
 
     private static bool IsFingerprint(string? value) => value is { Length: 64 } &&

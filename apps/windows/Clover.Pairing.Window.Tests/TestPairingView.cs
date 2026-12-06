@@ -4,6 +4,7 @@ using ZXing.Common;
 // Represents the controller's semantic view only; it does not emulate WinUI input or popups.
 internal sealed class TestPairingView : IPairingView
 {
+    public Task<string?> PickQrImageAsync(CancellationToken ct) => Task.FromResult<string?>(null);
     internal const string PeersName = "Paired devices", Adapters = "This PC’s adapter and IPv4 address";
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];

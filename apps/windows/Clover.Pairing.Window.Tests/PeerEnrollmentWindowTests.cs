@@ -91,9 +91,15 @@ internal static class PeerEnrollmentWindowTests
 
         using (var test = new Session([new("New peer", new('A', 64), Guid.Empty, false)]))
         {
+            test.Manager.Routes.Add(new(PairingMode.Lan, "192.168.1.25", 48555));
+            test.Manager.Routes.Add(new(PairingMode.Tailscale, "100.70.1.25", 48555));
             test.View.Select(TestPairingView.PeersName, 0);
-            Require(test.View.HasText("Route verification isn't available") && !test.View.HasText("Open trusted listener") &&
-                !test.View.HasText("Add connection"), "Coordinator-free peers have no legacy route tools.");
+            Require(test.View.HasText("Reading routes"), "Coordinator-free detail must load saved routes.");
+            test.Dispatch();
+            Require(test.View.HasText("192.168.1.25:48555") && test.View.HasText("100.70.1.25:48555") &&
+                !test.View.HasText("Open trusted listener") && !test.View.HasText("Add connection") &&
+                !test.View.HasText("Test connections") && !test.View.HasText("Refresh routes") && !test.View.HasText("Remove route"),
+                "Coordinator-free peers show saved endpoints but no legacy route tools.");
         }
 
         using (var test = new Session([]))
@@ -129,7 +135,23 @@ internal static class PeerEnrollmentWindowTests
             Require(test.View.HasText("Add Device") && !test.View.HasText("Device paired.") &&
                 !test.View.HasText("Compatibility pairing"), "Ordinary cancellation returns to the Devices list without fallback.");
         }
-        Console.WriteLine("Symmetric Add Device, live selection, inbound prompt, stale callbacks, uncertain outcome and new-peer route guidance passed.");
+        using (var test = new Session([]))
+        {
+            test.Start();
+            var manager = test.Manager;
+            Require(test.View.HasText("Scan QR image"), "Image scanner must be reachable from unified Add Device.");
+            test.View.Click("Show QR code");
+            Require(manager.PeerToken.IsCancellationRequested && !manager.QrReady.Task.IsCompleted,
+                "QR must wait for nearby listeners to close before restarting exact binds.");
+            manager.PeerCompletion.SetCanceled(manager.PeerToken);
+            test.Dispatch();
+            manager.QrReady.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
+            test.Dispatch();
+            Require(test.View.HasText("Ready to scan") && !test.View.HasText("Compatibility pairing"), "QR must stay within role-free Add Device.");
+            test.View.Click("Cancel");
+            Require(manager.PeerQrToken.IsCancellationRequested, "Cancel must retire the QR offer.");
+        }
+        Console.WriteLine("Symmetric Add Device, live selection, QR mode transition, inbound prompt, stale callbacks, uncertain outcome and new-peer route guidance passed.");
     }
 
     private static void Require(bool condition, string message)

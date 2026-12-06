@@ -7,22 +7,27 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
+internal delegate Task ScopedPeerRouteExchange(TcpClient socket, PairingEndpoint endpoint, Stream stream, bool receiver,
+    PairingPeer peer, Guid generation, Action requireScope, CancellationToken ct);
+
 // Owns all sockets and workers for one open Add Device screen.
 internal static class PeerPairingSession
 {
     internal static async Task RunAsync(X509Certificate2 identity, string name, IReadOnlySet<string> known,
         IReadOnlyList<PairingEndpoint> endpoints, Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current,
         Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update, Func<CancellationToken, Task<PeerCandidate>> select,
-        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairingPeer, CancellationToken> save,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Func<PairingPeer, CancellationToken, Guid> save,
         CancellationToken ct, int port = PairingDiscovery.TcpPort,
         Func<string, IReadOnlyList<PairingLanScope>, string, CancellationToken, Task>? advertise = null,
-        Func<IReadOnlyList<PairingLanScope>, CancellationToken, Task<IReadOnlyList<NearbyDevice>>>? scan = null)
+        Func<IReadOnlyList<PairingLanScope>, CancellationToken, Task<IReadOnlyList<NearbyDevice>>>? scan = null,
+        ScopedPeerRouteExchange? setupRoutes = null)
     {
         var listeners = new List<(PairingEndpoint Endpoint, TcpListener Listener)>();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var token = lifetime.Token;
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int acknowledged = 0;
         ExceptionDispatchInfo? uncertainty = null;
         bool canceled = false;
         var gate = new object();
@@ -73,6 +78,7 @@ internal static class PeerPairingSession
                     using var socket = await PairingDiscovery.AcceptSelectedAsync(listener, endpoint, () => current(endpoint), token).ConfigureAwait(false);
                     using var exchange = CancellationTokenSource.CreateLinkedTokenSource(token);
                     exchange.CancelAfter(TimeSpan.FromSeconds(5));
+                    var callbacks = PrepareExchange(endpoint, socket, exchange.Token);
                     bool admitted = false, shown = false;
                     try
                     {
@@ -83,11 +89,7 @@ internal static class PeerPairingSession
                             shown = true;
                             exchange.CancelAfter(Timeout.InfiniteTimeSpan);
                             return confirm(challenge, approval);
-                        }, peer =>
-                        {
-                            CheckScope(endpoint, socket);
-                            save(peer, exchange.Token);
-                        }, exchange.Token, fingerprint =>
+                        }, callbacks.Save, exchange.Token, fingerprint =>
                         {
                             lock (gate)
                             {
@@ -96,7 +98,7 @@ internal static class PeerPairingSession
                                 admitted = receiving = true;
                             }
                             return true;
-                        }).ConfigureAwait(false);
+                        }, callbacks.Routes, Acknowledge).ConfigureAwait(false);
                         completion.TrySetResult();
                         return;
                     }
@@ -129,16 +131,13 @@ internal static class PeerPairingSession
                     var endpoint = listeners.Single(bound => bound.Endpoint.Scope.Address.Equals(((IPEndPoint)socket.Client.LocalEndPoint!).Address)).Endpoint;
                     using var exchange = CancellationTokenSource.CreateLinkedTokenSource(token);
                     exchange.CancelAfter(TimeSpan.FromSeconds(5));
+                    var callbacks = PrepareExchange(endpoint, socket, exchange.Token);
                     await PairingProtocol.RequestPeerAsync(socket, identity, name, candidate.Fingerprint, (challenge, approval) =>
                     {
                         CheckScope(endpoint, socket);
                         exchange.CancelAfter(Timeout.InfiniteTimeSpan);
                         return confirm(challenge, approval);
-                    }, peer =>
-                    {
-                        CheckScope(endpoint, socket);
-                        save(peer, exchange.Token);
-                    }, exchange.Token).ConfigureAwait(false);
+                    }, callbacks.Save, exchange.Token, callbacks.Routes, Acknowledge).ConfigureAwait(false);
                     completion.TrySetResult();
                 }
                 catch (Exception error) when (!token.IsCancellationRequested && error is not PairingUncertainException)
@@ -157,15 +156,28 @@ internal static class PeerPairingSession
 
             void CheckScope(PairingEndpoint endpoint, TcpClient socket)
             {
-                if (socket.Client.RemoteEndPoint is not IPEndPoint remote ||
-                    !PairingNetwork.AllowsPeer(endpoint, endpoint.Scope.Address, remote.Address, current(endpoint)))
+                if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
+                    !PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, current(endpoint)))
                     throw new IOException("The LAN pairing interface changed.");
+            }
+
+            (Action<PairingPeer> Save, PeerRouteExchange? Routes) PrepareExchange(PairingEndpoint endpoint, TcpClient socket, CancellationToken ct)
+            {
+                Guid generation = default;
+                void RequireScope() => CheckScope(endpoint, socket);
+                return (peer =>
+                {
+                    RequireScope();
+                    generation = save(peer, ct);
+                }, setupRoutes is null ? null : (stream, receiver, peer, routeToken) =>
+                    setupRoutes(socket, endpoint, stream, receiver, peer, generation, RequireScope, routeToken));
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             canceled = true;
         }
+        catch (Exception) when (Volatile.Read(ref acknowledged) != 0) { /* Optional work cannot change trust. */ }
         finally
         {
             await lifetime.CancelAsync().ConfigureAwait(false);
@@ -177,10 +189,12 @@ internal static class PeerPairingSession
         // possible partial trust. Only reconsider cancellation, not a settled winner.
         if (canceled)
         {
-            if (completion.Task.IsCompletedSuccessfully) return;
+            if (completion.Task.IsCompletedSuccessfully || Volatile.Read(ref acknowledged) != 0) return;
             uncertainty?.Throw();
             ct.ThrowIfCancellationRequested();
         }
+
+        void Acknowledge() => Volatile.Write(ref acknowledged, 1);
 
         async Task GuardAsync(Func<Task> run)
         {

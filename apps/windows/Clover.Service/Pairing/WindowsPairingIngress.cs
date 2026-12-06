@@ -1,3 +1,5 @@
+using System.Buffers.Binary;
+using System.Net;
 using System.Runtime.InteropServices;
 
 namespace Clover.Service.Pairing;
@@ -27,6 +29,19 @@ internal static class WindowsPairingIngress
 
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern void FreeMibTable(nint table);
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint GetBestInterface(uint destination, out uint index);
+
+    internal static bool HasTailRoute(PairingEndpoint endpoint, IPAddress peer) =>
+        endpoint.Mode == PairingMode.Tailscale &&
+        PairingNetwork.IsTailscaleDevice(peer) && !peer.Equals(endpoint.Scope.Address) &&
+        UsesBestIPv4Interface(endpoint.Scope.InterfaceIndex, peer);
+
+    internal static bool UsesBestIPv4Interface(int expected, IPAddress peer) => OperatingSystem.IsWindows() &&
+        peer.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&
+        GetBestInterface(BinaryPrimitives.ReadUInt32LittleEndian(peer.GetAddressBytes()), out uint index) == 0 &&
+        index == expected;
 
     // IP_UNICAST_IF restricts egress only. With strong receive on all other
     // interfaces, a packet for this exact bound local IP cannot arrive on them.

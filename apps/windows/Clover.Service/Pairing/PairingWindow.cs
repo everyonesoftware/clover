@@ -11,7 +11,7 @@ namespace Clover.Service.Pairing;
 
 internal sealed partial class PairingWindow : IDisposable
 {
-    private readonly DevicesView view = new();
+    private readonly DevicesView view;
     private readonly PairingWindowController controller;
     private readonly Func<bool> running;
     private readonly Action quit;
@@ -24,6 +24,7 @@ internal sealed partial class PairingWindow : IDisposable
     {
         this.running = running;
         this.quit = quit;
+        view = new DevicesView(() => window is { } owner ? WindowNative.GetWindowHandle(owner) : 0);
         controller = new(pairing, view, post, running);
     }
 

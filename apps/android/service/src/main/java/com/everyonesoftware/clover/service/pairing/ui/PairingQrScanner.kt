@@ -26,6 +26,7 @@ internal class PairingQrScanner(
     private val owner: LifecycleOwner,
     private val view: PreviewView,
     private val onOffer: (String) -> Unit,
+    private val accepts: (String) -> Boolean = { it.startsWith("storage-pair-v1:") && it.length <= 259 },
     private val onInvalid: () -> Unit,
     private val onFailure: () -> Unit,
 ) : AutoCloseable {
@@ -62,7 +63,7 @@ internal class PairingQrScanner(
                     try {
                         if (!closed.get() && !reported.get()) {
                             decoder.decode(image)?.let { payload ->
-                                if (payload.startsWith("storage-pair-v1:") && payload.length <= 259) {
+                                if (accepts(payload)) {
                                     reported.set(true)
                                     main.execute { if (!closed.get()) onOffer(payload) }
                                 } else if (!rejectedReported) {

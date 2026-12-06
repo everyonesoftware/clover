@@ -1,4 +1,11 @@
 <resources>
+    <string name="pairing_show_qr">Show QR code</string>
+    <string name="pairing_show_qr_help">On the other device, open Add Device and scan this code. Both devices must still confirm the same number.</string>
+    <string name="pairing_opening_qr">Opening secure pairing addresses…</string>
+    <string name="pairing_show_qr_ready">This code is valid for up to two minutes.</string>
+    <string name="pairing_show_qr_failed">This QR code is no longer available. Check your network and open a new code.</string>
+    <string name="pairing_peer_scan_instructions">Scan the QR code shown in Clover’s Add Device screen on the other device.</string>
+    <string name="pairing_peer_scan_failed">Couldn’t pair with this QR code. Check Wi-Fi or Tailscale and ask the other device to show a new code.</string>
     <string name="pairing_app_name">Clover Service</string>
     <string name="pairing_devices">Your devices</string>
     <string name="pairing_add_device">Add device</string>
@@ -12,7 +19,9 @@
     <string name="pairing_refresh">Refresh paired devices</string>
     <string name="pairing_device">%1$s · Paired Windows PC</string>
     <string name="pairing_paired_pc">Paired Windows PC</string>
-    <string name="pairing_peer_no_routes">Saved connections aren’t available for this pairing yet.</string>
+    <string name="pairing_peer_device">Paired device</string>
+    <string name="pairing_peer_routes">Verified routes from this device to %1$s</string>
+    <string name="pairing_peer_routes_loading">Reading saved routes…</string>
     <string name="pairing_nearby_help">Open Add device in Clover Service on both devices on the same local network. Either device can send a pairing request.</string>
     <string name="pairing_local_details">This device’s pairing details</string>
     <string name="pairing_opening_lan">Opening LAN listeners…</string>

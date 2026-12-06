@@ -10,12 +10,15 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.RadioButton
 import android.widget.TextView
 import androidx.core.view.WindowCompat
@@ -45,6 +48,11 @@ import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
 import com.everyonesoftware.clover.service.pairing.ui.PairingQrDecoder
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
+import com.google.zxing.BinaryBitmap
+import com.google.zxing.DecodeHintType
+import com.google.zxing.RGBLuminanceSource
+import com.google.zxing.common.HybridBinarizer
+import com.google.zxing.qrcode.QRCodeReader
 import java.io.IOException
 import java.net.InetAddress
 import java.nio.ByteBuffer
@@ -138,7 +146,7 @@ class PairingActivityTest {
         }
     }
 
-    @Test fun launcherKeepsCameraAndManualEntryBehindExplicitCompatibility(): Unit = launch().use { scenario ->
+    @Test fun launcherKeepsManualEntryBehindExplicitCompatibility(): Unit = launch().use { scenario ->
         scenario.awaitText("No paired devices")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
@@ -164,6 +172,37 @@ class PairingActivityTest {
                 root.button("Connect").performClick()
                 assertEquals("Enter the Windows PC hostname or IP address.", field.error.toString())
             }
+        }
+    }
+
+    @Test fun addDeviceDisplaysScannablePeerQrInSecureWindow() {
+        val now = java.time.Instant.now().epochSecond
+        val payload = "clover-peer-qr-v1:${"AB".repeat(32)}:${now + 120}:${"12".repeat(32)}:L@192.168.1.10@48553,T@100.64.1.2@48553"
+        val closed = CountDownLatch(1)
+        fixture(PairingBackend(list = { emptyList() }, join = { _, _, _ -> error("No compatibility fallback") },
+            showPeerQr = { display, _, cancellation ->
+                try { display(payload); cancellation.await(java.util.concurrent.CompletableFuture<Unit>()) }
+                finally { closed.countDown() }
+            }))
+        launch().use { scenario ->
+            scenario.click("Add device")
+            scenario.awaitText("Scan QR code")
+            scenario.click("Show QR code")
+            scenario.awaitText("This code is valid for up to two minutes.")
+            scenario.onActivity { activity ->
+                assertTrue(activity.window.attributes.flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                val bitmap = (activity.window.decorView.views<ImageView>().single {
+                    it.contentDescription == "Show QR code"
+                }.drawable as BitmapDrawable).bitmap
+                val pixels = IntArray(bitmap.width * bitmap.height)
+                bitmap.getPixels(pixels, 0, bitmap.width, 0, 0, bitmap.width, bitmap.height)
+                val decoded = QRCodeReader().decode(BinaryBitmap(HybridBinarizer(RGBLuminanceSource(bitmap.width, bitmap.height, pixels))),
+                    mapOf(DecodeHintType.PURE_BARCODE to true))
+                assertTrue("Rendered peer offer differs from fixture", payload == decoded.text)
+            }
+            scenario.click("Cancel")
+            assertTrue(closed.await(3, TimeUnit.SECONDS))
+            scenario.awaitText("Your devices")
         }
     }
 
@@ -197,7 +236,14 @@ class PairingActivityTest {
         val peers = AtomicReference(listOf(peer))
         val decisions = LinkedBlockingQueue<Boolean>()
         val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
-        fixture(PairingBackend(list = peers::get, routes = { assertEquals(peer, it); listOf(route) },
+        val enrolledRoute = SavedConnection(PairingMode.LAN, "192.168.20.8", 48555)
+        fixture(PairingBackend(list = peers::get, routes = {
+            when (it) {
+                peer -> listOf(route)
+                enrolled -> listOf(enrolledRoute)
+                else -> error("Unexpected device: $it")
+            }
+        },
             addPeers = { update, select, confirm, cancel ->
                 assertNull(select())
                 update(listOf("192.168.20.9"), listOf(candidate, candidate))
@@ -227,7 +273,8 @@ class PairingActivityTest {
             assertEquals(true, decisions.poll(10, TimeUnit.SECONDS))
             scenario.awaitText("Device paired.")
             scenario.awaitText(enrolled.name)
-            scenario.awaitText("Saved connections aren’t available for this pairing yet.")
+            scenario.click(enrolled.name)
+            scenario.awaitText("192.168.20.8:48555")
             scenario.awaitText("192.168.20.7:48555")
             scenario.onActivity { activity ->
                 assertEquals(1, activity.window.decorView.views<Button>().count { it.contentDescription == "Add connection" })
@@ -902,7 +949,8 @@ class PairingActivityTest {
         click("Add device")
         awaitText("Nearby devices")
         onActivity {
-            assertFalse(it.window.decorView.hasText("Scan QR code"))
+            assertTrue(it.window.decorView.hasText("Scan QR code"))
+            assertTrue(it.window.decorView.hasText("Show QR code"))
             assertFalse(it.window.decorView.hasText("Enter address manually"))
         }
         click("Compatibility options")

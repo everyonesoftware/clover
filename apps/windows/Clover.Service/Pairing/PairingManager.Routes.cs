@@ -11,7 +11,7 @@ internal sealed partial class PairingManager
     internal PairingRouteOutcome? LastRouteSetup { get; private set; }
 
     internal PeerRoutes ListRoutes(PairedDevice peer) => peer.NetworkId == Guid.Empty
-        ? new([], false)
+        ? new(state.ListPeerRoutes(peer.Fingerprint), false)
         : Routes.ListForPeer(ToTrust(peer));
 
     internal Task<ConnectionRoute> AddRouteAsync(PairedDevice peer, PairingEndpoint endpoint, string address, int port, CancellationToken ct) =>
@@ -97,7 +97,7 @@ internal sealed partial class PairingManager
     }
 
     private static TrustRecord ToTrust(PairedDevice peer) => peer.NetworkId == Guid.Empty
-        ? throw new PairingEndpointException("Saved connections are not yet supported for this peer pairing.")
+        ? throw new PairingEndpointException("This legacy connection action isn't supported for this peer pairing.")
         : new(peer.Name, peer.Fingerprint, peer.NetworkId, peer.IsCoordinator);
 
     private static IReadOnlyList<PairingEndpoint> ReceiveCandidates(IPAddress? enrollmentAddress)

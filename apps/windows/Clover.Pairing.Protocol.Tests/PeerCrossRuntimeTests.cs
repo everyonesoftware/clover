@@ -14,11 +14,12 @@ internal static class PeerCrossRuntimeTests
         string? classpath = Environment.GetEnvironmentVariable("CLOVER_PEER_TEST_CLASSPATH");
         if (java is null && classpath is null) return;
         Check(!string.IsNullOrWhiteSpace(java) && !string.IsNullOrWhiteSpace(classpath), "Set both peer fixture variables.");
+        foreach (string mode in new[] { "v1", "v2", "qr" })
         foreach (bool receiver in new[] { true, false })
-            await ExerciseAsync(identity, java!, classpath!, receiver);
+            await ExerciseAsync(identity, java!, classpath!, receiver, mode);
     }
 
-    private static async Task ExerciseAsync(X509Certificate2 identity, string java, string classpath, bool receiver)
+    private static async Task ExerciseAsync(X509Certificate2 identity, string java, string classpath, bool receiver, string mode)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
         var ct = deadline.Token;
@@ -32,15 +33,31 @@ internal static class PeerCrossRuntimeTests
         foreach (var arg in new[] { "-cp", classpath, "com.everyonesoftware.clover.service.pairing.PeerExchangeCrossRuntime",
             receiver ? "false" : "true", port.ToString(System.Globalization.CultureInfo.InvariantCulture),
             identity.GetCertHashString(HashAlgorithmName.SHA256) }) info.ArgumentList.Add(arg);
+        if (mode != "v1") info.ArgumentList.Add(mode);
         using var child = Process.Start(info) ?? throw new InvalidOperationException("Could not start Kotlin peer fixture.");
         var stderr = child.StandardError.ReadToEndAsync();
         try
         {
             var ready = (await child.StandardOutput.ReadLineAsync(ct) ?? "").Split(' ');
             Check(ready.Length == 3 && ready[0] == "READY" && ready[2].Length == 64, "Kotlin peer did not bind or announce its fixture leaf.");
+            // Intentionally public loopback fixture proof, identical to the JVM fixture.
+            using var invitation = mode == "qr" ? PeerQrInvitation.Parse($"clover-peer-qr-v1:{(receiver ? identity.GetCertHashString(HashAlgorithmName.SHA256) : ready[2])}:{DateTimeOffset.UtcNow.ToUnixTimeSeconds() + 120}:{string.Concat(Enumerable.Repeat("12", 32))}:L@192.168.1.10@48553", DateTimeOffset.UtcNow) : null;
             using var connection = receiver ? await listener.AcceptTcpClientAsync(ct) : new TcpClient(AddressFamily.InterNetwork);
             if (!receiver) await connection.ConnectAsync(IPAddress.Loopback, int.Parse(ready[1], System.Globalization.CultureInfo.InvariantCulture), ct);
             PairingPeer? saved = null;
+            bool completed = false;
+            async Task ExchangeRoutes(Stream stream, bool isReceiver, PairingPeer peer, CancellationToken token)
+            {
+                Check(saved == peer && isReceiver == receiver, "Route exchange must follow local trust persistence.");
+                if (mode == "qr") Check(await AutomaticRouteSetup.ExchangePeerLanHintsAsync(stream, null, token) is null,
+                    "Loopback fixture unexpectedly offered a LAN hint.");
+                Check(await AutomaticRouteSetup.ExchangePeerHintsAsync(stream, null, token) is null,
+                    "Loopback fixture unexpectedly offered a Tailscale hint.");
+                await AutomaticRouteSetup.ExchangeAsync(stream, isReceiver, [], (_, _) =>
+                    throw new InvalidOperationException("Loopback fixture unexpectedly offered a route."), token, bestEffort: false);
+                completed = true;
+            }
+            PeerRouteExchange? routes = mode != "v1" ? ExchangeRoutes : null;
             var prompt = new TaskCompletionSource<PairingChallenge>(TaskCreationOptions.RunContinuationsAsynchronously);
             var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Task<bool> Confirm(PairingChallenge challenge, CancellationToken token)
@@ -48,9 +65,12 @@ internal static class PeerCrossRuntimeTests
                 prompt.SetResult(challenge);
                 return decision.Task.WaitAsync(token);
             }
-            var exchange = receiver
-                ? PairingProtocol.ReceivePeerAsync(connection, identity, "Windows 📁", Confirm, peer => saved = peer, ct, pin => pin == ready[2])
-                : PairingProtocol.RequestPeerAsync(connection, identity, "Windows 📁", ready[2], Confirm, peer => saved = peer, ct);
+            var exchange = invitation is not null
+                ? PairingProtocol.ExchangePeerQrAsync(connection, identity, "Windows 📁", receiver, invitation,
+                    Confirm, peer => saved = peer, ct, routes, pin => pin == ready[2])
+                : receiver
+                ? PairingProtocol.ReceivePeerAsync(connection, identity, "Windows 📁", Confirm, peer => saved = peer, ct, pin => pin == ready[2], routes)
+                : PairingProtocol.RequestPeerAsync(connection, identity, "Windows 📁", ready[2], Confirm, peer => saved = peer, ct, routes);
             if (await Task.WhenAny(prompt.Task, exchange).WaitAsync(ct) == exchange) await exchange;
             var challenge = await prompt.Task.WaitAsync(ct);
             Check(challenge.PeerName == "Android 🚀" && challenge.Code.Length == 6 && challenge.Code.All(char.IsAsciiDigit),
@@ -62,9 +82,11 @@ internal static class PeerCrossRuntimeTests
             await child.StandardInput.FlushAsync(ct);
             await exchange.WaitAsync(ct);
             Check(await child.StandardOutput.ReadLineAsync(ct) == "SAVED", "Kotlin did not confirm reciprocal persistence.");
+            if (mode != "v1") Check(completed && await child.StandardOutput.ReadLineAsync(ct) == "DONE",
+                "Both peers must complete the Hint/Ready/Done exchange.");
             await child.WaitForExitAsync(ct);
             Check(child.ExitCode == 0 && saved == new PairingPeer("Android 🚀", ready[2]), "The reciprocal saved leaves must match the fixture identities.");
-            Console.WriteLine($"PASS production Kotlin/C# peer enrollment (Windows {(receiver ? "receiver" : "initiator")})");
+            Console.WriteLine($"PASS production Kotlin/C# peer enrollment {mode}{(mode != "v1" ? " Hint/Ready/Done" : "")} (Windows {(receiver ? "receiver" : "initiator")})");
         }
         catch (Exception error)
         {

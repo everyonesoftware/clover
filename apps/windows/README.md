@@ -9,13 +9,15 @@
 
 `contracts/first-slice.md` is the integration authority for local storage. The service-private repository command envelope is not the public wire protocol. Windows device enrollment is a separate Service workflow; the Browser and repository are still local-only. No remote authority, replication, placement policy or saved-query claims.
 
-## Pair two Windows PCs
+## Pair devices
 
-On each PC, open **Clover Service → Devices → +**. Keep **Add Device** open on both PCs on the same LAN. Select the other PC, choose **Request pairing**, and confirm the matching six-digit code on both PCs. The pairing stores both device identities without assigning a coordinator. It does not verify or save connection routes yet.
+Open **Clover Service → Devices → +** on both devices. On the same LAN, select the other device and choose **Request pairing**. If nearby pairing cannot reach the other device (for example on isolated guest Wi-Fi), choose **Show QR code** on either device. Scan with Android's Clover scanner or choose **Scan QR image** in Windows Clover and select a current image of the code. Windows does not use a camera. Treat the image as private and delete it after use; Clover does not save or copy the code. The invitation expires within two minutes and can only be used once.
+
+Confirm the same six-digit code on both devices. QR tries scoped LAN first, then a reachable Tailscale endpoint when LAN is unavailable before authentication. Both devices need an active, mutually reachable tailnet for that path. Clover does not change firewall rules. Pairing saves device identities without a coordinator, then verifies available routes independently from each device. It does not grant file access or enable replication.
 
 ### Legacy compatibility
 
-Use **Devices → + → Compatibility options** when pairing with an older version or using Android QR. These options use the legacy protocol and are only offered where the existing network role permits them.
+Use **Devices → + → Compatibility options** when pairing with an older version. These options use the legacy protocol and are only offered where the existing network role permits them.
 
 1. On the host, open the Clover Service tray icon, choose **Devices → Add device**, then choose **Nearby LAN**, **Manual LAN**, or **Tailscale**. Leave the offer open.
 2. On the joiner, open **Devices → + → Connect to a device**. Use **Nearby LAN** to select the host from the scan, **Manual LAN** to enter its local hostname or IPv4 address, or **Tailscale** to enter its Tailscale IPv4 address. In manual modes, select this PC's matching adapter and use the host's TCP port (default **48553**). You can also type `host:port` or `clover://host[:port]`; if you enter the port twice, both entries must match. In Windows Tailscale mode, use the numeric address in those forms: Clover rejects hostnames (including MagicDNS) without a DNS lookup because Windows system DNS is not confined to the selected adapter.
@@ -23,9 +25,9 @@ Use **Devices → + → Compatibility options** when pairing with an older versi
 
 LAN requires both devices on the same direct private or link-local IPv4 subnet. Legacy discovery uses UDP 48554 and always points to TCP 48553; custom-port offers are not advertised. Tailscale requires both devices to be connected to the tailnet and allowed to reach the selected TCP port; it does not use nearby discovery or fall back to LAN. Windows hosts a manual offer only on the selected IPv4 address and refuses it if another Windows interface permits weak-host receive. Clover does not add firewall rules or change network settings. If the connection drops at the end, check **Devices** on both PCs before retrying. Pairing saves device trust, not files, folder shares or ongoing online status.
 
-## Add an Android phone
+### Legacy Android QR
 
-1. In the Windows Clover Service tray menu, open **Devices → Add Android phone**. Select the PC's IPv4 address on the same local network as the phone, then choose **Show pairing QR**.
+1. In the Windows Clover Service tray menu, open **Devices → + → Compatibility options → Add Android phone**. Select the PC's IPv4 address on the same local network as the phone, then choose **Show pairing QR**.
 2. Open Clover Service on Android 10 or later and scan the QR. The QR is single-use and expires within three minutes. Don't share or save the image.
 3. Compare the six-digit codes on both devices. Confirm the match on the phone and choose **Approve device** on Windows. If scanning is unavailable, cancel the QR offer and start **Add device → Manual LAN** on Windows; then enter the host's IPv4 address and TCP port in Android Clover Service. QR uses LAN and TCP 48553 only; for Tailscale, choose manual Tailscale on both devices. Manual entry does not bypass reachability or firewall requirements.
 

@@ -56,6 +56,8 @@ internal object PairingWire {
     const val MANUAL_ALPN = "storage-pairing/1"
     const val QR_ALPN = "storage-pairing-qr/1"
     const val PEER_ALPN = "storage-peer-pairing/1"
+    const val PEER_ALPN_V2 = "storage-peer-pairing/2"
+    const val PEER_QR_ALPN = "storage-peer-qr/1"
     private const val MANUAL_ALPN_V2 = "storage-pairing/2"
     private const val QR_ALPN_V2 = "storage-pairing-qr/2"
 
@@ -68,8 +70,9 @@ internal object PairingWire {
     fun transcript(hostPin: ByteArray, joinPin: ByteArray, hostHello: ByteArray, joinHello: ByteArray) =
         sha256(domain("transcript"), hostPin, joinPin, hostHello, joinHello)
 
-    fun peerTranscript(receiverPin: ByteArray, initiatorPin: ByteArray, receiverHello: ByteArray, initiatorHello: ByteArray) =
-        sha256("$PEER_ALPN transcript\u0000".toByteArray(Charsets.US_ASCII), receiverPin, initiatorPin, receiverHello, initiatorHello)
+    fun peerTranscript(receiverPin: ByteArray, initiatorPin: ByteArray, receiverHello: ByteArray, initiatorHello: ByteArray,
+        qr: Boolean = false) = sha256("${if (qr) PEER_QR_ALPN else PEER_ALPN} transcript\u0000".toByteArray(Charsets.US_ASCII),
+        receiverPin, initiatorPin, receiverHello, initiatorHello)
 
     fun commit(host: Boolean, transcript: ByteArray, nonce: ByteArray) =
         sha256(domain("commitment"), byteArrayOf(if (host) 1 else 2), transcript, nonce)
@@ -126,7 +129,7 @@ internal object PairingWire {
     }
 
     fun write(output: OutputStream, frame: Int, payload: ByteArray = ByteArray(0)) {
-        require(frame in 1..JOIN_OFFER_PROOF && payload.size <= 255)
+        require(frame in 1..12 && payload.size <= 255)
         output.write(byteArrayOf(frame.toByte(), payload.size.toByte()) + payload)
         output.flush()
     }

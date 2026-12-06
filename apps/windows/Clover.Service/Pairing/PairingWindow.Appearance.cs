@@ -14,7 +14,7 @@ namespace Clover.Service.Pairing;
 
 internal sealed partial class PairingWindow
 {
-    private sealed class DevicesView : IPairingView
+    private sealed partial class DevicesView(Func<nint> ownerHandle) : IPairingView
     {
         private Grid? root;
         private XamlRoot? xamlRoot;

@@ -10,6 +10,7 @@ internal interface IPairingView
     void ClearDetails();
     void Clear();
     void ShowQr(BitMatrix? modules);
+    Task<string?> PickQrImageAsync(CancellationToken ct);
     IPairingList Peers { get; }
     IPairingControl PairAction(Action action);
     IPairingControl DeviceActions(Action delete);

@@ -33,11 +33,17 @@ internal sealed partial class PairingManager(string directory)
         Func<CancellationToken, Task<PeerCandidate>> select,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct) => RunAsync(async token =>
     {
+        LastRouteSetup = null;
         using var identity = state.OpenIdentity(out var legacy);
         var known = legacy.Select(p => p.Fingerprint).Concat(state.ListPeerEnrollments().Select(p => p.Fingerprint))
             .ToHashSet(StringComparer.Ordinal);
         await PeerPairingSession.RunAsync(identity, Environment.MachineName, known, PairingNetwork.Current(PairingMode.Lan),
-            CurrentSelected, update, select, confirm, (peer, session) => state.SavePeerEnrollment(peer, identity, session), token)
+            CurrentSelected, update, select, confirm, (peer, session) => state.SavePeerEnrollment(peer, identity, session), token,
+            setupRoutes: (socket, endpoint, stream, receiver, peer, generation, requireScope, session) =>
+                AutomaticRouteSetup.RunPeerAsync(((IPEndPoint)socket.Client.RemoteEndPoint!).Address, endpoint, stream,
+                    receiver, identity, peer, generation, state,
+                    PairingNetwork.Current, CurrentSelected, requireScope, session, WindowsPairingIngress.HasTailRoute,
+                    outcome => LastRouteSetup = outcome))
             .ConfigureAwait(false);
     }, ct);
 

@@ -35,6 +35,7 @@ internal class ConnectionVerification {
 
 internal object TrustedConnection {
     const val ALPN = "storage-connection/1"
+    const val PEER_ALPN = "storage-peer-connection/1"
     const val REFRESH_ALPN = "storage-route-refresh/1"
     const val REFRESH_PORT = 48553
     const val REFRESH_DEADLINE_MS = 12_000L
@@ -44,8 +45,8 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun authenticate(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
         coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification) =
-        authenticated(socket, key, certificate, coordinator, cancellation, verification, ALPN) { input, output ->
-            exchange(input, output, coordinator.networkId)
+        authenticated(socket, key, certificate, coordinator, cancellation, verification, checkProtocol(coordinator)) { input, output ->
+            exchange(input, output, checkRequest(coordinator))
         }
 
     @TargetApi(29)
@@ -53,7 +54,7 @@ internal object TrustedConnection {
         cancellation: PairingCancellation, verification: ConnectionVerification,
         setup: (InputStream, OutputStream) -> T): T =
         authenticated(socket, key, certificate, coordinator, cancellation, verification, REFRESH_ALPN) { input, output ->
-            echo(input, output, coordinator.networkId)
+            echo(input, output, request(coordinator.networkId))
             setup(input, output)
         }
 
@@ -61,6 +62,7 @@ internal object TrustedConnection {
     private fun <T> authenticated(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
         coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification, alpn: String,
         operation: (InputStream, OutputStream) -> T): T {
+        if (coordinator.isRoleFree && alpn != PEER_ALPN) throw ConnectionRejected()
         val pin = coordinator.fingerprint.unhex()
         val candidate = PairingCandidate(pin, verification::sawCertificate)
         val context = SSLContext.getInstance("TLS").apply { init(arrayOf(key), arrayOf(candidate), null) }
@@ -93,8 +95,15 @@ internal object TrustedConnection {
     private fun request(network: UUID) = ByteBuffer.allocate(17).put(1).putLong(network.mostSignificantBits)
         .putLong(network.leastSignificantBits).array()
 
-    fun exchange(input: InputStream, output: OutputStream, network: UUID) {
-        echo(input, output, network)
+    private fun checkProtocol(peer: PairingPeer) = if (peer.isRoleFree) PEER_ALPN else ALPN
+
+    private fun checkRequest(peer: PairingPeer) = if (peer.isRoleFree) ByteArray(17).apply { this[0] = 1 }
+        else request(peer.networkId)
+
+    fun exchange(input: InputStream, output: OutputStream, network: UUID) = exchange(input, output, request(network))
+
+    private fun exchange(input: InputStream, output: OutputStream, frame: ByteArray) {
+        echo(input, output, frame)
         try {
             if (input.read() != -1) throw ConnectionRejected()
         } catch (_: IOException) {
@@ -102,8 +111,7 @@ internal object TrustedConnection {
         }
     }
 
-    private fun echo(input: InputStream, output: OutputStream, network: UUID) {
-        val frame = request(network)
+    private fun echo(input: InputStream, output: OutputStream, frame: ByteArray) {
         try {
             output.write(frame)
             output.flush()
@@ -114,10 +122,10 @@ internal object TrustedConnection {
         }
     }
 
-    /** A scoped ingress endpoint for this coordinator only, never an enrollment listener. */
-    internal class Responder(key: X509KeyManager, private val certificate: X509Certificate, private val coordinator: PairingPeer) {
+    /** A scoped ingress endpoint for this enrolled peer only, never an enrollment listener. */
+    internal class Responder(private val key: X509KeyManager, private val certificate: X509Certificate, private val coordinator: PairingPeer) {
         private val pin = coordinator.fingerprint.unhex()
-        private val context = SSLContext.getInstance("TLS").apply {
+        private fun freshContext() = SSLContext.getInstance("TLS").apply {
             init(arrayOf(key), arrayOf(object : X509TrustManager {
                 override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
                 override fun checkServerTrusted(chain: Array<out X509Certificate>?, authType: String?) {
@@ -134,10 +142,11 @@ internal object TrustedConnection {
         fun respond(socket: Socket, refresh: ((InputStream, OutputStream, PairingCancellation) -> Unit)? = null,
             cancellation: PairingCancellation = PairingCancellation(),
             recheck: (() -> Unit) -> Unit) {
-            val alpn = if (refresh == null) ALPN else REFRESH_ALPN
+            if (refresh != null && coordinator.isRoleFree) throw ConnectionRejected()
+            val alpn = if (refresh == null) checkProtocol(coordinator) else REFRESH_ALPN
             val timeout = if (refresh == null) ROUTE_DEADLINE_MS else REFRESH_DEADLINE_MS
             cancellation.run(socket, timeout, { ConnectionUnavailable() }) {
-                val tls = context.socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
+                val tls = freshContext().socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
                 tls.use {
                     tls.useClientMode = false
                     tls.needClientAuth = true
@@ -150,7 +159,7 @@ internal object TrustedConnection {
                     val local = tls.session.localCertificates?.firstOrNull() ?: throw ConnectionRejected()
                     if (tls.applicationProtocol != alpn || !MessageDigest.isEqual(sha256(leaf.encoded), pin) ||
                         !MessageDigest.isEqual(local.encoded, certificate.encoded)) throw ConnectionRejected()
-                    val frame = request(coordinator.networkId)
+                    val frame = checkRequest(coordinator)
                     for (expected in frame) if (tls.inputStream.read() != (expected.toInt() and 0xff)) throw ConnectionRejected()
                     recheck {
                         cancellation.check()

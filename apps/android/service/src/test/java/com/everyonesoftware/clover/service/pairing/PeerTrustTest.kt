@@ -1,10 +1,12 @@
 package com.everyonesoftware.clover.service.pairing
 
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.IOException
 import java.util.UUID
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
@@ -17,6 +19,36 @@ class PeerTrustTest {
     private val replacement = ByteArray(32) { 2 }
     private val first = PairingPeer("Windows 📁", "AA".repeat(32), emptyNetwork)
     private val second = PairingPeer("Windows 📁", "BB".repeat(32), emptyNetwork)
+
+    @Test fun enrollingTheSameLeafAgainCannotReuseAnOldRouteGeneration() {
+        val path = File(directory.root, "peers")
+        val firstEnrollment = store(path).save(local, first, null)
+        val secondEnrollment = store(path).save(local, second, null)
+        val original = path.readBytes()
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.8", 48555)
+        val oldRoutes = ByteArrayOutputStream().also { ConnectionRecord.writePeer(it, secondEnrollment, listOf(route)) }.toByteArray()
+        assertEquals(listOf(route), ConnectionRecord.readPeer(oldRoutes.inputStream(), secondEnrollment))
+        store(path).remove({ local }, second.fingerprint)
+        val reenrolled = store(path).save(local, second, null)
+        assertEquals(listOf(first, second), store(path).read { local })
+        assertFalse("A newly enrolled leaf must not reactivate an old route namespace", original.contentEquals(path.readBytes()))
+        assertEquals(firstEnrollment, store(path).enrollment(first) { local })
+        assertThrows(ConnectionRejected::class.java) {
+            store(path).withCurrent(secondEnrollment, { local }) { error("Old generation may not publish") }
+        }
+        assertThrows(IOException::class.java) { ConnectionRecord.readPeer(oldRoutes.inputStream(), reenrolled) }
+        assertThrows(IOException::class.java) { ConnectionRecord.read(oldRoutes.inputStream(), second.copy(networkId = UUID(0, 1))) }
+    }
+
+    @Test fun v1PeerTrustOpensWithoutCreatingARouteGeneration() {
+        val path = directory.newFile().apply {
+            writeBytes("5350545001".unhex() + local + byteArrayOf(1) + first.fingerprint.unhex() + PairingWire.namePayload(first.name))
+        }
+        assertEquals(listOf(first), store(path).read { local })
+        assertEquals(null, store(path).enrollment(first) { local }.generation)
+        store(path).save(local, second, null)
+        assertEquals(null, store(path).enrollment(first) { local }.generation)
+    }
 
     @Test fun durablePeerSnapshotRemainsBoundToItsLocalIdentityAfterLastRemoval() {
         val path = File(directory.root, "peers")

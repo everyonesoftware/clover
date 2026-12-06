@@ -17,6 +17,18 @@ internal sealed class PairingUncertainException(string message, Exception cause)
 
 internal sealed class PairingManager
 {
+    internal CancellationToken PeerQrToken;
+    internal readonly TaskCompletionSource QrReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    internal Task ShowPeerQrAsync(Action<ZXing.Common.BitMatrix?> display,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct)
+    {
+        PeerQrToken = ct;
+        display(new ZXing.Common.BitMatrix(5));
+        QrReady.SetResult();
+        return Task.Delay(Timeout.Infinite, ct);
+    }
+    internal Task ScanPeerQrAsync(string text, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
+        CancellationToken ct) => Task.Delay(Timeout.Infinite, ct);
     internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal CancellationToken Token;
     internal volatile bool FailRead;

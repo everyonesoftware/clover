@@ -119,6 +119,8 @@ cd /opt/data/code/clover/apps/android
 bash validate-device.sh emulator-5592
 ```
 
+On Windows, when the Gradle init script redirects module outputs to a task-owned directory, set `CLOVER_ANDROID_BUILD_ROOT` to that absolute directory and `CLOVER_ANDROID_DEVICE_LOG_DIR` to a scratch log directory. The full wrapper also requires the higher-version debug update fixtures in the Browser test APK.
+
 This script installs six APKs, tests actual cross-process Binder import/list/read/version retention, same-signer ungranted caller denial, cold process-death persistence (seed → force-stop service → verify), and the actual Compose Browser against the actual service and native engine. It rejects missing/wrong JUnit totals, negative test status codes, skipped tests and instrumentation crashes, rather than relying on adb's exit status.
 
 Expected passing counts: service Binder 8, denied caller 1, cold seed 1, cold verify 1, same-client cold binding restart 1, listing notice UI 2, Browser 2. `build/device-validation/` receives stdout logs plus real `items-grid.png` and `item-details.png` screenshots. Binding-death callbacks are injected only for deterministic lifecycle cases; the cold-binding test separately force-stops the actual service process, requires the old Binder to fail a ping, reconnects the same client, and checks stable identity/exact bytes. The Browser test creates one uniquely named fixture file through Binder; it never inserts directly into service clover. Fixture items remain on the task-owned emulator for inspection. A cold test must be explicitly selected with phase `seed` or `verify`; do not run the entire service test package without a phase.
@@ -145,11 +147,13 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 Pairing requires Android 10 or later. Launch **Clover Service** (not Clover Browser) on both devices.
 
-On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator, granting file access, or verifying saved routes. The nearby flow uses LAN only and requires a local interface the Service can bind and verify.
+On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
+
+If nearby discovery is unavailable, choose **Show QR code** on one device and **Scan QR code** on the other, both from **Add device**. The code expires within two minutes and can be used only once. Clover tries scoped Wi-Fi/Ethernet first, then an eligible active Tailscale route if it cannot reach the first endpoint before authentication. Both devices still need to approve the same six digits. A failed or rejected QR attempt does not fall back to compatibility pairing.
 
 ### Compatibility pairing
 
-For an older Windows Service or explicit QR/manual enrollment, choose **Compatibility options** on Android. On newer Windows Services, the legacy Windows actions are under **Devices → + → Compatibility options**.
+For an older Windows Service or legacy manual/QR enrollment, choose **Compatibility options** on Android. On newer Windows Services, the legacy Windows actions are under **Devices → + → Compatibility options**.
 
 - **Scan QR code:** on Windows, choose **Devices → Add Android phone** and show the pairing QR code. Both devices must be on the same local network. The existing QR format and enrollment port (TCP 48553) are unchanged.
 - **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `clover://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.

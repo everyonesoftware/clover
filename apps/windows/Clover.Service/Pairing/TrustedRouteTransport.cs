@@ -10,6 +10,23 @@ internal static class TrustedRouteTransport
     private static readonly TimeSpan ConnectBudget = TimeSpan.FromSeconds(4);
     private static readonly TimeSpan TlsBudget = TimeSpan.FromSeconds(5);
 
+    internal static async Task CheckPeerAsync(ConnectionRoute route, PairingEndpoint endpoint, X509Certificate2 identity,
+        PairingPeer peer, Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current, CancellationToken ct)
+    {
+        if (route.Mode != endpoint.Mode || !AutomaticRouteSetup.ValidRoutes(new[] { route }))
+            throw new PairingEndpointException("Invalid advertised peer endpoint.");
+        using var socket = await PairingDiscovery.ConnectAsync(route.Host, () => Current() ? new[] { endpoint.Scope } : Array.Empty<PairingLanScope>(),
+            route.Port, ConnectBudget, ct, route.Mode).ConfigureAwait(false);
+        if (!Current() || socket.Client.LocalEndPoint is not IPEndPoint local ||
+            !endpoint.Scope.Address.Equals(local.Address) || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
+            remote.Address.ToString() != route.Host || remote.Port != route.Port)
+            throw new ConnectionUnavailableException("The peer check lost its scoped connection.");
+        await TrustedConnectionProtocol.CheckPeerAsync(socket, identity, peer.Fingerprint, ct, TlsBudget).ConfigureAwait(false);
+        if (!Current()) throw new ConnectionUnavailableException("The selected interface changed during peer verification.");
+
+        bool Current() => current(endpoint).Any(active => PairingNetwork.SameEndpoint(active, endpoint));
+    }
+
     internal static async Task CheckAsync(ConnectionRoute route, PairingEndpoint? selected, X509Certificate2 identity,
         TrustRecord peer, Func<PairingMode, IReadOnlyList<PairingEndpoint>> inventory, CancellationToken ct,
         Func<TcpClient, Stream, Action, CancellationToken, Task>? refresh = null)

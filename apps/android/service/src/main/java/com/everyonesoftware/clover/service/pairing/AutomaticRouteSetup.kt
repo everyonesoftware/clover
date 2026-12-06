@@ -16,6 +16,7 @@ internal object AutomaticRouteSetup {
     const val PORT = 48555
     private const val READY = 0x52
     private const val DONE = 0x44
+    private const val TAILNET_HINT = 0x48
 
     enum class Status { NOT_OFFERED, UNAVAILABLE, AUTHENTICATION_REJECTED, VERIFIED }
 
@@ -53,14 +54,31 @@ internal object AutomaticRouteSetup {
         probe: (SavedConnection, PairingCancellation) -> Unit): Exchange =
         run(input, output, cancellation, receiver = true, { open() }, probe)
 
+    fun peer(input: InputStream, output: OutputStream, cancellation: PairingCancellation, receiver: Boolean,
+        localHint: InetAddress?, open: (InetAddress?) -> List<AutomaticRouteEndpoint>,
+        probe: (SavedConnection, PairingCancellation) -> Unit, checkControl: () -> Unit): Exchange {
+        cancellation.check()
+        checkControl()
+        output.write(TAILNET_HINT)
+        output.write(localHint?.takeIf(PairingTailnet::isDeviceAddress)?.address ?: ByteArray(4))
+        output.flush()
+        val wire = DataInputStream(input)
+        if (wire.readUnsignedByte() != TAILNET_HINT) throw invalid()
+        val bytes = ByteArray(4).also(wire::readFully)
+        val peerHint = if (bytes.all { it == 0.toByte() }) null else
+            InetAddress.getByAddress(bytes).takeIf(PairingTailnet::isDeviceAddress) ?: throw invalid()
+        return run(input, output, cancellation, receiver, { open(peerHint) }, probe, checkControl)
+    }
+
     private fun run(input: InputStream, output: OutputStream, cancellation: PairingCancellation, receiver: Boolean,
         open: (List<SavedConnection>) -> List<AutomaticRouteEndpoint>,
-        probe: (SavedConnection, PairingCancellation) -> Unit): Exchange {
+        probe: (SavedConnection, PairingCancellation) -> Unit, checkControl: () -> Unit = {}): Exchange {
         cancellation.check()
         val initiatorOffers = if (receiver) null else readReady(DataInputStream(input))
         cancellation.check()
         val endpoints = open(initiatorOffers.orEmpty())
         try {
+            checkControl()
             val ready = DataOutputStream(output)
             val local = endpoints.mapNotNull { it.readyRoute() }.sortedBy { mode(it.mode) }
             if (local.size > 2 || local.distinctBy { it.mode }.size != local.size) throw invalid()
@@ -77,10 +95,12 @@ internal object AutomaticRouteSetup {
             val remote = initiatorOffers ?: readReady(DataInputStream(input))
             val checked = verifyOffers(remote, cancellation, probe)
             cancellation.check()
+            checkControl()
             ready.writeByte(DONE)
             ready.flush()
             if (input.read() != DONE) throw invalid()
             cancellation.check()
+            checkControl()
             return Exchange(checked)
         } finally {
             endpoints.forEach { runCatching { it.close() } }

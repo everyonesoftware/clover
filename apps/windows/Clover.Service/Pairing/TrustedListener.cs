@@ -79,9 +79,21 @@ internal static class TrustedListener
         }
     }
 
-    internal static async Task RunAutomaticAsync(IReadOnlyList<PairingEndpoint> candidates, X509Certificate2 identity,
+    internal static Task RunAutomaticAsync(IReadOnlyList<PairingEndpoint> candidates, X509Certificate2 identity,
         Guid network, Func<string, bool> isEnrolled, Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current,
-        Func<IReadOnlyList<ConnectionRoute>, CancellationToken, Task> exchange, CancellationToken ct)
+        Func<IReadOnlyList<ConnectionRoute>, CancellationToken, Task> exchange, CancellationToken ct) =>
+        RunAutomaticCoreAsync(candidates, identity, network, isEnrolled, current, exchange, ct, null);
+
+    internal static Task RunPeerAutomaticAsync(IReadOnlyList<PairingEndpoint> candidates, X509Certificate2 identity,
+        Func<string, bool> isEnrolled, Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current,
+        Func<IReadOnlyList<ConnectionRoute>, CancellationToken, Task> exchange, CancellationToken ct,
+        IReadOnlyDictionary<PairingMode, IPAddress> peerSources) =>
+        RunAutomaticCoreAsync(candidates, identity, null, isEnrolled, current, exchange, ct, peerSources);
+
+    private static async Task RunAutomaticCoreAsync(IReadOnlyList<PairingEndpoint> candidates, X509Certificate2 identity,
+        Guid? network, Func<string, bool> isEnrolled, Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current,
+        Func<IReadOnlyList<ConnectionRoute>, CancellationToken, Task> exchange, CancellationToken ct,
+        IReadOnlyDictionary<PairingMode, IPAddress>? peerSources)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var bound = new List<(PairingEndpoint Endpoint, TcpListener Listener)>();
@@ -94,19 +106,22 @@ internal static class TrustedListener
                 ct.ThrowIfCancellationRequested();
                 try
                 {
-                    if (bound.Any(item => item.Endpoint.Mode == endpoint.Mode || item.Endpoint.Scope.Address.Equals(endpoint.Scope.Address)) ||
+                    if ((peerSources is not null && !peerSources.ContainsKey(endpoint.Mode)) ||
+                        bound.Any(item => item.Endpoint.Mode == endpoint.Mode || item.Endpoint.Scope.Address.Equals(endpoint.Scope.Address)) ||
                         !current(endpoint).Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
                     bound.Add((endpoint, PairingDiscovery.ListenManual(endpoint, AutomaticRouteSetup.Port)));
                 }
                 catch (Exception error) when (error is SocketException or PairingEndpointException or NetworkInformationException) { }
             }
             loops.AddRange(bound.Select(item => ServeAsync(item.Listener, item.Endpoint, identity, network, current, isEnrolled,
-                PairingDiscovery.AcceptSelectedAsync, lifetime.Token, automatic: true)));
+                PairingDiscovery.AcceptSelectedAsync, lifetime.Token, automatic: true, exactSource: peerSources?[item.Endpoint.Mode])));
             var routes = bound.Select(item => new ConnectionRoute(item.Endpoint.Mode, item.Endpoint.Scope.Address.ToString(),
                 AutomaticRouteSetup.Port)).ToArray();
             exchanging = exchange(routes, lifetime.Token);
-            // A listening socket failure ends the optional phase; a refused TLS peer doesn't.
-            await (await Task.WhenAny(loops.Append(exchanging)).ConfigureAwait(false)).ConfigureAwait(false);
+            // Peer modes are independent: a failed check listener doesn't discard another
+            // mode's verification. Legacy pairing retains its original listener outcome.
+            if (network is null) await exchanging.ConfigureAwait(false);
+            else await (await Task.WhenAny(loops.Append(exchanging)).ConfigureAwait(false)).ConfigureAwait(false);
         }
         finally
         {
@@ -117,22 +132,29 @@ internal static class TrustedListener
         }
     }
 
-    private static async Task ServeAsync(TcpListener listener, PairingEndpoint endpoint, X509Certificate2 identity, Guid network,
+    private static async Task ServeAsync(TcpListener listener, PairingEndpoint endpoint, X509Certificate2 identity, Guid? network,
         Func<PairingEndpoint, IReadOnlyList<PairingEndpoint>> current, Func<string, bool> isEnrolled,
         Func<TcpListener, PairingEndpoint, Func<IReadOnlyList<PairingEndpoint>>, CancellationToken, Task<TcpClient>> accept,
-        CancellationToken token, bool automatic = false, Func<TcpClient, Stream, Action, CancellationToken, Task>? refresh = null)
+        CancellationToken token, bool automatic = false, Func<TcpClient, Stream, Action, CancellationToken, Task>? refresh = null,
+        IPAddress? exactSource = null)
     {
         while (true)
         {
             // On an adapter that loses isolation during setup, never hand a socket to TLS.
             using var peer = await accept(listener, endpoint, Current, token).ConfigureAwait(false);
+            if (exactSource is not null && !exactSource.Equals((peer.Client.RemoteEndPoint as IPEndPoint)?.Address)) continue;
             using var session = CancellationTokenSource.CreateLinkedTokenSource(token);
             session.CancelAfter(TimeSpan.FromSeconds(5));
             try
             {
                 PairingDiscovery.SetOutgoingInterface(peer.Client, endpoint.Scope.InterfaceIndex);
                 if (automatic && endpoint.Mode == PairingMode.Lan) peer.Client.Ttl = 1;
-                await TrustedConnectionProtocol.ReplyAsync(peer, identity, network, IsEnrolled, session.Token,
+                if (network is null)
+                {
+                    await TrustedConnectionProtocol.ReplyPeerAsync(peer, identity, IsEnrolled, session.Token).ConfigureAwait(false);
+                    continue;
+                }
+                await TrustedConnectionProtocol.ReplyAsync(peer, identity, network.Value, IsEnrolled, session.Token,
                     refresh is null ? null : async (stream, _) =>
                     {
                         if (session.IsCancellationRequested) session.Token.ThrowIfCancellationRequested();
@@ -141,7 +163,8 @@ internal static class TrustedListener
                     }).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested && session.IsCancellationRequested) { }
-            catch (Exception error) when (error is AuthenticationException or InvalidDataException or IOException or SocketException)
+            catch (Exception error) when (error is AuthenticationException or InvalidDataException or IOException or SocketException ||
+                (network is null && AutomaticRouteSetup.IsRouteFailure(error)))
             {
                 token.ThrowIfCancellationRequested();
                 // A rejected or disconnected peer does not close either listener or change trust.
@@ -164,8 +187,15 @@ internal static class TrustedListener
                 throw new ConnectionUnavailableException("The listener lost its selected network scope. Saved routes were kept.");
             }
 
-            bool IsEnrolled(string fingerprint) => !session.IsCancellationRequested &&
-                Current().Any(e => PairingNetwork.SameEndpoint(e, endpoint)) && isEnrolled(fingerprint);
+            bool IsEnrolled(string fingerprint)
+            {
+                if (session.IsCancellationRequested) return false;
+                var active = Current();
+                bool scoped = exactSource is null ? active.Any(e => PairingNetwork.SameEndpoint(e, endpoint)) :
+                    peer.Client.LocalEndPoint is IPEndPoint local && peer.Client.RemoteEndPoint is IPEndPoint remote &&
+                    exactSource.Equals(remote.Address) && PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, active);
+                return scoped && isEnrolled(fingerprint);
+            }
         }
     }
 }

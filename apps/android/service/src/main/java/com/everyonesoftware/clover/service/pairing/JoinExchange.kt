@@ -15,6 +15,7 @@ import java.util.concurrent.Executor
 import java.util.concurrent.FutureTask
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -122,6 +123,9 @@ internal class PairingWork<T>(name: String, executor: Executor? = null, action: 
     override fun close() { task.cancel(true) }
 }
 
+internal inline fun <T> pairingFutureResult(get: () -> T): T = try { get() }
+catch (e: ExecutionException) { throw (e.cause ?: e) }
+
 // Single-use capability. Close the raw socket (not SSLSocket) to interrupt even a blocked handshake.
 internal class PairingCancellation {
     @Volatile var confirmedEnrollment = false
@@ -157,8 +161,7 @@ internal class PairingCancellation {
         write()
     }
 
-    private fun <T> get(future: CompletableFuture<T>): T = try { future.get() }
-    catch (e: ExecutionException) { throw (e.cause ?: e) }
+    private fun <T> get(future: CompletableFuture<T>): T = pairingFutureResult { future.get() }
 
     fun awaitEither(first: CompletableFuture<*>, second: CompletableFuture<*>) {
         get(CompletableFuture.anyOf(first, second, stopped))
@@ -172,8 +175,10 @@ internal class PairingCancellation {
     }
 
     fun awaitUntil(future: CompletableFuture<*>, remainingMs: Long) {
-        try { CompletableFuture.anyOf(future, stopped).get(remainingMs.coerceAtLeast(0), TimeUnit.MILLISECONDS) }
-        catch (_: java.util.concurrent.TimeoutException) { }
+        pairingFutureResult {
+            try { CompletableFuture.anyOf(future, stopped).get(remainingMs.coerceAtLeast(0), TimeUnit.MILLISECONDS) }
+            catch (_: TimeoutException) { }
+        }
         check()
     }
 

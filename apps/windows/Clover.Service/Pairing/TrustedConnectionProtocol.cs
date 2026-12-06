@@ -13,12 +13,23 @@ internal static class TrustedConnectionProtocol
 {
     private static readonly SslApplicationProtocol Protocol = new("storage-connection/1");
     private static readonly SslApplicationProtocol RefreshProtocol = new("storage-route-refresh/1");
+    private static readonly SslApplicationProtocol PeerProtocol = new("storage-peer-connection/1");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
 
-    internal static async Task ReplyAsync(TcpClient connection, X509Certificate2 identity, Guid network,
-        Func<string, bool> isEnrolled, CancellationToken ct, Func<Stream, CancellationToken, Task>? refresh = null)
+    internal static Task ReplyPeerAsync(TcpClient connection, X509Certificate2 identity, Func<string, bool> isEnrolled,
+        CancellationToken ct) => ReplyCoreAsync(connection, identity, PeerMessage(), PeerProtocol, isEnrolled, ct, null);
+
+    internal static Task CheckPeerAsync(TcpClient connection, X509Certificate2 identity, string pin,
+        CancellationToken ct, TimeSpan? timeBudget = null) => CheckCoreAsync(connection, identity, PeerMessage(),
+            PeerProtocol, pin, ct, timeBudget, null);
+
+    internal static Task ReplyAsync(TcpClient connection, X509Certificate2 identity, Guid network,
+        Func<string, bool> isEnrolled, CancellationToken ct, Func<Stream, CancellationToken, Task>? refresh = null) =>
+        ReplyCoreAsync(connection, identity, Message(network), Protocol, isEnrolled, ct, refresh);
+
+    private static async Task ReplyCoreAsync(TcpClient connection, X509Certificate2 identity, byte[] expected,
+        SslApplicationProtocol protocol, Func<string, bool> isEnrolled, CancellationToken ct, Func<Stream, CancellationToken, Task>? refresh)
     {
-        var expected = Message(network);
         using var tls = new SslStream(connection.GetStream());
         await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
         {
@@ -27,30 +38,35 @@ internal static class TrustedConnectionProtocol
             RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && isEnrolled(Fingerprint(cert)),
             CertificateChainPolicy = ChainPolicy(),
             EnabledSslProtocols = Versions,
-            ApplicationProtocols = refresh is null ? [Protocol] : [RefreshProtocol, Protocol],
+            ApplicationProtocols = refresh is null ? [protocol] : [RefreshProtocol, protocol],
             AllowTlsResume = false,
             AllowRenegotiation = false,
         }, ct).ConfigureAwait(false);
         bool refreshing = refresh is not null && tls.NegotiatedApplicationProtocol == RefreshProtocol;
-        string peer = VerifyTls(tls, identity, refreshing ? RefreshProtocol : Protocol);
+        string peer = VerifyTls(tls, identity, refreshing ? RefreshProtocol : protocol);
         var request = new byte[expected.Length];
         await tls.ReadExactlyAsync(request, ct).ConfigureAwait(false);
         if (!request.AsSpan().SequenceEqual(expected)) throw new InvalidDataException("Wrong trusted connection network or message.");
         if (!isEnrolled(peer)) throw new AuthenticationException("The device is no longer enrolled on this Clover network.");
         await tls.WriteAsync(expected, ct).ConfigureAwait(false);
+        if (protocol == PeerProtocol) await tls.ShutdownAsync().WaitAsync(ct).ConfigureAwait(false);
         if (refreshing) await refresh!(tls, ct).ConfigureAwait(false);
     }
 
-    internal static async Task CheckAsync(TcpClient connection, X509Certificate2 identity, Guid network,
+    internal static Task CheckAsync(TcpClient connection, X509Certificate2 identity, Guid network,
         string coordinatorFingerprint, CancellationToken ct, TimeSpan? timeBudget = null,
-        Func<Stream, CancellationToken, Task>? refresh = null)
+        Func<Stream, CancellationToken, Task>? refresh = null) => CheckCoreAsync(connection, identity, Message(network),
+        refresh is null ? Protocol : RefreshProtocol, coordinatorFingerprint, ct, timeBudget, refresh);
+
+    private static async Task CheckCoreAsync(TcpClient connection, X509Certificate2 identity, byte[] request,
+        SslApplicationProtocol protocol, string coordinatorFingerprint, CancellationToken ct, TimeSpan? timeBudget,
+        Func<Stream, CancellationToken, Task>? refresh)
     {
-        var request = Message(network);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         if (timeBudget is { } budget) deadline.CancelAfter(budget);
         var token = deadline.Token;
         int sawCertificate = 0;
-        var protocol = refresh is null ? Protocol : RefreshProtocol;
+
         using var tls = new SslStream(connection.GetStream());
         try
         {
@@ -133,6 +149,8 @@ internal static class TrustedConnectionProtocol
     };
 
     private static string Fingerprint(X509Certificate cert) => cert.GetCertHashString(HashAlgorithmName.SHA256);
+
+    private static byte[] PeerMessage() => [1, ..new byte[16]];
 
     private static byte[] Message(Guid network)
     {
