@@ -16,13 +16,9 @@ test('both Updates cards opt into their normal app palette before mounting the s
   const browser = read('WindowsUpdateSettings.cs');
   assert.match(browser, /panel\.SetBadgeColors\(.*root\.Resources\["Accent"\].*\);[\s\S]*?Content = panel\.View/);
   const clover = read('../Clover.Service/Pairing/CloverUpdateSettings.cs').replaceAll('\r\n', '\n');
-  const normalTheme = read('../Clover.Service/ServiceTheme.xaml').split('<ResourceDictionary x:Key="HighContrast">')[0];
-  const normalColor = key => {
-    const brush = normalTheme.match(new RegExp(`x:Key="${key}" Color="#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})"`, 'i'));
-    assert.ok(brush, `Missing normal Service brush: ${key}`);
-    return brush.slice(1).map(hex => `0x${hex.toUpperCase()}`).join(', ');
-  };
-  assert.ok(clover.includes(`panel.SetBadgeColors(ColorHelper.FromArgb(255, ${normalColor('AccentButtonBackground')}),\n            ColorHelper.FromArgb(255, ${normalColor('AccentButtonForeground')}));`));
+  assert.match(clover, /panel\.SetBadgeColors\(ServiceApplication\.NormalBrushColor\("AccentButtonBackground"\),\s*ServiceApplication\.NormalBrushColor\("AccentButtonForeground"\)\);/);
+  const app = read('../Clover.Service/ServiceApplication.cs');
+  assert.match(app, /normalTheme\s*=\s*\(ResourceDictionary\)serviceTheme\.ThemeDictionaries\["Default"\]/);
   assert.match(clover, /panel\.SetBadgeColors\([\s\S]*?host\.Content = panel\.View/);
 });
 test('Clover Devices opens a Settings page with the shared current-version panel', () => {

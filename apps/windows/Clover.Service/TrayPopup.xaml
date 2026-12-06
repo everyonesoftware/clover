@@ -3,7 +3,7 @@
   <Grid.Resources>
     <ResourceDictionary>
       <Style x:Key="RunningStatus" TargetType="TextBlock">
-        <Setter Property="Foreground" Value="{ThemeResource CloverTrayRunning}" />
+        <Setter Property="Foreground" Value="{ThemeResource TrayRunning}" />
       </Style>
       <Style x:Key="ErrorStatus" TargetType="TextBlock">
         <Setter Property="Foreground" Value="{ThemeResource TrayError}" />
@@ -28,13 +28,12 @@
       </Style>
     </ResourceDictionary>
   </Grid.Resources>
-  <Border Background="{ThemeResource CloverTrayBackground}" BorderBrush="{ThemeResource CloverTrayDivider}"
+  <Border Background="{ThemeResource TrayBackground}" BorderBrush="{ThemeResource TrayDivider}"
           BorderThickness="1" CornerRadius="8" IsHitTestVisible="False" />
   <ScrollViewer HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
     <StackPanel Padding="7" Spacing="4">
       <Button x:Name="OpenClover" AutomationProperties.Name="Open Clover" ToolTipService.ToolTip="Open Clover"
-              Style="{StaticResource ServicePrimaryButton}" Background="{ThemeResource CloverTrayHeader}"
-              BorderBrush="{ThemeResource CloverTrayDivider}" HorizontalAlignment="Stretch"
+              Style="{StaticResource ServicePrimaryButton}" HorizontalAlignment="Stretch"
               HorizontalContentAlignment="Stretch" Padding="9,4" MinHeight="44">
         <Grid ColumnSpacing="8">
           <Grid.ColumnDefinitions>
@@ -48,7 +47,7 @@
           <FontIcon Grid.Column="2" Glyph="&#xE76C;" AutomationProperties.AccessibilityView="Raw" />
         </Grid>
       </Button>
-      <Border Height="1" Background="{ThemeResource CloverTrayDivider}" />
+      <Border Height="1" Background="{ThemeResource TrayDivider}" />
       <Grid Padding="10,0" ColumnSpacing="7" MinHeight="36">
         <Grid.ColumnDefinitions>
           <ColumnDefinition Width="Auto" />
@@ -81,7 +80,7 @@
         <ToggleSwitch x:Name="Startup" Grid.Column="2" AutomationProperties.Name="Launch on Startup"
                       MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
       </Grid>
-      <Border Height="1" Background="{ThemeResource CloverTrayDivider}" />
+      <Border Height="1" Background="{ThemeResource TrayDivider}" />
       <Button x:Name="Quit" Style="{StaticResource TrayAction}" AutomationProperties.Name="Quit Clover">
         <StackPanel Orientation="Horizontal" Spacing="10">
           <FontIcon Glyph="&#xE7E8;" AutomationProperties.AccessibilityView="Raw" />

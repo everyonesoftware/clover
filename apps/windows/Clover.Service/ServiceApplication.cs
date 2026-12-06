@@ -2,6 +2,8 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Markup;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
 
 namespace Clover.Service;
 
@@ -10,6 +12,10 @@ public sealed partial class ServiceApplication : Application, IXamlMetadataProvi
     private readonly Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider metadata = new();
     private readonly NativeTrayWindow tray;
     private readonly Action<Exception> startupFailed;
+    private ResourceDictionary normalTheme = null!;
+
+    internal static Color NormalBrushColor(string key) =>
+        ((SolidColorBrush)((ServiceApplication)Current).normalTheme[key]).Color;
 
     private ServiceApplication(NativeTrayWindow tray, Action<Exception> startupFailed)
     {
@@ -43,7 +49,9 @@ public sealed partial class ServiceApplication : Application, IXamlMetadataProvi
             using var theme = typeof(ServiceApplication).Assembly.GetManifestResourceStream("Clover.Service.ServiceTheme.xaml")
                 ?? throw new InvalidOperationException("The Clover Service theme is missing.");
             using var reader = new StreamReader(theme);
-            Resources.MergedDictionaries.Add((ResourceDictionary)XamlReader.Load(reader.ReadToEnd()));
+            var serviceTheme = (ResourceDictionary)XamlReader.Load(reader.ReadToEnd());
+            Resources.MergedDictionaries.Add(serviceTheme);
+            normalTheme = (ResourceDictionary)serviceTheme.ThemeDictionaries["Default"];
             tray.Initialize();
         }
         catch (Exception error)

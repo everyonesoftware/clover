@@ -1,6 +1,5 @@
 using System.Reflection;
 using EveryoneSoftware.WindowsCommon;
-using Microsoft.UI;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml.Controls;
 using Clover.Browser; // Shared updater source; no Browser assembly dependency.
@@ -22,8 +21,8 @@ internal sealed class CloverUpdateSettings : IDisposable
             ?? assembly.GetName().Version?.ToString() ?? "unknown";
         panel = new WindowsUpdatesPanel("Clover", version);
         // Use ServiceTheme's normal accent pair even when starting in high contrast.
-        panel.SetBadgeColors(ColorHelper.FromArgb(255, 0x2A, 0x46, 0x45),
-            ColorHelper.FromArgb(255, 0xE0, 0xF7, 0xEE));
+        panel.SetBadgeColors(ServiceApplication.NormalBrushColor("AccentButtonBackground"),
+            ServiceApplication.NormalBrushColor("AccentButtonForeground"));
         var backend = new WindowsUpdateBackend(new WindowsGithubSource(), null, quit);
         controller = new WindowsUpdateController(backend, () => canRestart() ? Task.CompletedTask
             : Task.FromException(new InvalidOperationException("Clover is busy.")));

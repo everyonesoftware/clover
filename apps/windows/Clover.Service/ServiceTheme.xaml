@@ -2,33 +2,29 @@
                     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
   <ResourceDictionary.ThemeDictionaries>
     <ResourceDictionary x:Key="Default">
-      <SolidColorBrush x:Key="TrayBackground" Color="#202C35" />
+      <SolidColorBrush x:Key="TrayBackground" Color="#222623" />
       <SolidColorBrush x:Key="TrayText" Color="#EAF3F8" />
-      <SolidColorBrush x:Key="TrayDivider" Color="#40505B" />
-      <SolidColorBrush x:Key="TrayRunning" Color="#9ECFB6" />
+      <SolidColorBrush x:Key="TrayDivider" Color="#47604C" />
+      <SolidColorBrush x:Key="TrayRunning" Color="#9AD9A0" />
       <SolidColorBrush x:Key="TrayError" Color="#EFB779" />
       <SolidColorBrush x:Key="TrayTransition" Color="#B5CFE2" />
       <SolidColorBrush x:Key="TrayStopped" Color="#A4B7C5" />
-      <SolidColorBrush x:Key="CloverTrayBackground" Color="#222623" />
-      <SolidColorBrush x:Key="CloverTrayHeader" Color="#304237" />
-      <SolidColorBrush x:Key="CloverTrayDivider" Color="#47604C" />
-      <SolidColorBrush x:Key="CloverTrayRunning" Color="#9AD9A0" />
 
-      <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#34434E" />
-      <SolidColorBrush x:Key="SubtleButtonBackgroundPressed" Color="#40505B" />
+      <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#2B372E" />
       <StaticResource x:Key="SubtleButtonForeground" ResourceKey="TrayText" />
       <StaticResource x:Key="SubtleButtonForegroundPointerOver" ResourceKey="TrayText" />
       <StaticResource x:Key="SubtleButtonForegroundPressed" ResourceKey="TrayText" />
       <StaticResource x:Key="SubtleButtonForegroundDisabled" ResourceKey="TrayStopped" />
 
-      <SolidColorBrush x:Key="AccentButtonBackground" Color="#2A4645" />
-      <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#365855" />
-      <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#2A4645" />
+      <SolidColorBrush x:Key="AccentButtonBackground" Color="#304237" />
+      <SolidColorBrush x:Key="AccentButtonBackgroundPointerOver" Color="#3C5343" />
+      <SolidColorBrush x:Key="AccentButtonBackgroundPressed" Color="#283A2F" />
       <SolidColorBrush x:Key="AccentButtonForeground" Color="#E0F7EE" />
       <StaticResource x:Key="AccentButtonForegroundPointerOver" ResourceKey="AccentButtonForeground" />
       <StaticResource x:Key="AccentButtonForegroundPressed" ResourceKey="AccentButtonForeground" />
-      <SolidColorBrush x:Key="AccentButtonBorderBrush" Color="#4F726A" />
+      <StaticResource x:Key="AccentButtonBorderBrush" ResourceKey="TrayDivider" />
       <StaticResource x:Key="AccentButtonBorderBrushPointerOver" ResourceKey="AccentButtonBorderBrush" />
+      <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="AccentButtonBackground" />
 
       <SolidColorBrush x:Key="ToggleSwitchFillOn" Color="#A8DFC5" />
       <SolidColorBrush x:Key="ToggleSwitchFillOnPointerOver" Color="#BDEAD4" />
@@ -36,17 +32,23 @@
       <SolidColorBrush x:Key="ToggleSwitchKnobFillOn" Color="#183C31" />
       <StaticResource x:Key="ToggleSwitchKnobFillOnPointerOver" ResourceKey="ToggleSwitchKnobFillOn" />
       <StaticResource x:Key="ToggleSwitchKnobFillOnPressed" ResourceKey="ToggleSwitchKnobFillOn" />
-      <SolidColorBrush x:Key="ToggleSwitchFillOff" Color="#273744" />
-      <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="#8BA3B0" />
-      <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="#B2C6D0" />
+      <StaticResource x:Key="ToggleSwitchFillOff" ResourceKey="SubtleButtonBackgroundPointerOver" />
+      <SolidColorBrush x:Key="ToggleSwitchStrokeOff" Color="#8EA797" />
+      <SolidColorBrush x:Key="ToggleSwitchKnobFillOff" Color="#B6C8BB" />
 
       <StaticResource x:Key="ListViewItemBackgroundPointerOver" ResourceKey="SubtleButtonBackgroundPointerOver" />
       <StaticResource x:Key="ListViewItemBackgroundPressed" ResourceKey="SubtleButtonBackgroundPressed" />
       <StaticResource x:Key="ListViewItemBackgroundSelected" ResourceKey="AccentButtonBackground" />
       <StaticResource x:Key="ListViewItemBackgroundSelectedPointerOver" ResourceKey="AccentButtonBackgroundPointerOver" />
       <StaticResource x:Key="ListViewItemBackgroundSelectedPressed" ResourceKey="AccentButtonBackgroundPressed" />
+      <StaticResource x:Key="ListViewItemSelectionIndicatorBrush" ResourceKey="ToggleSwitchFillOn" />
+      <StaticResource x:Key="ListViewItemSelectionIndicatorPointerOverBrush" ResourceKey="ToggleSwitchFillOnPointerOver" />
+      <StaticResource x:Key="ListViewItemSelectionIndicatorPressedBrush" ResourceKey="ToggleSwitchFillOnPressed" />
       <StaticResource x:Key="MenuFlyoutPresenterBackground" ResourceKey="TrayBackground" />
+      <StaticResource x:Key="MenuFlyoutPresenterBorderBrush" ResourceKey="TrayDivider" />
       <StaticResource x:Key="ContentDialogBackground" ResourceKey="TrayBackground" />
+      <StaticResource x:Key="ContentDialogBorderBrush" ResourceKey="TrayDivider" />
+      <StaticResource x:Key="TextControlBorderBrushFocused" ResourceKey="ToggleSwitchFillOn" />
     </ResourceDictionary>
     <ResourceDictionary x:Key="HighContrast">
       <SolidColorBrush x:Key="TrayBackground" Color="{ThemeResource SystemColorWindowColor}" />
@@ -56,10 +58,6 @@
       <StaticResource x:Key="TrayError" ResourceKey="TrayText" />
       <StaticResource x:Key="TrayTransition" ResourceKey="TrayText" />
       <StaticResource x:Key="TrayStopped" ResourceKey="TrayText" />
-      <StaticResource x:Key="CloverTrayBackground" ResourceKey="TrayBackground" />
-      <SolidColorBrush x:Key="CloverTrayHeader" Color="{ThemeResource SystemColorButtonFaceColor}" />
-      <StaticResource x:Key="CloverTrayDivider" ResourceKey="TrayDivider" />
-      <StaticResource x:Key="CloverTrayRunning" ResourceKey="TrayText" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />

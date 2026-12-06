@@ -99,7 +99,47 @@ test('the header is solely the Clover launcher', () => {
   assert.doesNotMatch(xaml, /Text="Status"|x:Name="Error"/);
 });
 
-test('the tray restores its slate palette, command icons and group separators with native controls', () => {
+test('Clover Devices and the native tray use the same green palette', () => {
+  const output = powershell(`
+    $ErrorActionPreference='Stop'
+    $dir='./apps/windows/Clover.Service'
+    [xml]$theme=Get-Content "$dir/ServiceTheme.xaml" -Raw
+    [xml]$tray=Get-Content "$dir/TrayPopup.xaml" -Raw
+    [xml]$devices=Get-Content "$dir/Pairing/Devices.xaml" -Raw
+    $ns=[System.Xml.XmlNamespaceManager]::new($theme.NameTable)
+    $ns.AddNamespace('x','http://schemas.microsoft.com/winfx/2006/xaml')
+    $ns.AddNamespace('ui',$theme.DocumentElement.NamespaceURI)
+    function Require($doc, $path) {
+      if (-not $doc.SelectSingleNode($path,$ns)) { throw "Missing shared Clover palette binding: $path" }
+    }
+    $normal='//ui:ResourceDictionary[@x:Key="Default"]'
+    foreach ($brush in @{
+      TrayBackground='#222623'; TrayDivider='#47604C'; AccentButtonBackground='#304237'; ToggleSwitchFillOn='#A8DFC5'
+    }.GetEnumerator()) {
+      Require $theme "$normal/ui:SolidColorBrush[@x:Key='$($brush.Key)' and @Color='$($brush.Value)']"
+    }
+    Require $devices '/ui:Grid[@Background="{ThemeResource TrayBackground}"]'
+    Require $devices '//ui:Border[@Background="{ThemeResource TrayDivider}"]'
+    Require $tray '/ui:Grid/ui:Border[@Background="{ThemeResource TrayBackground}" and @BorderBrush="{ThemeResource TrayDivider}"]'
+    Require $tray '//ui:Button[@x:Name="OpenClover" and @Style="{StaticResource ServicePrimaryButton}" and not(@Background)]'
+    foreach ($key in 'ListViewItemBackgroundSelected','ListViewItemBackgroundSelectedPointerOver','ListViewItemBackgroundSelectedPressed') {
+      $accent=$key.Replace('ListViewItemBackgroundSelected','AccentButtonBackground')
+      Require $theme "$normal/ui:StaticResource[@x:Key='$key' and @ResourceKey='$accent']"
+    }
+    foreach ($suffix in '', 'PointerOver', 'Pressed') {
+      $switchBrush="ToggleSwitchFillOn$suffix"
+      $indicator='ListViewItemSelectionIndicator' + $suffix + 'Brush'
+      Require $theme "$normal/ui:StaticResource[@x:Key='$indicator' and @ResourceKey='$switchBrush']"
+    }
+    foreach ($key in 'MenuFlyoutPresenterBackground','ContentDialogBackground') {
+      Require $theme "$normal/ui:StaticResource[@x:Key='$key' and @ResourceKey='TrayBackground']"
+    }
+    Write-Output 'CLOVER_PALETTE_SHARED'
+  `);
+  assert.match(output, /CLOVER_PALETTE_SHARED/);
+});
+
+test('the tray retains command icons and group separators with native controls', () => {
   const output = powershell(`
     $ErrorActionPreference='Stop'
     $dir='./apps/windows/Clover.Service'
@@ -114,8 +154,7 @@ test('the tray restores its slate palette, command icons and group separators wi
     $tray = $markup
     [xml]$markup=Get-Content "$dir/ServiceTheme.xaml" -Raw
     foreach ($brush in @{
-      TrayBackground='#202C35'; TrayDivider='#40505B'; TrayRunning='#9ECFB6'; TrayError='#EFB779';
-      TrayTransition='#B5CFE2'; TrayStopped='#A4B7C5'; AccentButtonBackground='#2A4645'; ToggleSwitchFillOn='#A8DFC5'
+      TrayRunning='#9AD9A0'; TrayError='#EFB779'; TrayTransition='#B5CFE2'; TrayStopped='#A4B7C5'
     }.GetEnumerator()) {
       Require "//ui:ResourceDictionary[@x:Key='Default']/ui:SolidColorBrush[@x:Key='$($brush.Key)' and @Color='$($brush.Value)']"
     }
@@ -124,7 +163,6 @@ test('the tray restores its slate palette, command icons and group separators wi
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:StaticResource[@x:Key="ListViewItemBackgroundSelected" and @ResourceKey="SubtleButtonBackgroundPointerOver"]'
     Require '//ui:Style[@x:Key="ServicePrimaryButton" and @BasedOn="{StaticResource AccentButtonStyle}"]'
     $markup = $tray
-    Require '/ui:Grid/ui:Border[@Background="{ThemeResource CloverTrayBackground}"]'
     Require '//ui:*[@x:Name="OpenClover" and @Style="{StaticResource ServicePrimaryButton}"][not(.//*[@x:Name="Status"])]'
     Require '//ui:*[@Source="ms-appx:///Assets/Clover.png"]'
     Require '//ui:Ellipse[@Fill="{Binding Foreground, ElementName=Status}"]'
@@ -133,12 +171,12 @@ test('the tray restores its slate palette, command icons and group separators wi
     }
     Require '//ui:ToggleSwitch[@x:Name="Startup" and @AutomationProperties.Name="Launch on Startup"]/parent::ui:Grid/ui:FontIcon'
     Require '//ui:TextBlock[@x:Name="Status"]/parent::ui:Grid[ui:Button[@x:Name="StartStop" and @Grid.Column="2"]/ui:FontIcon and ui:Button[@x:Name="Restart" and @Grid.Column="3"]/ui:FontIcon]'
-    Require '//ui:*[@Background="{ThemeResource CloverTrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
+    Require '//ui:*[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
     Write-Output 'TRAY_APPEARANCE_PARSED'
   `);
   assert.match(output, /TRAY_APPEARANCE_PARSED/);
   const app = read('apps/windows/Clover.Service/ServiceApplication.cs');
-  assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Clover\.Service\.ServiceTheme\.xaml[\s\S]*?Resources\.MergedDictionaries\.Add\(\(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\)\);\s*tray\.Initialize\(\)/);
+  assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Clover\.Service\.ServiceTheme\.xaml[\s\S]*?var serviceTheme = \(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\);\s*Resources\.MergedDictionaries\.Add\(serviceTheme\);[\s\S]*?tray\.Initialize\(\)/);
   const native = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
   assert.match(native, /view\.StartStopGlyph\.Glyph = running \? "\\uE71A" : "\\uE768"/);
   assert.match(native, /startStopLabel = running \? "Stop service" : "Start service"/);
