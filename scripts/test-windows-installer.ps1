@@ -17,7 +17,7 @@ $startupKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
 $startupValue = 'Everyonesoftware.Clover.Service'
 $startupCommand = '"' + [IO.Path]::GetFullPath($serviceExe) + '"'
 $mutated = $false
-$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
+$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; startupFailureRelaunchVerified=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
 function Write-Evidence($Value, [string]$Name) { ConvertTo-Json -InputObject $Value -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence $Name) -Encoding utf8 }
 function Get-StartupRegistration {
     $key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($startupKey)
@@ -63,6 +63,45 @@ function Get-Elements([int]$ProcessId, [string]$Title) {
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ProcessIdProperty,$ProcessId),
         [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,$Title))
     [Windows.Automation.AutomationElement]::RootElement.FindAll([Windows.Automation.TreeScope]::Children,$condition)
+}
+function Wait-TrayMenu($Service, [DateTime]$Deadline) {
+    do {
+        $Service.Refresh(); if ($Service.HasExited) { throw "Installed Clover exited: $($Service.ExitCode)" }
+        foreach ($candidate in @(Get-Elements $Service.Id 'Clover')) {
+            if ($candidate.Current.IsOffscreen -or -not $candidate.Current.NativeWindowHandle) { continue }
+            $elements=$candidate.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
+            $shown=@($elements | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 -and $_.Current.BoundingRectangle.Height -gt 0 })
+            $open=@($shown | Where-Object { $_.Current.Name -ceq 'Open Clover' -and $_.Current.IsEnabled })
+            $quit=@($shown | Where-Object { $_.Current.Name -ceq 'Quit Clover' -and $_.Current.IsEnabled -and $_.Current.ControlType -eq [Windows.Automation.ControlType]::Button })
+            if ($open.Count -ne 1 -or $quit.Count -ne 1) { continue }
+            if (@($shown | Where-Object { $_.Current.Name -match '^(Status(:.*)?|Launch on Startup|(?:Start|Stop|Restart) service)$' }).Count) {
+                throw 'A retired tray row is still visible'
+            }
+            $handle=[IntPtr]::new($candidate.Current.NativeWindowHandle)
+            $native=[CloverSmoke.Native]::ReadConsentWindow($handle)
+            if (-not $native.Visible -or $native.ProcessId -ne $Service.Id) { continue }
+            return [pscustomobject]@{ window=$candidate; open=$open[0]; quit=$quit[0]; handle=$handle }
+        }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $Deadline)
+    throw 'No realized running Clover tray menu'
+}
+function Send-TrayCallback([IntPtr]$Receiver, [int]$ServiceProcessId, [IntPtr]$Anchor, [int]$Code) {
+    $owner=[CloverSmoke.Native]::ReadConsentWindow($Receiver)
+    if (-not $owner.Exists -or $owner.ProcessId -ne $ServiceProcessId -or $owner.ClassName -cne 'Clover.Service.TrayHost') { throw 'Lost the installed Clover tray callback target' }
+    if (-not [CloverSmoke.Native]::PostMessage($Receiver,0x8001,$Anchor,[IntPtr]::new($Code))) { throw 'Clover tray callback did not post' }
+}
+function Wait-TrayDismissal($Service, [IntPtr]$Handle) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(6)
+    do {
+        $Service.Refresh(); if ($Service.HasExited) { throw 'Clover exited instead of dismissing its popup' }
+        $native=[CloverSmoke.Native]::ReadConsentWindow($Handle)
+        if (-not $native.Exists -or $native.ProcessId -ne $Service.Id) { throw 'Clover destroyed or replaced the popup instead of hiding it' }
+        $visible=@(Get-Elements $Service.Id 'Clover' | Where-Object { $_.Current.NativeWindowHandle -eq $Handle.ToInt64() -and -not $_.Current.IsOffscreen })
+        if (-not $native.Visible -and $visible.Count -eq 0) { return }
+        Start-Sleep -Milliseconds 150
+    } while ([DateTime]::UtcNow -lt $deadline)
+    throw 'Second callback did not dismiss the realized Clover tray menu'
 }
 function Get-ConsentBrowserText($Dialog) {
     $Dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
@@ -267,7 +306,14 @@ namespace CloverSmoke {
   public string ClassName,Title;
  }
  public static class Native {
-  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
+ [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
+ [StructLayout(LayoutKind.Sequential)] private struct IconIdentifier { public uint Size; public IntPtr Hwnd; public uint Id; public Guid Guid; }
+ [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref IconIdentifier id,out RECT rect);
+ [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint pid);
+ public static bool ReadTrayIcon(IntPtr hwnd,out RECT rect) {
+  var id=new IconIdentifier { Size=(uint)Marshal.SizeOf(typeof(IconIdentifier)), Hwnd=hwnd, Id=1 };
+  return Shell_NotifyIconGetRect(ref id,out rect)==0 && rect.Right>rect.Left && rect.Bottom>rect.Top;
+ }
   [DllImport("dwmapi.dll")] public static extern int DwmGetWindowAttribute(IntPtr h,int a,out RECT r,int n);
   [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
@@ -322,35 +368,69 @@ namespace CloverSmoke {
     $links=@(Get-CloverLinks)
     if (-not @($links | Where-Object {$_.target.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)}).Count) { throw 'No task-install shortcut' }
     Write-Evidence $links 'shortcuts.json'; $summary.installVerified=$true
+    # Fail the real runner before repository health or pipe creation, without a
+    # production fault switch or a pre-existing profile. Repair the same install.
+    $null=New-Item -ItemType Directory -Path $profile
+    $startupBlocker=Join-Path $profile 'staging'
+    $null=New-Item -ItemType File -Path $startupBlocker
+    $faultLog=Join-Path $evidence 'startup-fault-stderr.txt'
+    $faulted=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'startup-fault-stdout.txt') -RedirectStandardError $faultLog
+    if (-not $faulted.WaitForExit(20000)) { throw 'Startup fault left the tray host alive and holding its singleton' }
+    if ((Get-Content -LiteralPath $faultLog -Raw) -notmatch 'Clover service error:[^\r\n]*staging') { throw 'Clover did not report the intended startup fault' }
+    Remove-Item -LiteralPath $startupBlocker
     $service=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'service-stdout.txt') -RedirectStandardError (Join-Path $evidence 'service-stderr.txt')
-    $deadline=[DateTime]::UtcNow.AddSeconds(40); $window=$null; $open=$null
-    $area=[Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-    $anchor=[IntPtr]::new((($area.Bottom - 1) -band 65535) * 65536L + (($area.Right - 1) -band 65535))
-    $selection=[IntPtr]::new(0x10401) # v4 notification ID 1, NIN_KEYSELECT
-    $posted=$false
+    $deadline=[DateTime]::UtcNow.AddSeconds(40); $anchor=$null
     while([DateTime]::UtcNow -lt $deadline) {
         $service.Refresh(); if($service.HasExited){throw "Installed Clover exited: $($service.ExitCode)"}
-        foreach ($candidate in @(Get-Elements $service.Id 'Clover')) {
-            if ($candidate.Current.IsOffscreen -or -not $candidate.Current.NativeWindowHandle) { continue }
-            $elements=$candidate.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition)
-            $shown=@($elements | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.BoundingRectangle.Width -gt 0 })
-            $open=@($shown | Where-Object { $_.Current.Name -ceq 'Open Clover' -and $_.Current.IsEnabled })
-            if ($open.Count -eq 1 -and @($shown | Where-Object { $_.Current.Name -ceq 'Status: Running' }).Count -and
-                @($shown | Where-Object { $_.Current.Name -ceq 'Stop service' -and $_.Current.IsEnabled }).Count -and
-                @($shown | Where-Object { $_.Current.Name -ceq 'Restart service' -and $_.Current.IsEnabled }).Count) { $window=$candidate; break }
-        }
-        if($window){break}
-        if (-not $posted) {
-            $receiver=[CloverSmoke.Native]::FindWindow('Clover.Service.TrayHost','Clover')
-            if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id) {
-                $posted=[CloverSmoke.Native]::PostMessage($receiver,0x8001,$anchor,$selection)
-            }
+        $receiver=[CloverSmoke.Native]::FindWindow('Clover.Service.TrayHost','Clover')
+        $rect=[CloverSmoke.Native+RECT]::new()
+        if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id -and
+            [CloverSmoke.Native]::ReadTrayIcon($receiver,[ref]$rect)) {
+            $x=[int][Math]::Floor(($rect.Left + $rect.Right) / 2); $y=[int][Math]::Floor(($rect.Top + $rect.Bottom) / 2)
+            $anchor=[IntPtr]::new(($y -band 65535) * 65536L + ($x -band 65535))
+            break
         }
         Start-Sleep -Milliseconds 250
     }
-    if(-not $window){throw 'No realized running Clover tray menu'}
+    if ($null -eq $anchor) { throw 'No Explorer registration for the relaunched Clover service' }
+    # Explorer may keep the icon in overflow (including while reporting a rect).
+    # Prove callback handling and realized WinUI behavior, not Explorer hit-testing.
+    $codes=[ordered]@{ 'NIN_SELECT'=0x10400; 'WM_CONTEXTMENU'=0x1007b }
+    $toggles=@(foreach ($callback in $codes.GetEnumerator()) {
+        Send-TrayCallback $receiver $service.Id $anchor $callback.Value
+        $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(8))
+        Send-TrayCallback $receiver $service.Id $anchor $callback.Value
+        Wait-TrayDismissal $service $menu.handle
+        [ordered]@{ callback=$callback.Key; packedCode=$callback.Value; popupHwnd=$menu.handle.ToInt64(); shown=$true; dismissed=$true }
+    })
+    Write-Evidence @{ mode='InjectedShellCallbacksWithUIA'; explorerPointerInputVerified=$false; receiverHwnd=$receiver.ToInt64(); servicePid=$service.Id; toggles=$toggles } 'tray-activation.json'
+    Send-TrayCallback $receiver $service.Id $anchor 0x10401 # NIN_KEYSELECT, not a physical keystroke
+    $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(8))
+    $window=$menu.window
     Save-WindowScreenshot $window; $summary.trayVerified=$true
-    $pattern=$open[0].GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
+    $menu.quit.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $deadline=[DateTime]::UtcNow.AddSeconds(8); $cancel=$null
+    do {
+        $buttons=@($window.FindAll([Windows.Automation.TreeScope]::Descendants,
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::Button)) |
+            Where-Object { -not $_.Current.IsOffscreen -and $_.Current.IsEnabled -and $_.Current.BoundingRectangle.Height -gt 0 })
+        $confirm=@($buttons | Where-Object { $_.Current.Name -ceq 'Quit' })
+        $dismiss=@($buttons | Where-Object { $_.Current.Name -ceq 'Cancel' })
+        if ($confirm.Count -eq 1 -and $dismiss.Count -eq 1) { $cancel=$dismiss[0]; break }
+        Start-Sleep -Milliseconds 200
+    } until ([DateTime]::UtcNow -ge $deadline)
+    if (-not $cancel) { throw 'Quit confirmation did not show usable Quit and Cancel buttons' }
+    $cancel.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
+    $deadline=[DateTime]::UtcNow.AddSeconds(8)
+    do {
+        $remainingCancel=$window.FindFirst([Windows.Automation.TreeScope]::Descendants,
+            [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Cancel'))
+        if (-not $remainingCancel -or $remainingCancel.Current.IsOffscreen) { break }
+        Start-Sleep -Milliseconds 200
+    } until ([DateTime]::UtcNow -ge $deadline)
+    if ($remainingCancel -and -not $remainingCancel.Current.IsOffscreen) { throw 'Quit confirmation did not dismiss on Cancel' }
+    $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(5))
+    $pattern=$menu.open.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     $pattern.Invoke()
     $deadline=[DateTime]::UtcNow.AddSeconds(10)
     do {
@@ -362,6 +442,22 @@ namespace CloverSmoke {
         if (-not $summary.devicesVerified) { Start-Sleep -Milliseconds 200 }
     } until ($summary.devicesVerified -or [DateTime]::UtcNow -ge $deadline)
     if (-not $summary.devicesVerified) { throw 'Clover header did not open the Devices view' }
+    # Independently verify the actual per-user listener belongs to this install.
+    # The production listener is only created after the repository health check.
+    # No Browser approval or special service mode is required to connect.
+    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $suffix=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sid))).Substring(0,24)
+    $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','LOCAL\Everyonesoftware.Clover.v1.' + $suffix,
+        [IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::CurrentUserOnly,[Security.Principal.TokenImpersonationLevel]::Identification)
+    try {
+        $pipe.Connect(5000)
+        [uint32]$serverProcess=0
+        if (-not [CloverSmoke.Native]::GetNamedPipeServerProcessId($pipe.SafePipeHandle,[ref]$serverProcess) -or $serverProcess -ne $service.Id) {
+            throw 'The Clover listener does not belong to the task-owned service'
+        }
+    } finally { $pipe.Dispose() }
+    $summary.startupFailureRelaunchVerified=$true
+    Write-Evidence @{ failedPid=$faulted.Id; failedExitCode=$faulted.ExitCode; relaunchedPid=$service.Id; pipeServerPid=$serverProcess } 'startup-failure-relaunch.json'
     # Leave the healthy service active: uninstall must run the real Velopack
     # shutdown hook rather than pass only because this test pre-stopped it.
     $ownedServices=@(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -ieq $serviceExe })

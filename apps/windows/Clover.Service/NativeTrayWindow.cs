@@ -3,11 +3,9 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
-using Microsoft.UI.Xaml.Automation;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Markup;
-using Clover.Client;
 using Clover.Service.Pairing;
 using Windows.System;
 using static Clover.Service.TrayWin32;
@@ -20,11 +18,9 @@ internal sealed class NativeTrayWindow : IDisposable
     // messages only; both visible windows run on the WinUI STA.
     private const uint Dispatch = 0x8002;
     private const uint NIM_SETFOCUS = 3;
-    private const int NIN_SELECT = 0x0400, NIN_KEYSELECT = 0x0401, WM_CONTEXTMENU = 0x007b;
     private readonly TrayController controller;
     private readonly PairingWindow pairingWindow;
     private readonly WindowProc procedure;
-    private readonly string executable = Environment.ProcessPath!;
     private readonly ConcurrentQueue<Action> posted = new();
     private readonly nint instance = GetModuleHandle(null);
     private readonly uint taskbarCreated = RegisterWindowMessage("TaskbarCreated");
@@ -33,14 +29,14 @@ internal sealed class NativeTrayWindow : IDisposable
     private Popup? popup;
     private Point anchor;
     private ContentDialog? quitDialog;
-    private bool registered, iconAdded, quitting, operationPending, disposed;
-    private bool startupAvailable, readingStartup;
-    private string? uiError, startupError;
+    private bool registered, iconAdded, quitting, disposed, iconRetryPending;
+    private string? loggedError;
+    private bool CanShowTray => !quitting && controller.Status == TrayStatus.Running;
 
     internal NativeTrayWindow(TrayController controller, PairingManager pairing)
     {
         this.controller = controller;
-        pairingWindow = new PairingWindow(pairing, Post, () => !quitting && !operationPending && controller.Status == TrayStatus.Running, BeginQuit);
+        pairingWindow = new PairingWindow(pairing, Post, () => CanShowTray, BeginQuit);
         procedure = WindowMessage;
     }
 
@@ -60,10 +56,10 @@ internal sealed class NativeTrayWindow : IDisposable
         hwnd = CreateWindowEx(0x80, TrayPolicy.WindowClass, TrayPolicy.WindowTitle, 0x80000000,
             0, 0, 0, 0, 0, 0, instance, 0);
         if (hwnd == 0) throw new Win32Exception();
+        if (taskbarCreated == 0) Console.Error.WriteLine("Could not register the Explorer taskbar recreation message.");
         controller.Changed += ControllerChanged;
-        AddIcon();
         // Also wakes the host for a stop signal queued before the HWND existed.
-        Post(() => StartAction(() => controller.StartAsync()));
+        Post(() => { if (!quitting) _ = StartServiceAsync(); });
     }
 
     internal void RequestQuit() => Post(BeginQuit);
@@ -81,12 +77,7 @@ internal sealed class NativeTrayWindow : IDisposable
         internal Window Window { get; }
         internal nint Handle => WinRT.Interop.WindowNative.GetWindowHandle(Window);
         internal FrameworkElement Root { get; }
-        internal TextBlock Status { get; }
         internal Button OpenClover { get; }
-        internal Button StartStop { get; }
-        internal FontIcon StartStopGlyph { get; }
-        internal Button Restart { get; }
-        internal ToggleSwitch Startup { get; }
         internal Button Quit { get; }
 
         internal Popup()
@@ -95,12 +86,7 @@ internal sealed class NativeTrayWindow : IDisposable
             using var reader = new StreamReader(stream);
             Root = (FrameworkElement)XamlReader.Load(reader.ReadToEnd());
             T Control<T>(string name) => (T)Root.FindName(name);
-            Status = Control<TextBlock>("Status");
             OpenClover = Control<Button>("OpenClover");
-            StartStop = Control<Button>("StartStop");
-            StartStopGlyph = Control<FontIcon>("StartStopGlyph");
-            Restart = Control<Button>("Restart");
-            Startup = Control<ToggleSwitch>("Startup");
             Quit = Control<Button>("Quit");
             Window = new Window { Title = TrayPolicy.WindowTitle };
             Window.Content = Root;
@@ -135,92 +121,53 @@ internal sealed class NativeTrayWindow : IDisposable
         };
         view.Root.KeyboardAccelerators.Add(escape);
         view.Root.Loaded += (_, _) => { if (IsWindowVisible(view.Handle)) FocusPrimary(view); };
-        view.StartStop.Click += (_, _) => StartAction(() => controller.Status == TrayStatus.Running ? controller.StopAsync() : controller.StartAsync());
-        view.Restart.Click += (_, _) => { if (controller.Status == TrayStatus.Running) StartAction(() => controller.RestartAsync()); };
         view.OpenClover.Click += (_, _) =>
         {
-            if (quitting || operationPending || controller.Status != TrayStatus.Running) return;
+            if (!CanShowTray) return;
             try { pairingWindow.Show(anchor); Hide(); }
             catch (Exception error)
             {
-                Console.Error.WriteLine(error.GetType().Name);
-                uiError = "Couldn't open Clover. Try again.";
-                Refresh();
+                Console.Error.WriteLine($"Couldn't open Clover: {error}");
             }
         };
-        view.Startup.Toggled += (_, _) => SetStartup(view.Startup.IsOn);
         view.Quit.Click += async (_, _) => await ConfirmQuitAsync(view);
         return view;
     }
 
     private void Refresh()
     {
-        var status = controller.Status;
-        if (status != TrayStatus.Running) pairingWindow.Close();
-        (string text, string statusStyle) = status switch
+        SyncIcon();
+        string? failure = controller.Error;
+        if (failure is not null && failure != loggedError) Console.Error.WriteLine($"Clover service error: {failure}");
+        loggedError = failure;
+        if (!quitting && controller.Status == TrayStatus.Error)
         {
-            TrayStatus.Running => ("Running", "RunningStatus"),
-            TrayStatus.Starting => ("Starting…", "TransitionStatus"),
-            TrayStatus.Stopping => ("Stopping…", "TransitionStatus"),
-            TrayStatus.Error => ("Error", "ErrorStatus"),
-            _ => ("Stopped", "StoppedStatus")
-        };
-        if (popup is { } view)
-        {
-            string? failure = uiError ?? controller.Error ?? startupError;
-            view.Status.Text = "Status: " + text + (failure is null ? "" : " — " + failure.Replace('\r', ' ').Replace('\n', ' '));
-            view.Status.Style = (Style)view.Root.Resources[statusStyle];
-            bool enabled = !quitting && !operationPending && status is not (TrayStatus.Starting or TrayStatus.Stopping);
-            bool running = status == TrayStatus.Running;
-            string startStopLabel = running ? "Stop service" : "Start service";
-            view.StartStopGlyph.Glyph = running ? "\uE71A" : "\uE768";
-            AutomationProperties.SetName(view.StartStop, startStopLabel);
-            ToolTipService.SetToolTip(view.StartStop, startStopLabel);
-            view.StartStop.IsEnabled = enabled;
-            view.Restart.IsEnabled = view.OpenClover.IsEnabled = enabled && running;
-            view.Quit.IsEnabled = !quitting;
-            view.Startup.IsEnabled = !quitting && startupAvailable;
+            BeginQuit();
+            return;
         }
-        notification.Tip = "Clover — " + text;
-        if (iconAdded) { notification.Flags = 0x04 | 0x80; Shell_NotifyIcon(1, ref notification); }
-    }
-
-    private void ReadStartup(string? writeError = null)
-    {
-        startupError = writeError;
-        bool registeredForStartup = false;
-        startupAvailable = WindowsStartup.IsInstalledService(executable);
-        try
+        if (!CanShowTray)
         {
-            if (startupAvailable) WindowsStartup.RepairLegacyRegistration(executable);
-            registeredForStartup = startupAvailable && WindowsStartup.IsRegistered(executable);
+            quitDialog?.Hide();
+            Hide();
+            pairingWindow.Close();
         }
-        catch (Exception e) when (IsStartupError(e)) { startupError ??= "Cannot read startup setting."; }
-        readingStartup = true;
-        try { if (popup is { } view) view.Startup.IsOn = registeredForStartup; }
-        finally { readingStartup = false; }
     }
 
-    private void SetStartup(bool enabled)
+    private void SyncIcon()
     {
-        if (readingStartup || quitting || !startupAvailable) return;
-        string? writeError = null;
-        try { WindowsStartup.SetEnabled(executable, enabled); }
-        catch (Exception e) when (IsStartupError(e)) { writeError = "Cannot change startup setting: " + e.Message; }
-        ReadStartup(writeError);
-        Refresh();
-    }
-
-    private static bool IsStartupError(Exception e) => e is IOException or UnauthorizedAccessException or System.Security.SecurityException;
-
-    private void AddIcon()
-    {
-        if (quitting) return;
+        if (!CanShowTray)
+        {
+            KillTimer(hwnd, 1);
+            iconRetryPending = false;
+            RemoveIcon();
+            return;
+        }
+        if (iconAdded) return;
         notification = new NotifyIcon
         {
             Size = (uint)Marshal.SizeOf<NotifyIcon>(), Hwnd = hwnd, Id = TrayPolicy.IconId,
             Flags = 0x01 | 0x02 | 0x04 | 0x80, Callback = TrayPolicy.CallbackMessage, Icon = icon,
-            Tip = "Clover — " + controller.Status, Info = "", InfoTitle = ""
+            Tip = "Clover", Info = "", InfoTitle = ""
         };
         iconAdded = Shell_NotifyIcon(0, ref notification);
         if (iconAdded)
@@ -228,7 +175,19 @@ internal sealed class NativeTrayWindow : IDisposable
             notification.Version = 4; // Reapply after every Explorer registration.
             if (!Shell_NotifyIcon(4, ref notification)) RemoveIcon();
         }
-        if (iconAdded) KillTimer(hwnd, 1); else SetTimer(hwnd, 1, 1000, 0);
+        if (iconAdded)
+        {
+            KillTimer(hwnd, 1);
+            iconRetryPending = false;
+            if (!CanShowTray) RemoveIcon();
+        }
+        else if (!iconRetryPending)
+        {
+            iconRetryPending = SetTimer(hwnd, 1, 1000, 0) != 0;
+            Console.Error.WriteLine(iconRetryPending
+                ? "Explorer did not register the Clover tray icon; retrying."
+                : "Explorer did not register the Clover tray icon, and the retry timer could not be started.");
+        }
     }
 
     private void RemoveIcon()
@@ -240,28 +199,29 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private void Show(int x, int y)
     {
-        if (quitting || quitDialog is not null) return;
+        if (!CanShowTray) return;
         var view = popup ??= CreatePopup();
         anchor = new Point { X = x, Y = y };
-        if (x == -1 && y == -1) GetCursorPos(out anchor);
-        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
-        if (!GetMonitorInfo(MonitorFromPoint(anchor, 2), ref info)) throw new Win32Exception();
+        PlacePopup(view, moveToMonitor: true);
         nint target = view.Handle;
-        // Position the actual per-monitor-aware HWND on the destination monitor before reading its DPI.
-        SetWindowPos(target, 0, info.Work.Left, info.Work.Top, 0, 0, 0x0015);
-        var bounds = TrayPolicy.Place(anchor.X, anchor.Y, GetDpiForWindow(target),
-            new(info.Work.Left, info.Work.Top, info.Work.Right - info.Work.Left, info.Work.Bottom - info.Work.Top));
-        view.Window.AppWindow.MoveAndResize(new(bounds.X, bounds.Y, bounds.Width, bounds.Height));
-        ReadStartup(); Refresh();
         view.Window.Activate();
         if (!IsWindowVisible(target)) view.Window.AppWindow.Show();
         SetForegroundWindow(target);
         FocusPrimary(view);
     }
 
-    private static void FocusPrimary(Popup view) =>
-        (view.OpenClover.IsEnabled ? view.OpenClover : view.StartStop.IsEnabled ? view.StartStop : view.Quit)
-            .Focus(FocusState.Programmatic);
+    private void PlacePopup(Popup view, bool moveToMonitor = false, bool dialog = false)
+    {
+        var info = new MonitorInfo { Size = (uint)Marshal.SizeOf<MonitorInfo>() };
+        if (!GetMonitorInfo(MonitorFromPoint(anchor, 2), ref info)) throw new Win32Exception();
+        // Move the per-monitor-aware HWND before reading its destination DPI.
+        if (moveToMonitor) SetWindowPos(view.Handle, 0, info.Work.Left, info.Work.Top, 0, 0, 0x0015);
+        var bounds = TrayPolicy.Place(anchor.X, anchor.Y, GetDpiForWindow(view.Handle),
+            new(info.Work.Left, info.Work.Top, info.Work.Right - info.Work.Left, info.Work.Bottom - info.Work.Top), dialog);
+        view.Window.AppWindow.MoveAndResize(new(bounds.X, bounds.Y, bounds.Width, bounds.Height));
+    }
+
+    private static void FocusPrimary(Popup view) => view.OpenClover.Focus(FocusState.Programmatic);
 
     private void Hide()
     {
@@ -270,7 +230,7 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private async Task ConfirmQuitAsync(Popup view)
     {
-        if (quitting || quitDialog is not null || view.Root.XamlRoot is not { } root) return;
+        if (!CanShowTray || quitDialog is not null || view.Root.XamlRoot is not { } root || !IsWindowVisible(view.Handle)) return;
         var dialog = new ContentDialog
         {
             XamlRoot = root, Title = "Quit Clover?",
@@ -278,32 +238,39 @@ internal sealed class NativeTrayWindow : IDisposable
             PrimaryButtonText = "Quit", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
         };
         quitDialog = dialog;
-        try { if (await dialog.ShowAsync() == ContentDialogResult.Primary) BeginQuit(); }
-        catch (Exception e) when (e is COMException or InvalidOperationException)
-        { uiError = "Couldn't open quit confirmation."; Refresh(); }
-        finally { quitDialog = null; }
+        try
+        {
+            PlacePopup(view, dialog: true);
+            if (await dialog.ShowAsync() == ContentDialogResult.Primary) BeginQuit();
+        }
+        catch (Exception e) { Console.Error.WriteLine($"Clover quit confirmation failed: {e}"); }
+        finally
+        {
+            quitDialog = null;
+            if (!disposed && CanShowTray && IsWindowVisible(view.Handle))
+            {
+                try { PlacePopup(view); view.Quit.Focus(FocusState.Programmatic); }
+                catch (Exception e) { Console.Error.WriteLine(e); Hide(); }
+            }
+        }
     }
 
-    private void StartAction(Func<Task> action)
+    private async Task StartServiceAsync()
     {
-        if (operationPending || quitting) return;
-        operationPending = true; pairingWindow.Close(); uiError = null; Refresh();
-        _ = ObserveActionAsync(action);
-    }
-
-    private async Task ObserveActionAsync(Func<Task> action)
-    {
-        string? failure = null;
-        try { await action().ConfigureAwait(false); }
-        catch (Exception e) { failure = e.Message; }
-        Post(() => { operationPending = false; uiError = failure; Refresh(); });
+        try { await controller.StartAsync().ConfigureAwait(false); }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"Clover service startup failed: {e}");
+            Post(BeginQuit);
+        }
     }
 
     private void BeginQuit()
     {
         if (quitting) return;
-        quitting = true; pairingWindow.Close(); Refresh();
-        _ = DrainAndExitAsync();
+        quitting = true;
+        try { Refresh(); }
+        finally { _ = DrainAndExitAsync(); }
     }
 
     private async Task DrainAndExitAsync()
@@ -315,9 +282,11 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private void EndSession()
     {
-        quitting = true; pairingWindow.Close();
+        quitting = true;
         try
         {
+            try { Refresh(); }
+            catch (Exception e) { Console.Error.WriteLine(e); }
             if (!controller.EndSession(TimeSpan.FromSeconds(4)))
                 Console.Error.WriteLine("Windows session ended before Clover could confirm a complete service drain.");
         }
@@ -330,32 +299,36 @@ internal sealed class NativeTrayWindow : IDisposable
         Application.Current.Exit();
     }
 
+    private static bool OnMonitor(int x, int y) => MonitorFromPoint(new Point { X = x, Y = y }, 0) != 0;
+
+    private (int Left, int Top, int Right, int Bottom)? IconRect()
+    {
+        var identity = new IconIdentifier { Size = (uint)Marshal.SizeOf<IconIdentifier>(), Hwnd = hwnd, Id = TrayPolicy.IconId };
+        return Shell_NotifyIconGetRect(ref identity, out var rect) == 0
+            ? (rect.Left, rect.Top, rect.Right, rect.Bottom) : null;
+    }
+
+    private static (int X, int Y)? Cursor() => GetCursorPos(out var point) ? (point.X, point.Y) : null;
+
     private nint WindowMessage(nint window, uint message, nuint wParam, nint lParam)
     {
         try
         {
-            if (message == taskbarCreated) { iconAdded = false; AddIcon(); return 0; }
+            if (taskbarCreated != 0 && message == taskbarCreated) { iconAdded = false; SyncIcon(); return 0; }
             if (message == TrayPolicy.CallbackMessage)
             {
-                var callback = TrayPolicy.Decode(wParam, lParam);
-                if (callback.Id == TrayPolicy.IconId && callback.Code is NIN_SELECT or NIN_KEYSELECT or WM_CONTEXTMENU)
+                switch (TrayPolicy.Activate(wParam, lParam, popup is { } view && IsWindowVisible(view.Handle),
+                    !CanShowTray || !iconAdded || quitDialog is not null, OnMonitor, IconRect, Cursor, out var point))
                 {
-                    int x = callback.X, y = callback.Y;
-                    if (callback.Code == WM_CONTEXTMENU)
-                    {
-                        var identity = new IconIdentifier { Size = (uint)Marshal.SizeOf<IconIdentifier>(), Hwnd = hwnd, Id = TrayPolicy.IconId };
-                        if (Shell_NotifyIconGetRect(ref identity, out var rect) == 0) { x = rect.Right; y = rect.Bottom; }
-                        else { GetCursorPos(out var point); x = point.X; y = point.Y; }
-                    }
-                    if (quitDialog is null && popup is { } view && IsWindowVisible(view.Handle) && callback.Code != WM_CONTEXTMENU) Hide();
-                    else Show(x, y);
+                    case TrayActivation.Show: Show(point.X, point.Y); break;
+                    case TrayActivation.Hide: Hide(); break;
                 }
                 return 0;
             }
             switch (message)
             {
                 case Dispatch: while (posted.TryDequeue(out var action)) action(); return 0;
-                case 0x0113: if (wParam == 1) AddIcon(); return 0;
+                case 0x0113: if (wParam == 1) SyncIcon(); return 0;
                 case 0x0011: return 1; // WM_QUERYENDSESSION
                 case 0x0016: if (wParam != 0) EndSession(); return 0;
             }
@@ -364,7 +337,6 @@ internal sealed class NativeTrayWindow : IDisposable
         {
             // Never unwind across the Shell WndProc.
             Console.Error.WriteLine(e);
-            uiError = "Couldn't open the Clover tray. Try again.";
         }
         return DefWindowProc(window, message, wParam, lParam);
     }

@@ -262,7 +262,14 @@ test('service shutdown excludes its own CLI process and other desktop sessions',
 });
 test('native gate requires the installed Clover tray, Devices activation and independent uninstall', () => {
  const source = read('scripts/test-windows-installer.ps1');
- for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Clover.Service.TrayHost','Status: Running','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
+ for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Clover.Service.TrayHost','ReadTrayIcon','Open Clover','Quit Clover','A retired tray row is still visible','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
+ assert.doesNotMatch(source, /Status: Running/);
+ assert.match(source, /Quit confirmation did not show usable Quit and Cancel buttons/);
+ assert.match(source, /'NIN_SELECT'\s*=\s*0x10400[\s\S]+?'WM_CONTEXTMENU'\s*=\s*0x1007b/i);
+ assert.match(source, /Send-TrayCallback[^\n]*\$callback\.Value\s*\n\s*\$menu=Wait-TrayMenu[^\n]+\s*\n\s*Send-TrayCallback[^\n]*\$callback\.Value\s*\n\s*Wait-TrayDismissal/);
+ assert.match(source, /mode='InjectedShellCallbacksWithUIA'; explorerPointerInputVerified=\$false/);
+ assert.match(source, /Startup fault left the tray host alive[\s\S]+?Remove-Item -LiteralPath \$startupBlocker[\s\S]+?\$service=Start-Process/);
+ assert.match(source, /\$pipe\.Connect\(5000\)[\s\S]+GetNamedPipeServerProcessId\(\$pipe\.SafePipeHandle,\[ref\]\$serverProcess\)[\s\S]+\$serverProcess -ne \$service\.Id/);
  assert.ok(!source.includes('--service-health'));
  assert.ok(!source.includes('--dev-browser'));
  assert.ok(!source.includes('MUSIC_'));

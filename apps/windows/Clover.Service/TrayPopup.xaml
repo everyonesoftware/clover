@@ -2,18 +2,6 @@
       xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" RequestedTheme="Dark">
   <Grid.Resources>
     <ResourceDictionary>
-      <Style x:Key="RunningStatus" TargetType="TextBlock">
-        <Setter Property="Foreground" Value="{ThemeResource TrayRunning}" />
-      </Style>
-      <Style x:Key="ErrorStatus" TargetType="TextBlock">
-        <Setter Property="Foreground" Value="{ThemeResource TrayError}" />
-      </Style>
-      <Style x:Key="TransitionStatus" TargetType="TextBlock">
-        <Setter Property="Foreground" Value="{ThemeResource TrayTransition}" />
-      </Style>
-      <Style x:Key="StoppedStatus" TargetType="TextBlock">
-        <Setter Property="Foreground" Value="{ThemeResource TrayStopped}" />
-      </Style>
       <Style x:Key="TrayAction" TargetType="Button" BasedOn="{StaticResource ServiceSecondaryButton}">
         <Setter Property="HorizontalAlignment" Value="Stretch" />
         <Setter Property="HorizontalContentAlignment" Value="Left" />
@@ -47,39 +35,6 @@
           <FontIcon Grid.Column="2" Glyph="&#xE76C;" AutomationProperties.AccessibilityView="Raw" />
         </Grid>
       </Button>
-      <Border Height="1" Background="{ThemeResource TrayDivider}" />
-      <Grid Padding="10,0" ColumnSpacing="7" MinHeight="36">
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="Auto" />
-          <ColumnDefinition Width="*" />
-          <ColumnDefinition Width="Auto" />
-          <ColumnDefinition Width="Auto" />
-        </Grid.ColumnDefinitions>
-        <Ellipse Width="6" Height="6" VerticalAlignment="Center" Fill="{Binding Foreground, ElementName=Status}"
-                 IsHitTestVisible="False" AutomationProperties.AccessibilityView="Raw" />
-        <TextBlock x:Name="Status" Text="Status: Stopped" Grid.Column="1" VerticalAlignment="Center" TextWrapping="Wrap"
-                   Style="{StaticResource StoppedStatus}" AutomationProperties.LiveSetting="Polite" />
-        <Button x:Name="StartStop" Grid.Column="2" Width="32" Height="32" Padding="0" VerticalAlignment="Center"
-                Style="{StaticResource ServiceSecondaryButton}" AutomationProperties.Name="Start service" ToolTipService.ToolTip="Start service">
-          <FontIcon x:Name="StartStopGlyph" Glyph="&#xE768;" AutomationProperties.AccessibilityView="Raw" />
-        </Button>
-        <Button x:Name="Restart" Grid.Column="3" Width="32" Height="32" Padding="0" VerticalAlignment="Center"
-                Style="{StaticResource ServiceSecondaryButton}" AutomationProperties.Name="Restart service" ToolTipService.ToolTip="Restart service">
-          <FontIcon Glyph="&#xE72C;" AutomationProperties.AccessibilityView="Raw" />
-        </Button>
-      </Grid>
-      <Grid Padding="12,0" ColumnSpacing="10" MinHeight="36">
-        <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="Auto" />
-          <ColumnDefinition Width="*" />
-          <ColumnDefinition Width="Auto" />
-        </Grid.ColumnDefinitions>
-        <FontIcon Glyph="&#xE898;" Foreground="{ThemeResource TrayText}" AutomationProperties.AccessibilityView="Raw" />
-        <TextBlock Grid.Column="1" Text="Launch on Startup" Foreground="{ThemeResource TrayText}"
-                   VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.AccessibilityView="Raw" />
-        <ToggleSwitch x:Name="Startup" Grid.Column="2" AutomationProperties.Name="Launch on Startup"
-                      MinWidth="0" OnContent="" OffContent="" VerticalAlignment="Center" />
-      </Grid>
       <Border Height="1" Background="{ThemeResource TrayDivider}" />
       <Button x:Name="Quit" Style="{StaticResource TrayAction}" AutomationProperties.Name="Quit Clover">
         <StackPanel Orientation="Horizontal" Spacing="10">

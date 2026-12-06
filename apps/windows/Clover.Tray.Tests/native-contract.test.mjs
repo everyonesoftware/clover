@@ -3,14 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { inflateSync } from 'node:zlib';
 const source = name => readFileSync(new URL(`../Clover.Service/${name}`, import.meta.url), 'utf8');
-test('Clover tray opens Devices from its header and places service icons beside the status', () => {
+test('Clover tray opens Devices from its header and retains Quit confirmation', () => {
   const xaml = source('TrayPopup.xaml');
   const native = source('NativeTrayWindow.cs');
   assert.match(xaml, /<Button x:Name="OpenClover"[^>]+AutomationProperties.Name="Open Clover"/);
-  assert.doesNotMatch(xaml, /x:Name="(?:Browse|Devices|StartStopLabel)"|Service running/);
-  assert.match(xaml, /<Grid[^>]+>[\s\S]*?x:Name="Status"[\s\S]*?x:Name="StartStop"[\s\S]*?x:Name="Restart"/);
+  assert.doesNotMatch(xaml, /x:Name="(?:Browse|Devices|Status|StartStop|Restart|Startup)"|Service running/);
   assert.match(native, /view\.OpenClover\.Click[\s\S]*?pairingWindow\.Show\(anchor\)/);
-  assert.match(native, /view\.Status\.Text = "Status: " \+ text/);
+  assert.match(native, /view\.Quit\.Click[^\n]+ConfirmQuitAsync/);
+  assert.match(native, /DefaultButton = ContentDialogButton\.Close[\s\S]*?PlacePopup\(view, dialog: true\);[\s\S]*?if \(await dialog\.ShowAsync\(\) == ContentDialogResult\.Primary\) BeginQuit\(\)/);
   assert.match(native, /LoadImage\(0, Path\.Combine\(AppContext\.BaseDirectory, "Assets", "Clover.ico"\)/);
   assert.match(source('Pairing/PairingWindow.cs'), /AppWindow\.SetIcon\(Path\.Combine\(AppContext\.BaseDirectory, "Assets", "Clover.ico"\)\)/);
 });
@@ -59,9 +59,9 @@ test('notification area opens a WinUI XAML popup instead of painting Win32 contr
   const native = source('NativeTrayWindow.cs');
   assert.doesNotMatch(native, /CreateWindowEx\([^\n]*"Button"|DrawFocusRect|TTM_ADDTOOL|NM_CUSTOMDRAW/);
   const xaml = source('TrayPopup.xaml');
-  for (const name of ['Open Clover', 'Start service', 'Restart service', 'Quit Clover']) assert.ok(xaml.includes(name), name);
-  assert.match(xaml, /<ToggleSwitch[^>]+Launch on Startup/);
-  for (const api of ['Shell_NotifyIcon', 'TaskbarCreated', 'GetMonitorInfo', 'NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(native.includes(api), api);
+  for (const name of ['Open Clover', 'Quit Clover']) assert.ok(xaml.includes(name), name);
+  for (const api of ['Shell_NotifyIcon', 'TaskbarCreated', 'GetMonitorInfo']) assert.ok(native.includes(api), api);
+  for (const callback of ['NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(source('TrayPolicy.cs').includes(callback), callback);
   assert.match(native, /WindowActivationState\.Deactivated/);
   assert.match(native, /VirtualKey\.Escape/);
   assert.doesNotMatch(native, /BrowserPath|--from-tray/);
@@ -78,4 +78,13 @@ test('production readiness follows successful pipe creation and quit keeps insta
   assert.ok(program.indexOf('repository.Execute(') < program.indexOf('WindowsHost.RunAsync('), 'repository health is checked before pipe readiness');
   assert.match(program, /new ServiceSession\(repository, stage\)/);
   assert.match(host, /CreateLocalPipe\(\);\s*ready\?\.Invoke\(\)/);
+});
+test('terminal listener failure enters the same shutdown drain as Quit', () => {
+  const native = source('NativeTrayWindow.cs').replaceAll('\r\n', '\n');
+  const refresh = native.slice(native.indexOf('private void Refresh()'), native.indexOf('private void SyncIcon()'));
+  assert.match(refresh, /if \(!quitting && controller\.Status == TrayStatus\.Error\)\s*\{\s*BeginQuit\(\);\s*return;/,
+    'an invisible errored host must exit, not just hide its icon and keep the singleton');
+  assert.match(native, /finally \{ _ = DrainAndExitAsync\(\); \}[\s\S]*?await controller\.QuitAsync\(\)\.ConfigureAwait\(false\);[\s\S]*?finally \{ Post\(Exit\); \}/);
+  assert.match(native, /Post\(\(\) => \{ if \(!quitting\) _ = StartServiceAsync\(\); \}\);/,
+    'a stop queued before the receiver exists must still run before startup');
 });

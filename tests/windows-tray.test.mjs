@@ -95,7 +95,6 @@ test('the header is solely the Clover launcher', () => {
   const xaml = read('apps/windows/Clover.Service/TrayPopup.xaml');
   assert.match(xaml, /Text="Clover"/);
   assert.match(xaml, /<Button x:Name="OpenClover"[^>]+AutomationProperties.Name="Open Clover"[^>]+ToolTipService.ToolTip="Open Clover"/);
-  assert.match(xaml, /<TextBlock x:Name="Status" Text="Status: Stopped"/);
   assert.doesNotMatch(xaml, /Text="Status"|x:Name="Error"/);
 });
 
@@ -139,7 +138,7 @@ test('Clover Devices and the native tray use the same green palette', () => {
   assert.match(output, /CLOVER_PALETTE_SHARED/);
 });
 
-test('the tray retains command icons and group separators with native controls', () => {
+test('the parsed tray contains only the Clover launcher, divider and Quit action', () => {
   const output = powershell(`
     $ErrorActionPreference='Stop'
     $dir='./apps/windows/Clover.Service'
@@ -151,13 +150,15 @@ test('the tray retains command icons and group separators with native controls',
       if (-not $markup.SelectSingleNode($path,$ns)) { throw "Missing tray presentation: $path" }
     }
     Require '/ui:Grid[@RequestedTheme="Dark"]'
+    $rows=$markup.SelectNodes('/ui:Grid/ui:ScrollViewer/ui:StackPanel/*',$ns)
+    $actual=($rows | ForEach-Object { $_.LocalName + ':' + $_.GetAttribute('Name','http://schemas.microsoft.com/winfx/2006/xaml') }) -join ','
+    if ($actual -cne 'Button:OpenClover,Border:,Button:Quit') { throw "Unexpected tray rows: $actual" }
+    if ($markup.SelectSingleNode('//*[@x:Name="Status" or @x:Name="Startup" or @x:Name="StartStop" or @x:Name="Restart"] | //ui:ToggleSwitch',$ns)) {
+      throw 'Retired tray controls are still declared'
+    }
     $tray = $markup
     [xml]$markup=Get-Content "$dir/ServiceTheme.xaml" -Raw
-    foreach ($brush in @{
-      TrayRunning='#9AD9A0'; TrayError='#EFB779'; TrayTransition='#B5CFE2'; TrayStopped='#A4B7C5'
-    }.GetEnumerator()) {
-      Require "//ui:ResourceDictionary[@x:Key='Default']/ui:SolidColorBrush[@x:Key='$($brush.Key)' and @Color='$($brush.Value)']"
-    }
+
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:SolidColorBrush[@x:Key="TrayBackground" and @Color="{ThemeResource SystemColorWindowColor}"]'
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:SolidColorBrush[@x:Key="TrayText" and @Color="{ThemeResource SystemColorWindowTextColor}"]'
     Require '//ui:ResourceDictionary[@x:Key="HighContrast"]/ui:StaticResource[@x:Key="ListViewItemBackgroundSelected" and @ResourceKey="SubtleButtonBackgroundPointerOver"]'
@@ -165,24 +166,16 @@ test('the tray retains command icons and group separators with native controls',
     $markup = $tray
     Require '//ui:*[@x:Name="OpenClover" and @Style="{StaticResource ServicePrimaryButton}"][not(.//*[@x:Name="Status"])]'
     Require '//ui:*[@Source="ms-appx:///Assets/Clover.png"]'
-    Require '//ui:Ellipse[@Fill="{Binding Foreground, ElementName=Status}"]'
-    foreach ($button in 'OpenClover','StartStop','Restart','Quit') {
+    foreach ($button in 'OpenClover','Quit') {
       Require "//ui:Button[@x:Name='$button']//ui:FontIcon[@Glyph and @AutomationProperties.AccessibilityView='Raw']"
     }
-    Require '//ui:ToggleSwitch[@x:Name="Startup" and @AutomationProperties.Name="Launch on Startup"]/parent::ui:Grid/ui:FontIcon'
-    Require '//ui:TextBlock[@x:Name="Status"]/parent::ui:Grid[ui:Button[@x:Name="StartStop" and @Grid.Column="2"]/ui:FontIcon and ui:Button[@x:Name="Restart" and @Grid.Column="3"]/ui:FontIcon]'
+
     Require '//ui:*[@Background="{ThemeResource TrayDivider}"]/following-sibling::*[1][@x:Name="Quit"]'
     Write-Output 'TRAY_APPEARANCE_PARSED'
   `);
   assert.match(output, /TRAY_APPEARANCE_PARSED/);
   const app = read('apps/windows/Clover.Service/ServiceApplication.cs');
   assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Clover\.Service\.ServiceTheme\.xaml[\s\S]*?var serviceTheme = \(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\);\s*Resources\.MergedDictionaries\.Add\(serviceTheme\);[\s\S]*?tray\.Initialize\(\)/);
-  const native = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  assert.match(native, /view\.StartStopGlyph\.Glyph = running \? "\\uE71A" : "\\uE768"/);
-  assert.match(native, /startStopLabel = running \? "Stop service" : "Start service"/);
-  assert.match(native, /AutomationProperties\.SetName\(view\.StartStop, startStopLabel\)/);
-  assert.match(native, /ToolTipService\.SetToolTip\(view\.StartStop, startStopLabel\)/);
-  assert.doesNotMatch(native, /view\.StartStop\.Content\s*=/);
 });
 
 test('OS session shutdown drains within its handler rather than posting an asynchronous quit', () => {
@@ -216,31 +209,34 @@ test('production tray XAML parses and its names match typed bindings', () => {
   assert.match(output, /TRAY_XAML_PARSED/);
 });
 
-test('Startup persists the selected state and uninstall alone clears its registration', () => {
+test('the tray never changes Startup and uninstall retains matching-entry cleanup', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
   const browser = read('apps/windows/Clover.Browser/Program.cs');
-  assert.match(tray, /view\.Startup\.Toggled \+= \(_, _\) => SetStartup\(view\.Startup\.IsOn\)/);
-  assert.match(tray, /if \(readingStartup \|\| quitting \|\| !startupAvailable\) return/);
-  assert.match(tray, /readingStartup = true;[\s\S]*view\.Startup\.IsOn = registeredForStartup;[\s\S]*finally \{ readingStartup = false; \}/);
-  assert.match(tray, /WindowsStartup\.SetEnabled\(executable, enabled\)/);
-  assert.match(tray, /ReadStartup\(writeError\);\s*Refresh\(\);/);
+  const service = read('apps/windows/Clover.Service/Program.cs');
+  assert.doesNotMatch(tray, /WindowsStartup|SetStartup|ReadStartup/);
   assert.match(browser, /OnBeforeUninstallFastCallback[\s\S]+WindowsStartup\.Remove\(service\)[\s\S]+OnBeforeUpdateFastCallback/);
   assert.match(browser, /OnBeforeUpdateFastCallback\(_ => Clover\.Client\.ServiceLifetime\.StopBundled\(service\)\)/);
+  assert.match(service, /OnBeforeUninstallFastCallback[\s\S]+try \{ ServiceLifetime\.StopBundled\(executable\); \}\s*finally \{ WindowsStartup\.Remove\(executable\); \}/);
 });
 
-test('startup errors are refreshed on reopen and do not hide lifecycle errors', () => {
+test('tray registration and Explorer retry are gated by readiness; lifecycle errors are logged', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  assert.match(tray, /failure = uiError \?\? controller\.Error \?\? startupError;/);
-  assert.match(tray, /private void ReadStartup\(string\? writeError = null\)\s*\{\s*startupError = writeError;/);
-  assert.match(tray, /private void Show\(int x, int y\)[\s\S]+ReadStartup\(\); Refresh\(\);/);
-  assert.match(tray, /catch \(Exception e\) when \(IsStartupError\(e\)\) \{ startupError \?\?= "Cannot read startup setting\."; \}/);
+  assert.match(tray, /CanShowTray => !quitting && controller\.Status == TrayStatus\.Running/);
+  assert.match(tray, /private void SyncIcon\(\)[\s\S]*?if \(!CanShowTray\)[\s\S]*?KillTimer\(hwnd, 1\)[\s\S]*?RemoveIcon\(\)[\s\S]*?if \(iconAdded\) return;[\s\S]*?Shell_NotifyIcon\(0,/);
+  assert.match(tray, /message == taskbarCreated[^\n]+SyncIcon\(\)/);
+  assert.match(tray, /case 0x0113:[^\n]+SyncIcon\(\)/);
+  assert.match(tray, /controller\.Error[\s\S]*?Console\.Error\.WriteLine/);
 });
 
 test('Devices routes through the native tray and closes when the service stops', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  assert.match(tray, /view\.OpenClover\.IsEnabled = enabled && running/);
-  assert.match(tray, /if \(quitting \|\| operationPending \|\| controller\.Status != TrayStatus\.Running\) return;\s*try \{ pairingWindow\.Show\(anchor\); Hide\(\); \}/);
-  assert.match(tray, /if \(status != TrayStatus\.Running\) pairingWindow\.Close\(\)/);
-  assert.match(tray, /operationPending = true;[^\n]*pairingWindow\.Close\(\)/);
-  assert.match(tray, /quitting = true; pairingWindow\.Close\(\)/);
+  assert.match(tray, /if \(!CanShowTray\) return;\s*try \{ pairingWindow\.Show\(anchor\); Hide\(\); \}/);
+  assert.match(tray, /if \(!CanShowTray\)[\s\S]*?pairingWindow\.Close\(\)/);
+  assert.match(tray, /quitting = true;\s*try \{ Refresh\(\); \}/);
+});
+
+test('the native tray dispatches both pointer clicks through the shared toggle and anchor policy', () => {
+  const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
+  assert.match(tray, /TrayPolicy\.Activate\(wParam, lParam,/);
+  assert.doesNotMatch(tray, /x\s*=\s*rect\.Right|y\s*=\s*rect\.Bottom|callback\.Code\s*[!=]=\s*WM_CONTEXTMENU/);
 });

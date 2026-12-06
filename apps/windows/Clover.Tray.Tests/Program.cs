@@ -31,8 +31,14 @@ public static class TrayTestSuite
         Console.WriteLine("PASS SessionEndHasABoundedDeadline");
         await RunnerFaultIsObservedWithoutAnotherAction();
         Console.WriteLine("PASS RunnerFaultIsObservedWithoutAnotherAction");
+        await UnexpectedCleanExitIsReportedAsError();
+        Console.WriteLine("PASS UnexpectedCleanExitIsReportedAsError");
         VersionFourCallbackPreservesSignedAnchors();
         Console.WriteLine("PASS VersionFourCallbackPreservesSignedAnchors");
+        PointerActivationsShareToggleAndPlacement();
+        Console.WriteLine("PASS PointerActivationsShareToggleAndPlacement");
+        MissingCallbackAnchorUsesIconCenterBeforeCursor();
+        Console.WriteLine("PASS MissingCallbackAnchorUsesIconCenterBeforeCursor");
         PopupFitsNegativeMonitorAndDpi();
         Console.WriteLine("PASS PopupFitsNegativeMonitorAndDpi");
         StartupTargetsInstalledServiceOnly();
@@ -239,15 +245,59 @@ public static class TrayTestSuite
     {
         var work = new TrayBounds(-1920, -120, 1920, 1080);
         var bounds = TrayPolicy.Place(-5, 955, 144, work);
-        Check(bounds.Width == 465 && bounds.Height == 291, "WinUI popup scales its compact 310x194 viewport at 150 percent DPI");
+        Check(bounds.Width == 465 && bounds.Height == 162, "WinUI popup scales its compact 310x108 viewport at 150 percent DPI");
         Check(bounds.X >= work.X && bounds.Y >= work.Y && bounds.X + bounds.Width <= 0 && bounds.Y + bounds.Height <= 960, "popup remains inside workarea");
         var small = TrayPolicy.Place(0, 0, 192, new(0, 0, 200, 100));
         Check(small == new TrayBounds(0, 0, 200, 100), "small workarea clamps dimensions and origin");
+        var dialog = TrayPolicy.Place(-5, 955, 144, work, dialog: true);
+        Check(dialog == new TrayBounds(-635, 535, 630, 420), "quit confirmation gets a larger, work-area-clamped viewport at the same DPI");
     }
     private static void VersionFourCallbackPreservesSignedAnchors()
     {
         var decoded = TrayPolicy.Decode(unchecked((nuint)((uint)(ushort)-1400 | ((uint)(ushort)-80 << 16))), (nint)(0x0401 | (1 << 16)));
         Check(decoded == (0x0401, 1, -1400, -80), "version4 callback splits notification/id and signed coordinates");
+    }
+    private static void PointerActivationsShareToggleAndPlacement()
+    {
+        var work = new TrayBounds(-1920, -1200, 1920, 1160);
+        var expected = TrayPolicy.Place(-70, -20, 144, work);
+        (TrayActivation Action, (int X, int Y) Anchor) Activate(int code, int x, int y,
+            bool visible = false, bool blocked = false, bool valid = true, bool hasCursor = true)
+        {
+            var packed = unchecked((nuint)((uint)(ushort)x | ((uint)(ushort)y << 16)));
+            var action = TrayPolicy.Activate(packed, code | (1 << 16), visible, blocked,
+                (_, _) => valid, () => valid && x != -1 ? (-96, -38, -76, -18) : null,
+                () => hasCursor ? (-70, -20) : null, out var anchor);
+            return (action, anchor);
+        }
+        foreach (int code in new[] { 0x0400, 0x007b })
+        {
+            var (action, anchor) = Activate(code, -86, -28);
+            Check(action == TrayActivation.Show && anchor == (-86, -28), "valid signed Shell point is preserved for both clicks");
+            Check(TrayPolicy.Place(anchor.X, anchor.Y, 144, work) == TrayPolicy.Place(-86, -28, 144, work), "both clicks use existing monitor/DPI placement");
+            Check(Activate(code, -86, -28, visible: true).Action == TrayActivation.Hide, "both clicks dismiss an open menu");
+            Check(Activate(code, -86, -28, visible: true, blocked: true).Action == TrayActivation.Ignore, "confirmation can't be toggled away");
+            foreach (var fallback in new[] { Activate(code, -1, -1), Activate(code, 0, 0, valid: false) })
+                Check(fallback.Action == TrayActivation.Show && TrayPolicy.Place(fallback.Anchor.X, fallback.Anchor.Y, 144, work) == expected,
+                    "both clicks place from the cursor when the callback point is unavailable");
+            Check(Activate(code, -1, -1, hasCursor: false).Action == TrayActivation.Ignore, "don't open on another monitor if neither anchor is available");
+        }
+    }
+    private static void MissingCallbackAnchorUsesIconCenterBeforeCursor()
+    {
+        foreach (int code in new[] { 0x0400, 0x007b, 0x0401 })
+        foreach (var callback in new[] { (-1, -1), (200, 300) })
+        {
+            var packed = unchecked((nuint)((uint)(ushort)callback.Item1 | ((uint)(ushort)callback.Item2 << 16)));
+            var action = TrayPolicy.Activate(packed, code | (1 << 16), false, false,
+                (x, _) => x < -1 || code == 0x007b, () => (-180, -80, -148, -56),
+                () => throw new Exception("Must not consult cursor when the icon geometry is usable"), out var anchor);
+            Check(action == TrayActivation.Show && anchor == (-164, -68),
+                $"{code:X4}: missing or invalid callback must use icon center on the icon's monitor, not the cursor's monitor");
+        }
+        var fallback = TrayPolicy.Activate(nuint.MaxValue, 0x1007b, false, false,
+            (_, _) => true, () => (-180, -80, -180, -56), () => (1000, 700), out var cursorAnchor);
+        Check(fallback == TrayActivation.Show && cursorAnchor == (1000, 700), "unusable icon geometry falls back to the cursor");
     }
     private static async Task RunnerFaultIsObservedWithoutAnotherAction()
     {
@@ -260,6 +310,19 @@ public static class TrayTestSuite
         await changed.Task.WaitAsync(TimeSpan.FromSeconds(2));
         Check(controller.Error == "pipe listener failed", "show the actual runner failure");
         await controller.QuitAsync();
+    }
+    private static async Task UnexpectedCleanExitIsReportedAsError()
+    {
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var controller = new TrayController(async (ready, _) => { ready(); await finish.Task; });
+        controller.Changed += () => { if (controller.Status == TrayStatus.Error) failed.TrySetResult(); };
+        await controller.StartAsync().WaitAsync(TimeSpan.FromSeconds(2));
+        Check(controller.Status == TrayStatus.Running, "fixture reached Running before clean exit");
+        finish.SetResult();
+        await failed.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        Check(controller.Error == "Service listener exited unexpectedly.", "unsolicited clean return is a terminal listener error");
+        await controller.QuitAsync().WaitAsync(TimeSpan.FromSeconds(2));
     }
     private static async Task QuitCancelsStartupAndAwaitsDisposal()
     {
@@ -323,9 +386,24 @@ public static class TrayTestSuite
     }
     private static async Task StartReportsReadiness()
     {
-        var controller = new TrayController(async (ready, token) => { ready(); await Task.Delay(Timeout.Infinite, token); });
-        Check(await controller.StartAsync(), "start accepted");
-        Check(controller.Status == TrayStatus.Running, "real readiness must report Running");
-        await controller.QuitAsync();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var allowReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var controller = new TrayController(async (ready, token) =>
+        {
+            entered.SetResult();
+            await allowReady.Task.WaitAsync(token);
+            ready();
+            await Task.Delay(Timeout.Infinite, token);
+        });
+        var startup = controller.StartAsync();
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+            Check(!startup.IsCompleted && controller.Status == TrayStatus.Starting, "a live but not-yet-ready runner cannot advertise Running");
+            allowReady.SetResult();
+            Check(await startup.WaitAsync(TimeSpan.FromSeconds(2)), "start accepted");
+            Check(controller.Status == TrayStatus.Running, "real readiness must report Running");
+        }
+        finally { await controller.QuitAsync().WaitAsync(TimeSpan.FromSeconds(2)); }
     }
 }

@@ -5,9 +5,6 @@
       <SolidColorBrush x:Key="TrayBackground" Color="#222623" />
       <SolidColorBrush x:Key="TrayText" Color="#EAF3F8" />
       <SolidColorBrush x:Key="TrayDivider" Color="#47604C" />
-      <SolidColorBrush x:Key="TrayRunning" Color="#9AD9A0" />
-      <SolidColorBrush x:Key="TrayError" Color="#EFB779" />
-      <SolidColorBrush x:Key="TrayTransition" Color="#B5CFE2" />
       <SolidColorBrush x:Key="TrayStopped" Color="#A4B7C5" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#2B372E" />
@@ -54,9 +51,6 @@
       <SolidColorBrush x:Key="TrayBackground" Color="{ThemeResource SystemColorWindowColor}" />
       <SolidColorBrush x:Key="TrayText" Color="{ThemeResource SystemColorWindowTextColor}" />
       <SolidColorBrush x:Key="TrayDivider" Color="{ThemeResource SystemColorWindowTextColor}" />
-      <StaticResource x:Key="TrayRunning" ResourceKey="TrayText" />
-      <StaticResource x:Key="TrayError" ResourceKey="TrayText" />
-      <StaticResource x:Key="TrayTransition" ResourceKey="TrayText" />
       <StaticResource x:Key="TrayStopped" ResourceKey="TrayText" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
