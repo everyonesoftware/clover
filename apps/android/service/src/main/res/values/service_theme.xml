@@ -1,5 +1,5 @@
 <resources>
-    <!-- Match the Windows Service palette in apps/windows/Storage.Service/ServiceTheme.xaml. -->
+    <!-- Match the Windows Service palette in apps/windows/Clover.Service/ServiceTheme.xaml. -->
     <color name="service_background">#202C35</color>
     <color name="service_text">#EAF3F8</color>
     <color name="service_muted">#A4B7C5</color>
@@ -8,17 +8,17 @@
     <color name="service_tile">#344653</color>
     <color name="service_action_border">#4F726A</color>
 
-    <style name="Theme.StorageService" parent="android:style/Theme.Material.NoActionBar">
+    <style name="Theme.CloverService" parent="android:style/Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/service_background</item>
         <item name="android:colorBackground">@color/service_background</item>
         <item name="android:textColorPrimary">@color/service_text</item>
         <item name="android:textColorSecondary">@color/service_muted</item>
         <item name="android:textColorHint">@color/service_muted</item>
         <item name="android:colorAccent">@color/service_accent</item>
-        <item name="android:buttonStyle">@style/Widget.StorageService.Button</item>
+        <item name="android:buttonStyle">@style/Widget.CloverService.Button</item>
     </style>
 
-    <style name="Widget.StorageService.Button" parent="android:style/Widget.Material.Button">
+    <style name="Widget.CloverService.Button" parent="android:style/Widget.Material.Button">
         <item name="android:backgroundTint">@color/service_button_background</item>
         <item name="android:textColor">@color/service_button_text</item>
     </style>

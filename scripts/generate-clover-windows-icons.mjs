@@ -5,9 +5,9 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 
-const [browser, output = fileURLToPath(new URL('../apps/windows/Storage.Service/Assets/', import.meta.url))] = process.argv.slice(2);
+const [browser, output = fileURLToPath(new URL('../apps/windows/Clover.Service/Assets/', import.meta.url))] = process.argv.slice(2);
 if (!browser) throw Error('Usage: node scripts/generate-clover-windows-icons.mjs CHROMIUM_EXECUTABLE [OUTPUT_DIRECTORY]');
-const source = readFileSync(new URL('../apps/windows/Storage.Service/Assets/Clover.svg', import.meta.url));
+const source = readFileSync(new URL('../apps/windows/Clover.Service/Assets/Clover.svg', import.meta.url));
 const sizes = [16, 20, 24, 32, 40, 48, 64, 96, 128, 256];
 const scratch = mkdtempSync(join(tmpdir(), 'clover-icon-'));
 try {

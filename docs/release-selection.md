@@ -20,7 +20,7 @@ Only pass a directory to `publish` when that platform's selected build, packagin
 
 ## Verified publication baselines
 
-Selection reads stable `v0.1.N` releases in numeric descending order, separately for each platform. A release without that platform's `storage-<platform>-release.json` is not its baseline. A **present but malformed or incomplete manifest fails closed**; it never silently falls back to an older baseline.
+Selection reads stable `v0.1.N` releases in numeric descending order, separately for each platform. A release without either a `clover-<platform>-release.json` manifest or a historical `storage-<platform>-release.json` manifest is not a baseline for that platform. A **present but malformed, incomplete, or ambiguous manifest fails closed**; it never silently falls back to an older baseline. Only Clover inventories can be generated or published by the current tooling.
 
 A baseline requires the exact manifest schema, bounded expected file names, valid positive sizes and lowercase SHA-256 hashes; each declared asset must exist uniquely, be nonempty and uploaded, match the declared size and, when the API supplies a digest, match that digest. Manifest bytes themselves are downloaded and size/digest checked. The release's exact `target_commitish`, manifest source and dereferenced tag must agree. Annotated tag chains are bounded to 16, including cycle rejection. Release and asset inventory pages contain at most 100 records; 20 full pages are an error, not silently truncated success. API authentication, rate-limit and network errors are fatal. Only specifically optional release/tag lookups accept HTTP 404 as absence.
 
@@ -33,12 +33,12 @@ Full Git ancestry is checked before diffing. A newer published source already co
 - `apps/android/` affects Android only; `apps/windows/` affects Windows only.
 - Platform-named helpers/tests under `scripts/` or `tests/` affect that one platform when their path names exactly one of Android/Windows.
 - `docs/`, `README*`, `AGENTS`, `VALIDATION`, and `RELEASING` documentation names are ignored.
-- Shared core, bindings, contracts, Cargo/toolchain files, release tooling, unknown inputs and the **entire CI workflow** conservatively affect both platforms. No partial YAML job parser is used.
+- Shared contracts, repository fixtures, release tooling, unknown inputs and the **entire CI workflow** conservatively affect both platforms. No partial YAML job parser is used.
 - Diffs use NUL-delimited paths and disable rename detection so both deletions and additions are considered.
 
 ## Manifest and checksum invariants
 
-Each platform directory is flat and contains exactly its contract payloads plus `Storage-<platform>-SHA256SUMS` and `storage-<platform>-release.json`. Links (including hard links), directories, arbitrary extra files, unsafe paths, case collisions, duplicate names, empty files and oversized files are rejected. Individual payloads are bounded to 4 GiB; metadata downloads/reads are bounded to 64 KiB. Local hashes stream through a 1 MiB buffer and reject size/identity changes during hashing.
+Each platform directory is flat and contains exactly its contract payloads plus `Clover-<platform>-SHA256SUMS` and `clover-<platform>-release.json`. Links (including hard links), directories, arbitrary extra files, unsafe paths, case collisions, duplicate names, empty files and oversized files are rejected. Individual payloads are bounded to 4 GiB; metadata downloads/reads are bounded to 64 KiB. Local hashes stream through a 1 MiB buffer and reject size/identity changes during hashing.
 
 The sums file contains the primary payloads in contract order, with lowercase SHA-256, two spaces, filename and newline. It excludes itself and the JSON manifest. Windows includes the setup `.sha256` payload; that sidecar must itself name and hash the actual setup EXE correctly. The JSON `files` inventory includes the platform sums file, excludes the JSON manifest, and binds every record to the current immutable source/version. Android declares `signing: release-key`; Windows declares `signing: unsigned`.
 
@@ -52,7 +52,7 @@ For each active platform it preflights all already-present assets by downloading
 
 Preexisting release metadata and every preexisting asset ID/metadata record are preserved. Only asset `download_count` is excluded from asset comparisons because verification and real users increment it. Release asset lists and automatic release timestamps are excluded from release comparisons; title/body, source, stability policy and other release fields are not. A wrong-source, draft or prerelease destination is rejected. Failures while uploading one platform do not prevent attempting the other; the command still exits unsuccessfully and reports which platforms completed verification.
 
-A new destination is one normal stable `Storage 0.1.N` release with explicit unsigned-Windows and early-feature limitations. It is initially created with Latest disabled. Only a newly created, successfully populated numerically highest stable release may be promoted to Latest, with readback. Existing releases' title/body and Latest policy are never edited. An older late run cannot demote a numerically newer stable release. Unchanged-platform assets are neither copied nor invented; consumers should search each platform's last verified release rather than assuming Latest contains both.
+A new destination is one normal stable `Clover 0.1.N` release with explicit unsigned-Windows and early-feature limitations. It is initially created with Latest disabled. Only a newly created, successfully populated numerically highest stable release may be promoted to Latest, with readback. Existing releases' title/body and Latest policy are never edited. An older late run cannot demote a numerically newer stable release. Unchanged-platform assets are neither copied nor invented; consumers should search each platform's last verified release rather than assuming Latest contains both.
 
 GitHub offers no multi-asset transaction. Network failure after a verified-marker upload can leave a complete marker despite an unsuccessful final command; reruns verify and preserve it. No rollback deletes are attempted. The workflow's serialized release job is a required part of preventing concurrent publication/promotion races.
 

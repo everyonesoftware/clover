@@ -13,34 +13,40 @@ const ps = code => {
  if(result.error) throw new Error(`PowerShell 7.2+ is required for real parser/archive checks; set PWSH to its executable: ${result.error.message}`);
  return result;
 };
-test('native Windows packaging exists and preserves exact Storage Velopack contract', () => {
+test('native Windows packaging exists and preserves exact Clover Velopack contract', () => {
  assert.ok(existsSync(join(root,'scripts/build-windows-installer.ps1')), 'native Windows packager missing');
  const source = read('scripts/build-windows-installer.ps1');
- for (const token of ['SourceCommit','NativeDll','AllowUnsigned','StorageWindows','Storage.Service.exe','--framework','vcredist143-x64','--skip-updates','Assert-PackagedPayload','ZipArchive','resources.pri','Microsoft.UI.Xaml.dll','storage_core.dll']) assert.ok(source.includes(token), token);
+ for (const token of ['SourceCommit','AllowUnsigned','CloverWindows','Clover.Service.exe','--framework','vcredist143-x64','--skip-updates','Assert-PackagedPayload','ZipArchive','resources.pri','Microsoft.UI.Xaml.dll','e_sqlite3.dll','Microsoft.Data.Sqlite.dll']) assert.ok(source.includes(token), token);
+ assert.doesNotMatch(source, /NativeDll|artifacts\/native|Cargo\.toml|--',\$native/);
+ const development = read('apps/windows/build.ps1');
+ assert.doesNotMatch(development, /NativeDll|artifacts\/native/);
+ assert.match(development, /e_sqlite3\.dll/);
+ assert.match(read('scripts/test-windows-installer.ps1'), /current\/e_sqlite3\.dll/);
+ assert.doesNotMatch(read('apps/windows/validate-linux.sh'), /clover_core|\$native/);
  assert.equal(JSON.parse(read('apps/windows/.config/dotnet-tools.json')).tools['vpk'].version,'1.2.161');
- const app = read('apps/windows/Storage.Browser/Program.cs');
+ const app = read('apps/windows/Clover.Browser/Program.cs');
  assert.ok(app.indexOf('SetAutoApplyOnStartup(false)') < app.indexOf('InitializeComWrappers'));
  assert.match(app,/OnBeforeUninstall/);
 });
 test('standalone Browser project retains its executable and window branding', () => {
- const project=read('apps/windows/Storage.Browser/Storage.Browser.csproj');
- assert.match(project, /<ApplicationIcon>Assets\/Storage\.ico<\/ApplicationIcon>/);
- assert.match(project, /<Content Remove="Assets\/Storage\.ico"\s*\/>/);
- assert.match(project, /<None Remove="Assets\/Storage\.ico"\s*\/>/);
- assert.match(project, /<Content Include="Assets\/Storage\.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"\s*\/>/);
- const window=read('apps/windows/Storage.Browser/MainWindow.cs');
- assert.match(window, /AppWindow\.SetIcon\(Path\.Combine\(AppContext\.BaseDirectory, "Assets", "Storage\.ico"\)\)/);
+ const project=read('apps/windows/Clover.Browser/Clover.Browser.csproj');
+ assert.match(project, /<ApplicationIcon>Assets\/CloverBrowser\.ico<\/ApplicationIcon>/);
+ assert.match(project, /<Content Remove="Assets\/CloverBrowser\.ico"\s*\/>/);
+ assert.match(project, /<None Remove="Assets\/CloverBrowser\.ico"\s*\/>/);
+ assert.match(project, /<Content Include="Assets\/CloverBrowser\.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"\s*\/>/);
+ const window=read('apps/windows/Clover.Browser/MainWindow.cs');
+ assert.match(window, /AppWindow\.SetIcon\(Path\.Combine\(AppContext\.BaseDirectory, "Assets", "CloverBrowser\.ico"\)\)/);
  assert.ok(window.indexOf('AppWindow.SetIcon(') < window.indexOf('AppWindow.Resize('));
  const packager=read('scripts/build-windows-installer.ps1');
- assert.doesNotMatch(packager, /'Assets\/Storage\.png'/);
+ assert.doesNotMatch(packager, /'Assets\/CloverBrowser\.png'/);
 });
-test('Storage ICO regenerates from product artwork and decodes at every taskbar and high-DPI size', t => {
- const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'storage-windows-icon-'));
+test('Clover ICO regenerates from product artwork and decodes at every taskbar and high-DPI size', t => {
+ const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'clover-windows-icon-'));
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const result=spawnSync(process.execPath,['scripts/generate-windows-icons.mjs','--output-directory',directory],{cwd:root,encoding:'utf8',timeout:30000});
  assert.equal(result.status,0,result.stdout+result.stderr);
- const icon=readFileSync(join(directory,'Storage.ico'));
- assert.deepEqual(icon,readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.ico')));
+ const icon=readFileSync(join(directory,'CloverBrowser.ico'));
+ assert.deepEqual(icon,readFileSync(join(root,'apps/windows/Clover.Browser/Assets/CloverBrowser.ico')));
  assert.equal(icon.readUInt16LE(0),0); assert.equal(icon.readUInt16LE(2),1);
  const sizes=[16,20,24,32,40,48,64,96,128,256];
  assert.equal(icon.readUInt16LE(4),sizes.length);
@@ -60,19 +66,19 @@ test('Storage ICO regenerates from product artwork and decodes at every taskbar 
   for(let y=0;y<size;y++)assert.equal(pixels[y*(1+size*4)],0);
   const pixel=(x,y)=>[...pixels.subarray(y*(1+size*4)+1+x*4,y*(1+size*4)+5+x*4)];
   assert.equal(pixel(0,0)[3],0,'transparent outside rounded product tile');
-  assert.deepEqual(pixel(Math.floor(size*.2),Math.floor(size*.6)),[0,107,100,255],'Storage teal background');
-  assert.deepEqual(pixel(Math.floor(size*.35),Math.floor(size*.43)),[232,255,252,255],'Storage folder artwork');
+  assert.deepEqual(pixel(Math.floor(size*.2),Math.floor(size*.6)),[0,107,100,255],'Clover teal background');
+  assert.deepEqual(pixel(Math.floor(size*.35),Math.floor(size*.43)),[232,255,252,255],'Clover folder artwork');
  }
  assert.equal(expectedOffset,icon.length);
 });
 test('Service engine ICO regenerates separately and contains two storage bays at every size', t => {
- const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'storage-service-icon-'));
+ const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'clover-service-icon-'));
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  const result=spawnSync(process.execPath,['scripts/generate-windows-icons.mjs','--application','service','--output-directory',directory],{cwd:root,encoding:'utf8',timeout:30000});
  assert.equal(result.status,0,result.stdout+result.stderr);
- const icon=readFileSync(join(directory,'Storage.ico'));
- assert.deepEqual(icon,readFileSync(join(root,'apps/windows/Storage.Service/Assets/Storage.ico')));
- const browser=readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.ico'));
+ const icon=readFileSync(join(directory,'LegacyEngine.ico'));
+ assert.deepEqual(icon,readFileSync(join(root,'apps/windows/Clover.Service/Assets/LegacyEngine.ico')));
+ const browser=readFileSync(join(root,'apps/windows/Clover.Browser/Assets/CloverBrowser.ico'));
  const sizes=[16,20,24,32,40,48,64,96,128,256];
  assert.equal(icon.readUInt16LE(0),0); assert.equal(icon.readUInt16LE(2),1);
  assert.equal(icon.readUInt16LE(4),sizes.length);
@@ -107,44 +113,44 @@ test('Service engine ICO regenerates separately and contains two storage bays at
  assert.equal(expectedOffset,icon.length);
 });
 test('icon renderer refuses unsupported transforms, alpha, strokes and unknown roles', t => {
- const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'storage-icon-refusal-'));
+ const directory=mkdtempSync(join(process.env.TMPDIR || tmpdir(),'clover-icon-refusal-'));
  t.after(()=>rmSync(directory,{recursive:true,force:true}));
  mkdirSync(join(directory,'scripts'),{recursive:true});
  writeFileSync(join(directory,'scripts/generate-windows-icons.mjs'),read('scripts/generate-windows-icons.mjs'));
  for(const application of ['browser','service']){
   const resource=join(directory,`apps/android/${application}/src/main/res/drawable`);
   mkdirSync(resource,{recursive:true});
-  const vector=read(`apps/android/${application}/src/main/res/drawable/ic_storage.xml`);
+  const vector=read(`apps/android/${application}/src/main/res/drawable/ic_clover.xml`);
   for(const modified of [
    vector.replace('<path','<group android:translateX="2"><path').replace('</vector>','</group></vector>'),
    vector.replace('<path','<path android:fillAlpha="0.5"'),
    vector.replace('<path','<path android:strokeWidth="2" android:strokeColor="#FFFFFF"'),
    vector.replace('<vector ','<vector android:alpha="0.5" '),
   ]){
-   writeFileSync(join(resource,'ic_storage.xml'),modified);
+   writeFileSync(join(resource,'ic_clover.xml'),modified);
    const result=spawnSync(process.execPath,[join(directory,'scripts/generate-windows-icons.mjs'),'--application',application,'--output-directory',join(directory,'out')],{encoding:'utf8',timeout:30000});
    assert.notEqual(result.status,0,'Unsupported rendering semantics must fail closed');
-   assert.match(result.stderr,/Unsupported Storage icon/);
+   assert.match(result.stderr,/Unsupported Clover icon/);
   }
  }
  const result=spawnSync(process.execPath,['scripts/generate-windows-icons.mjs','--application','unknown','--output-directory',join(directory,'out')],{cwd:root,encoding:'utf8',timeout:30000});
  assert.notEqual(result.status,0);assert.match(result.stderr,/Application must be browser or service/);
 });
 test('Browser in-app branding uses its generated folder PNG without duplicate PRI entries', () => {
- const project=read('apps/windows/Storage.Browser/Storage.Browser.csproj');
- assert.match(project, /<Content Remove="Assets\/Storage.png"/);
- assert.match(project, /<None Remove="Assets\/Storage.png"/);
- assert.match(project, /<Content Include="Assets\/Storage.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/);
- const shell=read('apps/windows/Storage.Browser/Shell.xaml'),window=read('apps/windows/Storage.Browser/MainWindow.cs');
+ const project=read('apps/windows/Clover.Browser/Clover.Browser.csproj');
+ assert.match(project, /<Content Remove="Assets\/CloverBrowser\.png"/);
+ assert.match(project, /<None Remove="Assets\/CloverBrowser\.png"/);
+ assert.match(project, /<Content Include="Assets\/CloverBrowser\.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest"/);
+ const shell=read('apps/windows/Clover.Browser/Shell.xaml'),window=read('apps/windows/Clover.Browser/MainWindow.cs');
  for(const name of ['TitleBrandIcon','EmptyBrandIcon','AboutBrandIcon']){
   assert.match(shell,new RegExp(`<Image x:Name="${name}"`));
   assert.ok(window.includes(`C<Image>("${name}").Source`));
  }
- assert.match(window,/new BitmapImage\(new Uri\("ms-appx:\/\/\/Assets\/Storage.png"\)\)/);
- assert.doesNotMatch(read('scripts/build-windows-installer.ps1'), /'Assets\/Storage\.png'/);
- const icon=readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.ico'));
+ assert.match(window,/new BitmapImage\(new Uri\("ms-appx:\/\/\/Assets\/CloverBrowser\.png"\)\)/);
+ assert.doesNotMatch(read('scripts/build-windows-installer.ps1'), /'Assets\/CloverBrowser\.png'/);
+ const icon=readFileSync(join(root,'apps/windows/Clover.Browser/Assets/CloverBrowser.ico'));
  const entry=6+16*(icon.readUInt16LE(4)-1),offset=icon.readUInt32LE(entry+12),length=icon.readUInt32LE(entry+8);
- assert.deepEqual(readFileSync(join(root,'apps/windows/Storage.Browser/Assets/Storage.png')),icon.subarray(offset,offset+length));
+ assert.deepEqual(readFileSync(join(root,'apps/windows/Clover.Browser/Assets/CloverBrowser.png')),icon.subarray(offset,offset+length));
 });
 test('PowerShell scripts parse, and non-Windows execution fails closed', () => {
  for (const script of ['build-windows-installer.ps1','test-windows-installer.ps1']) {
@@ -166,18 +172,18 @@ test('installer rename preserves bytes and rewrites only the pinned Velopack ins
  $function=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Rename-VersionedInstaller'},$true)
  if(-not $function){throw 'Missing versioned installer rename helper'}
  Invoke-Expression $function.Extent.Text
- $scratch=Join-Path ([IO.Path]::GetTempPath()) ('storage-rename-test-'+[guid]::NewGuid().ToString('N'))
+ $scratch=Join-Path ([IO.Path]::GetTempPath()) ('clover-rename-test-'+[guid]::NewGuid().ToString('N'))
  $null=New-Item -ItemType Directory -Path $scratch
  try {
   foreach($mode in @('valid','duplicate','missing','wrong-package','existing-destination','mixed-sidecar')) {
    $dir=Join-Path $scratch $mode; $null=New-Item -ItemType Directory -Path $dir
-   $old='StorageWindows-win-x64-Setup.exe'; $new='StorageWindows-0.1.42-win-x64-Setup.exe'
+   $old='CloverWindows-win-x64-Setup.exe'; $new='CloverWindows-0.1.42-win-x64-Setup.exe'
    [IO.File]::WriteAllText((Join-Path $dir $old),'disposable installer fixture')
-   [IO.File]::WriteAllText((Join-Path $dir 'StorageWindows-0.1.42-win-x64-full.nupkg'),'disposable package fixture')
-   $assets=@(@{RelativeFileName=$old;Type='Installer'},@{RelativeFileName='StorageWindows-0.1.42-win-x64-full.nupkg';Type='Full'})
+   [IO.File]::WriteAllText((Join-Path $dir 'CloverWindows-0.1.42-win-x64-full.nupkg'),'disposable package fixture')
+   $assets=@(@{RelativeFileName=$old;Type='Installer'},@{RelativeFileName='CloverWindows-0.1.42-win-x64-full.nupkg';Type='Full'})
    if($mode -eq 'duplicate'){$assets+=@{RelativeFileName=$old;Type='Installer'}}
    if($mode -eq 'missing'){Remove-Item -LiteralPath (Join-Path $dir $old)}
-   if($mode -eq 'wrong-package'){$assets[1].RelativeFileName='StorageWindows-0.1.41-win-x64-full.nupkg'}
+   if($mode -eq 'wrong-package'){$assets[1].RelativeFileName='CloverWindows-0.1.41-win-x64-full.nupkg'}
    if($mode -eq 'existing-destination'){[IO.File]::WriteAllText((Join-Path $dir $new),'must not overwrite')}
    if($mode -eq 'mixed-sidecar'){[IO.File]::WriteAllText((Join-Path $dir ($old+'.sha256')),'stale sidecar')}
    $metadata=Join-Path $dir 'assets.win-x64.json'; $before=ConvertTo-Json -InputObject $assets -Compress
@@ -202,10 +208,10 @@ test('installer rename preserves bytes and rewrites only the pinned Velopack ins
  assert.match(result.stdout, /VERSIONED_INSTALLER_RENAME_PASSED/);
  const source = read('scripts/build-windows-installer.ps1');
  assert.ok(source.indexOf('Rename-VersionedInstaller $output $Version') < source.indexOf('$hash = (Get-FileHash -LiteralPath $installer'));
- assert.match(source, /\$installerName = "StorageWindows-\$Version-win-x64-Setup\.exe"/);
+ assert.match(source, /\$installerName = "CloverWindows-\$Version-win-x64-Setup\.exe"/);
 });
 
-test('recursive archive gate preserves nested bytes and permits only pinned Velopack additions', () => {
+test('recursive archive gate accepts Clover Service with SQLite, preserves nested bytes and permits only pinned Velopack additions', () => {
  const result = ps(`
  $ErrorActionPreference='Stop'
  $tokens=$null; $errors=$null
@@ -214,29 +220,31 @@ test('recursive archive gate preserves nested bytes and permits only pinned Velo
   $function=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
   Invoke-Expression $function.Extent.Text
  }
- $scratch=Join-Path ([IO.Path]::GetTempPath()) ('storage-archive-test-'+[guid]::NewGuid().ToString('N'))
- $publish=Join-Path $scratch 'publish'; $null=New-Item -ItemType Directory -Path (Join-Path $publish 'Service') -Force
+ $scratch=Join-Path ([IO.Path]::GetTempPath()) ('clover-archive-test-'+[guid]::NewGuid().ToString('N'))
+ $publish=Join-Path $scratch 'publish'; $null=New-Item -ItemType Directory -Path (Join-Path $publish 'Licenses') -Force
  try {
-  [IO.File]::WriteAllText((Join-Path $publish 'Storage.Browser.dll'),'browser fixture')
-  [IO.File]::WriteAllText((Join-Path $publish 'Service/storage_core.dll'),'native fixture')
+  [IO.File]::WriteAllText((Join-Path $publish 'Clover.Service.dll'),'service fixture')
+  [IO.File]::WriteAllText((Join-Path $publish 'e_sqlite3.dll'),'SQLite fixture')
+  [IO.File]::WriteAllText((Join-Path $publish 'Licenses/ZXing.Net.txt'),'license fixture')
   function Make-Package([string]$Mode) {
    $path=Join-Path $scratch ($Mode+'.zip'); $stream=[IO.File]::Create($path)
    $zip=[IO.Compression.ZipArchive]::new($stream,[IO.Compression.ZipArchiveMode]::Create)
    try {
     $entries=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-    $entries['lib/app/Storage.Browser.dll']='browser fixture';$entries['lib/app/Service/storage_core.dll']='native fixture'
-    $entries['lib/app/sq.version']='metadata';$entries['lib/app/Squirrel.exe']='updater';$entries['lib/app/Storage_ExecutionStub.exe']='stub'
-    if($Mode -eq 'corrupt'){$entries['lib/app/Service/storage_core.dll']='changed'}
-    if($Mode -eq 'missing'){$null=$entries.Remove('lib/app/Service/storage_core.dll')}
+    $entries['lib/app/Clover.Service.dll']='service fixture';$entries['lib/app/e_sqlite3.dll']='SQLite fixture';$entries['lib/app/Licenses/ZXing.Net.txt']='license fixture'
+    $entries['lib/app/sq.version']='metadata';$entries['lib/app/Squirrel.exe']='updater';$entries['lib/app/Clover_ExecutionStub.exe']='stub'
+    if($Mode -eq 'corrupt'){$entries['lib/app/Licenses/ZXing.Net.txt']='changed'}
+    if($Mode -eq 'missing'){$null=$entries.Remove('lib/app/e_sqlite3.dll')}
+    if($Mode -eq 'retired-core'){$entries['lib/app/clover_core.dll']='obsolete native fixture'}
     if($Mode -eq 'unexpected'){$entries['lib/app/Other.exe']='unknown'}
     if($Mode -eq 'traversal'){$entries['lib/app/../escape']='escape'}
-    if($Mode -eq 'case-duplicate'){$entries['lib/app/storage.browser.DLL']='browser fixture'}
+    if($Mode -eq 'case-duplicate'){$entries['lib/app/clover.service.DLL']='service fixture'}
     foreach($name in $entries.Keys){$entry=$zip.CreateEntry($name);$writer=[IO.StreamWriter]::new($entry.Open());$writer.Write($entries[$name]);$writer.Dispose()}
    } finally {$zip.Dispose();$stream.Dispose()}
    return $path
   }
   Assert-PackagedPayload $publish (Make-Package 'valid')
-  foreach($mode in @('corrupt','missing','unexpected','traversal','case-duplicate')) {
+  foreach($mode in @('corrupt','missing','retired-core','unexpected','traversal','case-duplicate')) {
    $rejected=$false; try {Assert-PackagedPayload $publish (Make-Package $mode)} catch {$rejected=$true}
    if(-not $rejected){throw ('Accepted '+$mode)}
   }
@@ -248,13 +256,13 @@ test('recursive archive gate preserves nested bytes and permits only pinned Velo
 });
 
 test('service shutdown excludes its own CLI process and other desktop sessions', () => {
- const source=read('apps/windows/Storage.Client/ServiceLifetime.cs');
+ const source=read('apps/windows/Clover.Client/ServiceLifetime.cs');
  assert.match(source,/process\.Id == Environment\.ProcessId/);
  assert.match(source,/process\.SessionId !=/);
 });
 test('native gate requires the installed Clover tray, Devices activation and independent uninstall', () => {
  const source = read('scripts/test-windows-installer.ps1');
- for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Storage.Service.TrayHost','Status: Running','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
+ for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Clover.Service.TrayHost','Status: Running','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
  assert.ok(!source.includes('--service-health'));
  assert.ok(!source.includes('--dev-browser'));
  assert.ok(!source.includes('MUSIC_'));
@@ -329,7 +337,7 @@ test('native consent activation requires foreground, responsiveness and fresh ow
  Invoke-Expression $function.Extent.Text
  Add-Type @'
  using System;
- namespace StorageSmoke {
+ namespace CloverSmoke {
   public static class Native {
    public static bool Ready=true, AllowForeground=true, FailClick=false;
    public static IntPtr Foreground=IntPtr.Zero, Clicked=IntPtr.Zero;
@@ -346,22 +354,22 @@ test('native consent activation requires foreground, responsiveness and fresh ow
  $script:validations=0; $script:rejectAt=0
  function Assert-OwnedConsentTarget { $script:validations++; if($script:validations -eq $script:rejectAt){throw 'invalid ownership'} }
  function Run-Case($expected='') {
-  $script:validations=0; [StorageSmoke.Native]::Clicks=0; [StorageSmoke.Native]::Foreground=[IntPtr]::Zero
+  $script:validations=0; [CloverSmoke.Native]::Clicks=0; [CloverSmoke.Native]::Foreground=[IntPtr]::Zero
   $caught=''; try {Invoke-NativeConsentButton $dialog $yes 'no' 42} catch {$caught=$_.ToString()}
   if($expected){if($caught -notlike ('*'+$expected+'*')){throw ('Wrong rejection: '+$caught)}} elseif($caught){throw $caught}
  }
  Run-Case
- if([StorageSmoke.Native]::Clicks -ne 1 -or [StorageSmoke.Native]::Clicked -ne 101 -or $script:validations -lt 2){throw 'Expected one exact button activation after revalidation'}
+ if([CloverSmoke.Native]::Clicks -ne 1 -or [CloverSmoke.Native]::Clicked -ne 101 -or $script:validations -lt 2){throw 'Expected one exact button activation after revalidation'}
  $script:rejectAt=1; Run-Case 'invalid ownership'
- if([StorageSmoke.Native]::Clicks){throw 'Invalid owner activated'}
+ if([CloverSmoke.Native]::Clicks){throw 'Invalid owner activated'}
  $script:rejectAt=2; Run-Case 'invalid ownership'
- if([StorageSmoke.Native]::Clicks){throw 'Stale owner activated'}
- $script:rejectAt=0; [StorageSmoke.Native]::Ready=$false; Run-Case 'hung'
- if([StorageSmoke.Native]::Clicks){throw 'Hung dialog activated'}
- [StorageSmoke.Native]::Ready=$true; [StorageSmoke.Native]::AllowForeground=$false; Run-Case 'foreground'
- if([StorageSmoke.Native]::Clicks){throw 'Inactive dialog activated'}
- [StorageSmoke.Native]::AllowForeground=$true; [StorageSmoke.Native]::FailClick=$true; Run-Case 'native action failed'
- if([StorageSmoke.Native]::Clicks -ne 1){throw 'Native action retried after failure'}
+ if([CloverSmoke.Native]::Clicks){throw 'Stale owner activated'}
+ $script:rejectAt=0; [CloverSmoke.Native]::Ready=$false; Run-Case 'hung'
+ if([CloverSmoke.Native]::Clicks){throw 'Hung dialog activated'}
+ [CloverSmoke.Native]::Ready=$true; [CloverSmoke.Native]::AllowForeground=$false; Run-Case 'foreground'
+ if([CloverSmoke.Native]::Clicks){throw 'Inactive dialog activated'}
+ [CloverSmoke.Native]::AllowForeground=$true; [CloverSmoke.Native]::FailClick=$true; Run-Case 'native action failed'
+ if([CloverSmoke.Native]::Clicks -ne 1){throw 'Native action retried after failure'}
  Write-Output 'NATIVE_CONSENT_GUARDS_PASSED'
  `);
  assert.equal(result.status,0,result.stdout+result.stderr);
@@ -376,16 +384,16 @@ test('consent ownership accepts native Buttons reported as UIA Panes but rejects
  $function=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Assert-OwnedConsentTarget'},$true)
  if(-not $function){throw 'Missing ownership validation helper'}
  Invoke-Expression $function.Extent.Text
- $serviceExe='C:/isolated/current/Service/Storage.Service.exe'; $appExe='C:/isolated/current/Storage.Browser.exe'
+ $serviceExe='C:/isolated/current/Service/Clover.Service.exe'; $appExe='C:/isolated/current/Clover.Browser.exe'
  function Get-OwnedProcesses { [pscustomobject]@{ProcessId=42;ExecutablePath=$script:actualPath} }
  function Get-ConsentBrowserText { $script:browserText }
  function Get-ConsentWindowFacts($Window) { $script:facts[$Window.Current.NativeWindowHandle] }
- $dialog=[pscustomobject]@{Current=[pscustomobject]@{ProcessId=42;Name='Storage Service — Browser approval';NativeWindowHandle=100}}
+ $dialog=[pscustomobject]@{Current=[pscustomobject]@{ProcessId=42;Name='Clover Service — Browser approval';NativeWindowHandle=100}}
  $yes=[pscustomobject]@{Current=[pscustomobject]@{ProcessId=42;AutomationId='6';IsEnabled=$true;ControlType=[pscustomobject]@{ProgrammaticName='ControlType.Button'};NativeWindowHandle=101}}
  $no=[pscustomobject]@{Current=[pscustomobject]@{ProcessId=42;AutomationId='7';IsEnabled=$true;ControlType=[pscustomobject]@{ProgrammaticName='ControlType.Button'};NativeWindowHandle=102}}
  $script:actualPath=$serviceExe; $script:browserText='Approve '+$appExe+'?'
  $script:facts=@{
-  100=@{Handle=100;Exists=$true;ProcessId=42;Parent=0;ClassName='#32770';ControlId=0;Enabled=$true;Visible=$true;Title='Storage Service — Browser approval'}
+  100=@{Handle=100;Exists=$true;ProcessId=42;Parent=0;ClassName='#32770';ControlId=0;Enabled=$true;Visible=$true;Title='Clover Service — Browser approval'}
   101=@{Handle=101;Exists=$true;ProcessId=42;Parent=100;ClassName='Button';ControlId=6;Enabled=$true;Visible=$true;Title='Yes'}
   102=@{Handle=102;Exists=$true;ProcessId=42;Parent=100;ClassName='Button';ControlId=7;Enabled=$true;Visible=$true;Title='No'}
  }
@@ -399,10 +407,10 @@ test('consent ownership accepts native Buttons reported as UIA Panes but rejects
   try {Assert-OwnedConsentTarget $dialog $yes $no 42} catch {$rejected=$true} finally {& $restore}
   if(-not $rejected){throw ('Accepted unsafe target: '+$change)}
  }
- Must-Reject {$script:actualPath='C:/other/Storage.Service.exe'} {$script:actualPath=$serviceExe}
- Must-Reject {$script:browserText='C:/other/Storage.Browser.exe'} {$script:browserText=$appExe}
+ Must-Reject {$script:actualPath='C:/other/Clover.Service.exe'} {$script:actualPath=$serviceExe}
+ Must-Reject {$script:browserText='C:/other/Clover.Browser.exe'} {$script:browserText=$appExe}
  Must-Reject {$dialog.Current.ProcessId=99} {$dialog.Current.ProcessId=42}
- Must-Reject {$dialog.Current.Name='Other approval'} {$dialog.Current.Name='Storage Service — Browser approval'}
+ Must-Reject {$dialog.Current.Name='Other approval'} {$dialog.Current.Name='Clover Service — Browser approval'}
  foreach($button in @($yes,$no)) {
   Must-Reject {$button.Current.ProcessId=99} {$button.Current.ProcessId=42}
   $id=$button.Current.AutomationId
@@ -425,7 +433,7 @@ test('consent ownership accepts native Buttons reported as UIA Panes but rejects
    Must-Reject {$fact.Parent=999} {$fact.Parent=100}
   }
  }
- Must-Reject {$script:facts[100].Title='Different dialog'} {$script:facts[100].Title='Storage Service — Browser approval'}
+ Must-Reject {$script:facts[100].Title='Different dialog'} {$script:facts[100].Title='Clover Service — Browser approval'}
  Write-Output 'CONSENT_OWNERSHIP_PASSED'
  `);
  assert.equal(result.status,0,result.stdout+result.stderr);
@@ -470,7 +478,7 @@ test('consent completion does not read a destroyed dialog after the button close
  Add-Type 'namespace Windows.Automation { public enum TreeScope { Descendants } public class AutomationElement { public static object AutomationIdProperty=new object(); } public class PropertyCondition { public string Id; public PropertyCondition(object p,string id) {Id=id;} } }'
  $serviceExe='isolated/service.exe'; $appExe='isolated/browser.exe'; $summary=@{consentVerified=$false}
  $script:closed=$false; $script:duplicate=$false; $script:evidence=@{}
- $script:dialogCurrent=[pscustomobject]@{Name='Storage Service — Browser approval';NativeWindowHandle=100}
+ $script:dialogCurrent=[pscustomobject]@{Name='Clover Service — Browser approval';NativeWindowHandle=100}
  $script:dialog=[pscustomobject]@{}
  $script:dialog | Add-Member ScriptProperty Current {if($script:closed){throw 'ElementNotAvailable: dialog already closed'}; $script:dialogCurrent}
  $script:dialog | Add-Member ScriptMethod FindAll {param($scope,$condition); if($script:duplicate){return @('duplicate','duplicate')}; if($condition.PSObject.Properties['Id']) { return $condition.Id }; return $condition.Value}
@@ -503,18 +511,18 @@ test('native consent interop compiles and gate uses only validated real UI actio
  $ast=[Management.Automation.Language.Parser]::ParseFile('./scripts/test-windows-installer.ps1',[ref]$tokens,[ref]$errors)
  $literal=$ast.Find({param($n) $n -is [Management.Automation.Language.StringConstantExpressionAst] -and $n.Value.StartsWith('using System;')},$true)
  Add-Type -TypeDefinition $literal.Value
- if(-not ('StorageSmoke.LegacyAction' -as [type])){throw 'Native Legacy interop missing'}
+ if(-not ('CloverSmoke.LegacyAction' -as [type])){throw 'Native Legacy interop missing'}
  $rejected=$false
- try {[StorageSmoke.LegacyAction]::FromHandle([IntPtr]::Zero)} catch {if($_ -notlike '*Missing consent button HWND*'){throw}; $rejected=$true}
+ try {[CloverSmoke.LegacyAction]::FromHandle([IntPtr]::Zero)} catch {if($_ -notlike '*Missing consent button HWND*'){throw}; $rejected=$true}
  if(-not $rejected){throw 'Zero HWND must fail before COM activation'}
  # Verify the COM ABI prefixes against the Windows SDK declaration order.
- $assembly=[StorageSmoke.LegacyAction].Assembly
+ $assembly=[CloverSmoke.LegacyAction].Assembly
  foreach($entry in @(
   @{name='IUIAutomation';guid='30cbe57d-d9d0-452a-ab13-7ac5ac4825ee';last='ElementFromHandle';count=4},
   @{name='IUIAutomationElement';guid='d22108aa-8ac5-49a5-837b-37bbb3d7591e';last='GetCurrentPattern';count=14},
   @{name='IUIAutomationLegacyIAccessiblePattern';guid='828055ad-355b-4435-86d5-3b51c14a9b1b';last='DoDefaultAction';count=2}
  )) {
-  $type=$assembly.GetType('StorageSmoke.'+$entry.name)
+  $type=$assembly.GetType('CloverSmoke.'+$entry.name)
   $methods=@($type.GetMethods() | Sort-Object MetadataToken)
   if($type.GUID.ToString() -ne $entry.guid -or $methods.Count -ne $entry.count -or $methods[-1].Name -ne $entry.last){throw ('Incorrect COM ABI prefix: '+$entry.name)}
  }

@@ -4,7 +4,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 args=(--console=plain --max-workers=2)
-bash gradlew :service:assembleDebug :browser:assembleDebug -PstorageCommitCount=2 "${args[@]}"
+bash gradlew :service:assembleDebug :browser:assembleDebug -PcloverCommitCount=2 "${args[@]}"
 mkdir -p browser/build/update-fixtures/updates
 cp service/build/outputs/apk/debug/service-debug.apk browser/build/update-fixtures/updates/Service.apk
 cp browser/build/outputs/apk/debug/browser-debug.apk browser/build/update-fixtures/updates/Browser.apk

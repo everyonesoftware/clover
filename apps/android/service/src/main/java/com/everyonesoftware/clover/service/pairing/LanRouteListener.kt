@@ -1,0 +1,213 @@
+package com.everyonesoftware.clover.service.pairing
+
+import android.annotation.TargetApi
+import android.os.ParcelFileDescriptor
+import android.system.ErrnoException
+import android.system.Os
+import android.system.OsConstants.*
+import android.system.StructPollfd
+import androidx.annotation.RequiresApi
+import com.everyonesoftware.clover.service.DescriptorIo
+import java.io.FileDescriptor
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.io.IOException
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Socket
+import java.net.SocketAddress
+import java.net.SocketException
+import java.net.SocketImpl
+import java.net.SocketOptions
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+
+/** Both the IPv4 destination and the Linux ingress interface must be bound, or no Ready record is sent. */
+@RequiresApi(29)
+internal class ScopedRouteListener private constructor(
+    private val descriptor: FileDescriptor, private val local: InetAddress, private val remote: InetAddress,
+    override val route: SavedConnection, private val live: () -> Boolean,
+    private val respond: (Socket, (() -> Unit) -> Unit) -> Unit,
+) : AutomaticRouteEndpoint {
+    private val gate = Any()
+    private val closed = AtomicBoolean()
+    val finished = CompletableFuture<Unit>()
+    private var active: Socket? = null
+    private var watch: AutoCloseable? = null
+
+    override fun readyRoute(): SavedConnection? = route.takeIf { !closed.get() && live() && !closed.get() }
+
+    private fun serve() {
+        try {
+            while (!closed.get() && live()) {
+                // Serialize access to the listener descriptor with close; no blocking accept under the gate.
+                val socket = synchronized(gate) {
+                    if (closed.get()) return
+                    val poll = StructPollfd().apply { fd = descriptor; events = POLLIN.toShort() }
+                    if (Os.poll(arrayOf(poll), 100) == 0) return@synchronized null
+                    if (poll.revents.toInt() and POLLIN == 0) throw IOException("Scoped listener stopped.")
+                    // API 29 libcore's native accept implementation expects non-null peer storage.
+                    val accepted = try { Os.accept(descriptor, InetSocketAddress(0)) }
+                    catch (e: ErrnoException) { if (e.errno == EAGAIN || e.errno == EINTR) return@synchronized null; throw e }
+                    adoptLanCheckSocket(accepted, local, route.port, remote)?.also { active = it }
+                } ?: continue
+                try {
+                    socket.use {
+                        if (!live()) return
+                        // Recheck the exact receive path inside the live trust check before answering.
+                        respond(it) { answer ->
+                            if (closed.get() || !live() || closed.get() || socket.isClosed) throw ConnectionRejected()
+                            answer()
+                        }
+                    }
+                } catch (_: IOException) {
+                    // An invalid/stalled peer never receives a check result or consumes the offer.
+                } finally {
+                    synchronized(gate) { active = null }
+                }
+            }
+        } catch (_: Exception) {
+            // A disappeared network or OS failure retires this endpoint, not the pairing.
+        } finally {
+            close()
+        }
+    }
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        val subscription = synchronized(gate) {
+            active?.let { runCatching { it.close() } }
+            runCatching { Os.close(descriptor) }
+            watch.also { watch = null }
+        }
+        runCatching { subscription?.close() }
+        finished.complete(Unit)
+    }
+
+    companion object {
+        private val workers = listOf(false, true).associateWith { control ->
+            PairingMode.entries.associateWith { mode ->
+                val purpose = if (control) "refresh" else "check"
+                ThreadPoolExecutor(0, 1, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+                    Thread(it, "clover-pairing-${mode.name.lowercase()}-$purpose").apply { isDaemon = true }
+                }
+            }
+        }
+
+        fun open(mode: PairingMode, local: InetAddress, device: String, remote: InetAddress, port: Int,
+            live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)? = null, control: Boolean = false,
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
+            if (local.address.size != 4 || local.isAnyLocalAddress || remote.address.size != 4 ||
+                remote.isAnyLocalAddress || port !in 1..65535) return null
+            var fd: FileDescriptor? = null
+            var opening: ScopedRouteListener? = null
+            try {
+                if (!live()) return null
+                val listener = Os.socket(AF_INET, SOCK_STREAM or SOCK_CLOEXEC or SOCK_NONBLOCK, IPPROTO_TCP)
+                fd = listener
+                ParcelFileDescriptor.dup(listener).use {
+                    if (DescriptorIo.bindIngressInterface(it.fd, device) != 0) return null
+                }
+                Os.setsockoptInt(listener, SOL_SOCKET, SO_REUSEADDR, 1)
+                Os.bind(listener, local, port)
+                if (!live()) return null
+                Os.listen(listener, 2)
+                val route = SavedConnection(mode, checkNotNull(local.hostAddress), port)
+                val endpoint = ScopedRouteListener(listener, local, remote, route, live, respond)
+                opening = endpoint
+                fd = null
+                val subscription = monitor?.invoke(endpoint::close)
+                synchronized(endpoint.gate) {
+                    if (endpoint.closed.get()) {
+                        subscription?.close()
+                        return null
+                    }
+                    endpoint.watch = subscription
+                }
+                if (endpoint.readyRoute() == null) return null
+                workers.getValue(control).getValue(mode).execute(endpoint::serve)
+                opening = null
+                return endpoint
+            } catch (_: Exception) {
+                return null
+            } catch (_: LinkageError) {
+                return null
+            } finally {
+                opening?.close()
+                fd?.let { runCatching { Os.close(it) } }
+            }
+        }
+    }
+}
+
+/** Adapt only an already accepted descriptor to the public JSSE layered-socket API. */
+@RequiresApi(29)
+internal fun adoptLanCheckSocket(fd: FileDescriptor, local: InetAddress, port: Int, remote: InetAddress): Socket? {
+    var transferred = false
+    try {
+        val source = Os.getpeername(fd) as? InetSocketAddress ?: return null
+        val destination = Os.getsockname(fd) as? InetSocketAddress ?: return null
+        if (source.address != remote || destination.address != local || destination.port != port) return null
+        val socket = AcceptedSocket(AcceptedSocketImpl(fd, source, destination), destination.address)
+        socket.connect(source) // Marks the Java wrapper connected; the adapter never initiates a connection.
+        transferred = true
+        return socket
+    } finally {
+        if (!transferred) runCatching { Os.close(fd) }
+    }
+}
+
+private class AcceptedSocket(impl: AcceptedSocketImpl, private val local: InetAddress) : Socket(impl) {
+    override fun getLocalAddress(): InetAddress = local
+}
+
+@TargetApi(29)
+private class AcceptedSocketImpl(descriptor: FileDescriptor, private val source: InetSocketAddress,
+    destination: InetSocketAddress) : SocketImpl() {
+    init {
+        fd = descriptor
+        address = source.address
+        port = source.port
+        localport = destination.port
+    }
+    private val input = FileInputStream(descriptor)
+    private val output = FileOutputStream(descriptor)
+    private var readTimeout = 0
+    override fun create(stream: Boolean) { if (!stream) throw SocketException("TCP required.") }
+    override fun connect(endpoint: SocketAddress?, timeout: Int) {
+        if (endpoint != source) throw SocketException("Not the accepted endpoint.")
+    }
+    override fun connect(host: String?, port: Int) = unsupported()
+    override fun connect(address: InetAddress?, port: Int) = unsupported()
+    override fun bind(host: InetAddress?, port: Int) = unsupported()
+    override fun listen(backlog: Int) = unsupported()
+    override fun accept(socket: SocketImpl?) = unsupported()
+    override fun getInputStream() = input
+    override fun getOutputStream() = output
+    override fun available() = input.available()
+    override fun sendUrgentData(data: Int) = unsupported()
+    override fun close() {
+        // Closing the stream wrapper alone does not wake a blocked descriptor operation.
+        runCatching { Os.shutdown(fd, SHUT_RDWR) }
+        runCatching { Os.close(fd) }
+    }
+    override fun getOption(option: Int): Any = when (option) {
+        SocketOptions.SO_TIMEOUT -> readTimeout
+        else -> unsupported()
+    }
+    override fun setOption(option: Int, value: Any?) {
+        when (option) {
+            SocketOptions.SO_TIMEOUT -> {
+                val millis = value as Int
+                try { Os.setsockoptTimeval(fd, SOL_SOCKET, SO_RCVTIMEO, android.system.StructTimeval.fromMillis(millis.toLong())) }
+                catch (e: ErrnoException) { throw SocketException(e.message) }
+                readTimeout = millis
+            }
+            else -> unsupported()
+        }
+    }
+    private fun unsupported(): Nothing = throw SocketException("Unsupported operation on accepted socket.")
+}

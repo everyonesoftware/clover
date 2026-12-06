@@ -1,5 +1,14 @@
 # Integrated local-slice validation
 
+## Native repository engines
+
+Run `node scripts/test-repositories.mjs` for the C# engine and the Android
+`validate-device.sh` gate for the Kotlin engine. Both execute the cases in
+`contracts/repository-vectors.json` against real SQLite and private blob files.
+Add repository behavior regressions to that fixture file, not separate copies
+in each platform. The earlier entries below record the retired Rust engine and
+are not evidence for its replacements.
+
 ## Compact native Settings redesign — November 19, 2026
 
 The approved Windows **Storage, refined** and simplified Android Settings designs

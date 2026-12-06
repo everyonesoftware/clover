@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-const root = new URL('../apps/windows/Storage.Browser/', import.meta.url);
+const root = new URL('../apps/windows/Clover.Browser/', import.meta.url);
 const read = path => fs.readFileSync(new URL(path, root), 'utf8');
 test('Settings uses the published shared package and one native update host without duplicate commands', () => {
   const xaml = read('Shell.xaml');
-  for (const project of ['Storage.Browser.csproj', '../Storage.Service/Storage.Service.csproj']) {
+  for (const project of ['Clover.Browser.csproj', '../Clover.Service/Clover.Service.csproj']) {
     assert.match(read(project), /PackageReference Include="EveryoneSoftware.WindowsCommon" Version="\[0\.1\.15\]"/);
   }
   assert.match(xaml, /<ContentControl[^>]*x:Name="UpdatesHost"[^>]*\/>/);
@@ -15,8 +15,8 @@ test('Settings uses the published shared package and one native update host with
 test('both Updates cards opt into their normal app palette before mounting the shared view', () => {
   const browser = read('WindowsUpdateSettings.cs');
   assert.match(browser, /panel\.SetBadgeColors\(.*root\.Resources\["Accent"\].*\);[\s\S]*?Content = panel\.View/);
-  const clover = read('../Storage.Service/Pairing/CloverUpdateSettings.cs').replaceAll('\r\n', '\n');
-  const normalTheme = read('../Storage.Service/ServiceTheme.xaml').split('<ResourceDictionary x:Key="HighContrast">')[0];
+  const clover = read('../Clover.Service/Pairing/CloverUpdateSettings.cs').replaceAll('\r\n', '\n');
+  const normalTheme = read('../Clover.Service/ServiceTheme.xaml').split('<ResourceDictionary x:Key="HighContrast">')[0];
   const normalColor = key => {
     const brush = normalTheme.match(new RegExp(`x:Key="${key}" Color="#([0-9A-F]{2})([0-9A-F]{2})([0-9A-F]{2})"`, 'i'));
     assert.ok(brush, `Missing normal Service brush: ${key}`);
@@ -26,14 +26,14 @@ test('both Updates cards opt into their normal app palette before mounting the s
   assert.match(clover, /panel\.SetBadgeColors\([\s\S]*?host\.Content = panel\.View/);
 });
 test('Clover Devices opens a Settings page with the shared current-version panel', () => {
-  const xaml = read('../Storage.Service/Pairing/Devices.xaml');
+  const xaml = read('../Clover.Service/Pairing/Devices.xaml');
   assert.match(xaml, /<Button x:Name="SettingsButton" Grid.Row="2"[^>]+Content="Settings"/);
   assert.match(xaml, /<ContentControl x:Name="UpdatesHost"/);
-  const settings = read('../Storage.Service/Pairing/CloverUpdateSettings.cs');
+  const settings = read('../Clover.Service/Pairing/CloverUpdateSettings.cs');
   assert.match(settings, /new WindowsUpdatesPanel\("Clover",/);
   assert.match(settings, /CheckRequested \+= Check/);
   assert.match(settings, /host.Content = panel.View/);
-  const window = read('../Storage.Service/Pairing/PairingWindow.cs');
+  const window = read('../Clover.Service/Pairing/PairingWindow.cs');
   assert.match(window, /open\.Click[\s\S]*?devices\.Visibility = Visibility\.Collapsed;\s*settings\.Visibility = Visibility\.Visible/);
   assert.match(window, /settings\.Visibility = Visibility\.Collapsed;\s*devices\.Visibility = Visibility\.Visible;\s*open\.Focus/);
   assert.match(window, /updates\?\.Dispose\(\)/);
@@ -44,7 +44,7 @@ test('Clover deploys its update UI library without the Browser executable', () =
   assert.ok(standalone);
   assert.match(standalone, /EveryoneSoftware\.WindowsCommon\.dll/);
   assert.match(read('../build.ps1'), /EveryoneSoftware\.WindowsCommon\.dll/);
-  assert.doesNotMatch(standalone, /Storage\.Browser\.exe/);
+  assert.doesNotMatch(standalone, /Clover\.Browser\.exe/);
 });
 test('Panel is attached after XAML load, disposed with window and routes user actions through controller', () => {
   const main = read('MainWindow.cs'), panel = read('WindowsUpdateSettings.cs');
@@ -57,7 +57,7 @@ test('Panel is attached after XAML load, disposed with window and routes user ac
     assert.match(panel, new RegExp(`panel\\.${action}Requested \\+= ${action}Clicked`));
     assert.match(panel, new RegExp(`controller\\.${action}Async\\(\\)`));
   }
-  assert.match(panel, /new WindowsUpdatesPanel\("Storage", build.Split\('\+'\)\[0\]\)/);
+  assert.match(panel, /new WindowsUpdatesPanel\("Clover", build.Split\('\+'\)\[0\]\)/);
   assert.match(panel, /Content = panel.View/);
   assert.match(panel, /WindowsUpdatePhase\.Downloading or WindowsUpdatePhase\.Verifying => UpdatePhase\.Downloading/);
   assert.match(panel, /restartAllowed: state.Phase == WindowsUpdatePhase.Ready/);
@@ -67,12 +67,12 @@ test('Panel is attached after XAML load, disposed with window and routes user ac
   assert.doesNotMatch(panel, /\.Parent/);
 });
 test('existing native project harness runs real updater behavior tests', () => {
-  assert.match(read('../Storage.Tests/Storage.Tests.csproj'), /ProjectReference Include="\.\.\/Storage.Update.Tests\/Storage.Update.Tests.csproj"/);
-  assert.match(read('../Storage.Tests/Program.cs'), /await Storage.Update.Tests.UpdateTestSuite.Run\(\)/);
+  assert.match(read('../Clover.Tests/Clover.Tests.csproj'), /ProjectReference Include="\.\.\/Clover.Update.Tests\/Clover.Update.Tests.csproj"/);
+  assert.match(read('../Clover.Tests/Program.cs'), /await Clover.Update.Tests.UpdateTestSuite.Run\(\)/);
 });
 test('native harness includes cached-package integrity behaviors against the actual backend and SDK locator', () => {
-  assert.match(read('../Storage.Update.Tests/Program.cs'), /await CachedPackageTests\.Run\(\)/);
-  const behavior = read('../Storage.Update.Tests/CachedPackageTests.cs');
+  assert.match(read('../Clover.Update.Tests/Program.cs'), /await CachedPackageTests\.Run\(\)/);
+  const behavior = read('../Clover.Update.Tests/CachedPackageTests.cs');
   assert.match(behavior, /new WindowsUpdateBackend\(new WindowsGithubSource\(Downloader\), Locator, exitGracefully\)/);
   assert.match(behavior, /RecordingLocator : TestVelopackLocator, IProcessImpl/);
   for (const behaviorName of ['ValidPackage', 'RetamperedPackage', 'RetamperedController'])
@@ -89,13 +89,13 @@ test('Settings reclaims the inspector column, anchors icon navigation, and group
   assert.match(main, /C<Border>\("InspectorHost"\).Visibility = target == "settings" \? Visibility.Collapsed : Visibility.Visible/);
   assert.match(main, /C<TextBlock>\("Status"\).Visibility = target == "settings" \? Visibility.Collapsed : Visibility.Visible/);
   assert.doesNotMatch(main, /\(string\).*\.Content/);
-  for (const text of ['Updates', 'Local service', 'About Storage', 'Security and build information', 'Windows releases are unsigned', 'Open Devices from the Storage Service tray icon']) assert.ok(xaml.includes(text), text);
+  for (const text of ['Updates', 'Local service', 'About Clover', 'Security and build information', 'Windows releases are unsigned', 'Open Devices from the Clover Service tray icon']) assert.ok(xaml.includes(text), text);
   assert.ok(!xaml.includes('Device pairing, replication'), 'the local-build notice must not deny the separate Windows enrollment workflow');
   assert.doesNotMatch(xaml, /WebView/);
 });
 test('Local service and About use shared chrome without losing app-owned details', () => {
   const xaml = read('Shell.xaml'), main = read('MainWindow.cs');
-  for (const host of ['LocalServiceHost', 'AboutStorageHost']) {
+  for (const host of ['LocalServiceHost', 'AboutCloverHost']) {
     assert.match(xaml, new RegExp(`<ContentControl[^>]*x:Name="${host}"`));
     assert.match(main, new RegExp(`SetSettingsCard\\("${host}"`));
   }
@@ -116,9 +116,9 @@ test('available notes use real on-demand disclosure and a separate retry without
 test('startup autoapply stays disabled and exact bundled-service hooks survive', () => {
   const program = read('Program.cs');
   assert.match(program, /SetAutoApplyOnStartup\(false\)/);
-  assert.match(program, /OnBeforeUninstallFastCallback\(_ =>\s*\{\s*try \{ Storage\.Client\.ServiceLifetime\.StopBundled\(service\); \}/);
-  assert.match(program, /OnBeforeUpdateFastCallback\(_ => Storage\.Client\.ServiceLifetime\.StopBundled\(service\)\)/);
-  assert.match(read('Storage.Browser.csproj'), /PackageReference Include="Velopack" Version="1.2.161"/);
+  assert.match(program, /OnBeforeUninstallFastCallback\(_ =>\s*\{\s*try \{ Clover\.Client\.ServiceLifetime\.StopBundled\(service\); \}/);
+  assert.match(program, /OnBeforeUpdateFastCallback\(_ => Clover\.Client\.ServiceLifetime\.StopBundled\(service\)\)/);
+  assert.match(read('Clover.Browser.csproj'), /PackageReference Include="Velopack" Version="1.2.161"/);
 });
 test('the primary Browser launch starts update discovery after activation, without waiting for Settings or Service', () => {
   assert.match(read('Program.cs'), /window\.Activate\(\);[\s\S]*?_ = window\.CheckForUpdatesOnStartupAsync\(\);/);

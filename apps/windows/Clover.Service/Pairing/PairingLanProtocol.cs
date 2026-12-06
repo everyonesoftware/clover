@@ -1,0 +1,106 @@
+using System.Globalization;
+using System.Text;
+
+namespace Clover.Service.Pairing;
+
+// A hint protocol, not authentication. Equal-sized requests and replies avoid
+// byte amplification. V2 includes a public certificate digest as a candidate hint; no secrets.
+internal static class PairingLanProtocol
+{
+    private const int NameOffset = 23;
+    private const int MaxNameBytes = 64;
+    internal const int PacketSize = NameOffset + MaxNameBytes;
+    internal const int PeerPacketSize = PacketSize + 32;
+    private static readonly UTF8Encoding StrictUtf8 = new(false, true);
+
+    internal static byte[] Query(Guid nonce) => Packet(1, nonce);
+
+    internal static byte[] PeerQuery(Guid nonce) => Packet(1, nonce, version: 2);
+    internal static byte[] PeerReply(Guid nonce, string name, string fingerprint)
+    {
+        var packet = Packet(2, nonce, version: 2);
+        packet[22] = (byte)StrictUtf8.GetBytes(name.AsSpan(), packet.AsSpan(NameOffset, MaxNameBytes));
+        if (Convert.FromHexString(fingerprint, packet.AsSpan(PacketSize), out _, out int written) !=
+            System.Buffers.OperationStatus.Done || written != 32) throw new ArgumentException("Invalid peer digest.", nameof(fingerprint));
+        return packet;
+    }
+    internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce) => TryReadQuery(packet, out nonce, version: 2);
+    internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint)
+    {
+        fingerprint = "";
+        if (!TryReadReply(packet, nonce, out name, version: 2) || !packet[PacketSize..].ContainsAnyExcept((byte)0)) return false;
+        fingerprint = Convert.ToHexString(packet[PacketSize..]);
+        return true;
+    }
+
+    internal static byte[] Reply(Guid nonce, string name)
+    {
+        var packet = Packet(2, nonce);
+        packet[22] = (byte)StrictUtf8.GetBytes(name.AsSpan(), packet.AsSpan(NameOffset));
+        return packet;
+    }
+
+    internal static bool TryReadQuery(ReadOnlySpan<byte> packet, out Guid nonce) => TryReadQuery(packet, out nonce, version: 1);
+
+    private static bool TryReadQuery(ReadOnlySpan<byte> packet, out Guid nonce, byte version)
+    {
+        nonce = default;
+        if (!HasHeader(packet, 1, version) || packet[22..].ContainsAnyExcept((byte)0)) return false;
+        nonce = new Guid(packet.Slice(6, 16), bigEndian: true);
+        return nonce != Guid.Empty;
+    }
+
+    internal static bool TryReadReply(ReadOnlySpan<byte> packet, Guid nonce, out string name) => TryReadReply(packet, nonce, out name, version: 1);
+
+    private static bool TryReadReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, byte version)
+    {
+        name = "";
+        if (!HasHeader(packet, 2, version) || new Guid(packet.Slice(6, 16), bigEndian: true) != nonce) return false;
+        int length = packet[22];
+        if (length is < 1 or > MaxNameBytes || packet[(NameOffset + length)..PacketSize].ContainsAnyExcept((byte)0)) return false;
+        try
+        {
+            var decoded = StrictUtf8.GetString(packet.Slice(NameOffset, length));
+            if (DisplayName(decoded) != decoded) return false;
+            name = decoded;
+            return true;
+        }
+        catch (DecoderFallbackException) { return false; }
+    }
+
+    internal static string DisplayName(string name)
+    {
+        var text = new StringBuilder();
+        int bytes = 0;
+        bool addSpace = false;
+        foreach (var rune in name.EnumerateRunes())
+        {
+            if (Rune.IsWhiteSpace(rune) || Rune.GetUnicodeCategory(rune) is UnicodeCategory.Control or UnicodeCategory.Format)
+            {
+                addSpace = bytes != 0;
+                continue;
+            }
+            int length = rune.Utf8SequenceLength + (addSpace ? 1 : 0);
+            if (bytes + length > MaxNameBytes) break;
+            if (addSpace) text.Append(' ');
+            text.Append(rune.ToString());
+            bytes += length;
+            addSpace = false;
+        }
+        return bytes == 0 ? "Clover device" : text.ToString();
+    }
+
+    private static byte[] Packet(byte kind, Guid nonce, byte version = 1)
+    {
+        var bytes = new byte[version == 2 ? PeerPacketSize : PacketSize];
+        "STPD"u8.CopyTo(bytes);
+        bytes[4] = version;
+        bytes[5] = kind;
+        nonce.TryWriteBytes(bytes.AsSpan(6, 16), bigEndian: true, out _);
+        return bytes;
+    }
+
+    private static bool HasHeader(ReadOnlySpan<byte> packet, byte kind, byte version) =>
+        packet.Length == (version == 2 ? PeerPacketSize : PacketSize) && packet[..4].SequenceEqual("STPD"u8) &&
+        packet[4] == version && packet[5] == kind;
+}

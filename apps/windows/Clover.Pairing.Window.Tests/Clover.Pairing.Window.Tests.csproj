@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="ZXing.Net" Version="0.16.11" />
+    <None Include="../Clover.Service/Pairing/Devices.xaml" Link="Devices.xaml" CopyToOutputDirectory="IfDifferent" />
+    <None Include="../Clover.Service/Pairing/PairingWindow.Appearance.cs" Link="PairingWindow.Appearance.cs" CopyToOutputDirectory="IfDifferent" />
+    <Compile Include="../Clover.Service/Pairing/PairingWindow.Controller.cs;../Clover.Service/Pairing/PairingWindow.View.cs;../Clover.Service/Pairing/PairingWindow.Devices.cs;../Clover.Service/Pairing/PairingWindow.Connections.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Clover.Service/Pairing/PairingWindow.AddPeers.cs" Link="PairingWindow.AddPeers.cs" />
+    <Compile Include="../Clover.Service/Pairing/PairingRouteOutcome.cs" Link="PairingRouteOutcome.cs" />
+    <Compile Include="../Clover.Service/Pairing/PairingDiscovery.cs" Link="PairingDiscovery.cs" />
+    <Compile Include="../Clover.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Clover.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />
+  </ItemGroup>
+</Project>

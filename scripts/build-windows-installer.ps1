@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory)][ValidatePattern('^0\.1\.[1-9][0-9]*$')][string]$Version,
     [Parameter(Mandatory)][ValidatePattern('^[0-9a-f]{40}$')][string]$SourceCommit,
-    [string]$NativeDll = (Join-Path $PSScriptRoot '../artifacts/native/windows-x64/storage_core.dll'),
+
     [string]$OutputDirectory = (Join-Path $PSScriptRoot '../dist/windows'),
     [switch]$AllowUnsigned
 )
@@ -61,7 +61,7 @@ function Assert-PackagedPayload([string]$PublishDirectory, [string]$PackagePath)
             if ($relative.EndsWith('/')) { continue }
             if (-not $expected.ContainsKey($relative)) {
                 # Exactly these three files are injected by pinned vpk 1.2.161 preprocessing.
-                if ($relative -cnotin @('sq.version','Squirrel.exe','Storage_ExecutionStub.exe') -or $entry.Length -le 0) { throw "Unexpected packaged payload: $relative" }
+                if ($relative -cnotin @('sq.version','Squirrel.exe','Clover_ExecutionStub.exe') -or $entry.Length -le 0) { throw "Unexpected packaged payload: $relative" }
                 continue
             }
             $body = $entry.Open()
@@ -75,9 +75,9 @@ function Assert-PackagedPayload([string]$PublishDirectory, [string]$PackagePath)
 }
 function Rename-VersionedInstaller([string]$Directory, [string]$ReleaseVersion) {
     # Pinned vpk 1.2.161 emits an unversioned setup name and a two-entry asset array.
-    $oldName = 'StorageWindows-win-x64-Setup.exe'
-    $newName = "StorageWindows-$ReleaseVersion-win-x64-Setup.exe"
-    $packageName = "StorageWindows-$ReleaseVersion-win-x64-full.nupkg"
+    $oldName = 'CloverWindows-win-x64-Setup.exe'
+    $newName = "CloverWindows-$ReleaseVersion-win-x64-Setup.exe"
+    $packageName = "CloverWindows-$ReleaseVersion-win-x64-full.nupkg"
     $metadata = Join-Path $Directory 'assets.win-x64.json'
     $assets = Get-Content -LiteralPath $metadata -Raw | ConvertFrom-Json -AsHashtable -NoEnumerate
     if ($assets -isnot [array] -or $assets.Count -ne 2) { throw 'Unexpected Velopack asset array' }
@@ -99,23 +99,26 @@ function Rename-VersionedInstaller([string]$Directory, [string]$ReleaseVersion) 
 }
 function Assert-NoBrowserPayload([string]$Directory) {
     foreach ($name in (Get-PayloadInventory $Directory).Keys) {
-        if ([IO.Path]::GetFileName($name) -ilike 'Storage.Browser.*') { throw "Browser payload is not allowed: $name" }
+        if ([IO.Path]::GetFileName($name) -ilike 'Clover.Browser.*') { throw "Browser payload is not allowed: $name" }
     }
 }
 function Assert-StandalonePayload([string]$Directory, [string]$ReleaseVersion, [string]$Commit) {
-    foreach ($name in @('Storage.Service.exe','Storage.Service.dll','Storage.Service.deps.json','Storage.Service.runtimeconfig.json',
-        'Assets/Clover.ico','Assets/Clover.png','coreclr.dll','hostfxr.dll','storage_core.dll',
+    foreach ($name in @('Clover.Service.exe','Clover.Service.dll','Clover.Service.deps.json','Clover.Service.runtimeconfig.json',
+        'Assets/Clover.ico','Assets/Clover.png','coreclr.dll','hostfxr.dll','Microsoft.Data.Sqlite.dll','e_sqlite3.dll',
         'resources.pri','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','EveryoneSoftware.WindowsCommon.dll','Velopack.dll','zxing.dll','Licenses/ZXing.Net.txt')) {
         $file = Get-Item -LiteralPath (Join-Path $Directory $name)
         if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Incomplete standalone payload: $name" }
     }
-    Assert-X64Pe (Join-Path $Directory 'Storage.Service.exe') -RequireGui
-    Assert-X64Pe (Join-Path $Directory 'storage_core.dll')
-    $runtime = Get-Content -LiteralPath (Join-Path $Directory 'Storage.Service.runtimeconfig.json') -Raw | ConvertFrom-Json -AsHashtable
+    Assert-X64Pe (Join-Path $Directory 'Clover.Service.exe') -RequireGui
+    Assert-X64Pe (Join-Path $Directory 'e_sqlite3.dll')
+    foreach ($name in (Get-PayloadInventory $Directory).Keys) {
+        if ([IO.Path]::GetFileName($name) -in @('clover_core.dll','storage_core.dll')) { throw "Obsolete repository engine in payload: $name" }
+    }
+    $runtime = Get-Content -LiteralPath (Join-Path $Directory 'Clover.Service.runtimeconfig.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($runtime.runtimeOptions.ContainsKey('framework') -or $runtime.runtimeOptions.ContainsKey('frameworks') -or -not $runtime.runtimeOptions.includedFrameworks) { throw 'Framework-dependent runtime rejected' }
-    $deps = Get-Content -LiteralPath (Join-Path $Directory 'Storage.Service.deps.json') -Raw | ConvertFrom-Json -AsHashtable
-    if ($deps.runtimeTarget.name -notmatch 'win-x64' -or -not $deps.libraries.ContainsKey("Storage.Service/$ReleaseVersion")) { throw 'Wrong runtime or application version in published dependencies' }
-    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Directory 'Storage.Service.dll'))
+    $deps = Get-Content -LiteralPath (Join-Path $Directory 'Clover.Service.deps.json') -Raw | ConvertFrom-Json -AsHashtable
+    if ($deps.runtimeTarget.name -notmatch 'win-x64' -or -not $deps.libraries.ContainsKey("Clover.Service/$ReleaseVersion")) { throw 'Wrong runtime or application version in published dependencies' }
+    $metadata = [Diagnostics.FileVersionInfo]::GetVersionInfo((Join-Path $Directory 'Clover.Service.dll'))
     if ($metadata.ProductVersion -cne "$ReleaseVersion+$Commit") { throw 'Published source/version metadata mismatch' }
 }
 
@@ -127,48 +130,49 @@ $sourceJson = & node scripts/release.mjs version
 if ($LASTEXITCODE -ne 0) { throw 'Full committed source history is required' }
 $source = $sourceJson | ConvertFrom-Json
 if ($source.version -cne $Version -or $source.sha -cne $SourceCommit -or $source.count -gt 65534) { throw 'Version/SourceCommit must match committed release identity' }
-$dirty = & git status --porcelain --untracked-files=all -- apps/windows scripts/build-windows-installer.ps1 scripts/test-windows-installer.ps1 scripts/release.mjs tests/windows-release.test.mjs core Cargo.toml Cargo.lock rust-toolchain.toml
+$releaseInputs = @('apps/windows','contracts/repository-schema.sql','contracts/repository-vectors.json',
+    'scripts/build-windows-installer.ps1','scripts/test-windows-installer.ps1','scripts/release.mjs','scripts/test-repositories.mjs','tests/windows-release.test.mjs')
+$dirty = & git status --porcelain --untracked-files=all -- @releaseInputs
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Release inputs must be committed and clean' }
-$native = (Resolve-Path -LiteralPath $NativeDll).Path
-Assert-X64Pe $native
+
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if ((Test-Path -LiteralPath $output) -and ((Get-Item -LiteralPath $output).Attributes -band [IO.FileAttributes]::ReparsePoint -or @(Get-ChildItem -LiteralPath $output -Force).Count)) { throw 'OutputDirectory must be new/empty and not linked' }
 $null = New-Item -ItemType Directory -Path $output -Force
-$work = Join-Path ([IO.Path]::GetTempPath()) ('storage-pack-' + [guid]::NewGuid().ToString('N'))
+$work = Join-Path ([IO.Path]::GetTempPath()) ('clover-pack-' + [guid]::NewGuid().ToString('N'))
 $publish = Join-Path $work 'publish'
 $null = New-Item -ItemType Directory -Path $publish -Force
 try {
     Push-Location (Join-Path $root 'apps/windows')
     try {
     Invoke-Checked dotnet @('tool','restore','--tool-manifest',(Join-Path $root 'apps/windows/.config/dotnet-tools.json'))
-    Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Storage.Tests'),'-c','Release','--',$native)
+    Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Clover.Tests'),'-c','Release')
     $properties = @('-p:ContinuousIntegrationBuild=true',"-p:Version=$Version", "-p:InformationalVersion=$Version+$SourceCommit",'-p:IncludeSourceRevisionInInformationalVersion=false')
-    Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Storage.Service/Storage.Service.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-o',$publish) + $properties)
+    Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Clover.Service/Clover.Service.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-o',$publish) + $properties)
     } finally { Pop-Location }
-    Copy-Item -LiteralPath $native -Destination (Join-Path $publish 'storage_core.dll')
+
     Assert-NoBrowserPayload $publish
     Assert-StandalonePayload $publish $Version $SourceCommit
     Push-Location (Join-Path $root 'apps/windows')
     try {
         # Preserve every published byte, including the native runtime and symbols.
-        Invoke-Checked dotnet @('tool','run','vpk','--','[win]','pack','--packId','StorageWindows','--packVersion',$Version,'--packDir',$publish,
-            '--mainExe','Storage.Service.exe','--packTitle','Storage','--packAuthors','Everyone Software','--runtime','win-x64','--channel','win-x64',
+        Invoke-Checked dotnet @('tool','run','vpk','--','[win]','pack','--packId','CloverWindows','--packVersion',$Version,'--packDir',$publish,
+            '--mainExe','Clover.Service.exe','--packTitle','Clover','--packAuthors','Everyone Software','--runtime','win-x64','--channel','win-x64',
             '--framework','vcredist143-x64','--noPortable','--noDefaultExclude','--delta','None','--exclude','(?!)','--shortcuts','StartMenuRoot','--outputDir',$output,'--yes','--skip-updates')
     } finally { Pop-Location }
-    Assert-PackagedPayload $publish (Join-Path $output "StorageWindows-$Version-win-x64-full.nupkg")
+    Assert-PackagedPayload $publish (Join-Path $output "CloverWindows-$Version-win-x64-full.nupkg")
     Rename-VersionedInstaller $output $Version
-    $installerName = "StorageWindows-$Version-win-x64-Setup.exe"
+    $installerName = "CloverWindows-$Version-win-x64-Setup.exe"
     $installer = Join-Path $output $installerName
     Assert-X64Pe $installer
     $hash = (Get-FileHash -LiteralPath $installer -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$installer.sha256", "$hash  $installerName`n", [Text.UTF8Encoding]::new($false))
-    $names = @($installerName,"$installerName.sha256", "StorageWindows-$Version-win-x64-full.nupkg",'releases.win-x64.json','assets.win-x64.json','RELEASES-win-x64')
+    $names = @($installerName,"$installerName.sha256", "CloverWindows-$Version-win-x64-full.nupkg",'releases.win-x64.json','assets.win-x64.json','RELEASES-win-x64')
     $actual = @(Get-ChildItem -LiteralPath $output -Force)
     if ($actual.Count -ne $names.Count) { throw 'Unexpected installer output inventory' }
     foreach ($name in $names) { if (-not (Get-Item -LiteralPath (Join-Path $output $name)).Length) { throw "Missing output: $name" } }
     $after = & node scripts/release.mjs version
     if ($LASTEXITCODE -ne 0 -or ($after | ConvertFrom-Json).sha -cne $SourceCommit) { throw 'Source identity changed during build' }
-    $dirtyAfter = & git status --porcelain --untracked-files=all -- apps/windows scripts/build-windows-installer.ps1 scripts/test-windows-installer.ps1 scripts/release.mjs tests/windows-release.test.mjs core Cargo.toml Cargo.lock rust-toolchain.toml
+    $dirtyAfter = & git status --porcelain --untracked-files=all -- @releaseInputs
     if ($LASTEXITCODE -ne 0 -or $dirtyAfter) { throw 'Release inputs changed during the installer build' }
-    Write-Host 'Unsigned Storage installer and full feed packaged. Installed lifecycle gate is still required before publication.'
+    Write-Host 'Unsigned Clover installer and full feed packaged. Installed lifecycle gate is still required before publication.'
 } finally { if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force } }

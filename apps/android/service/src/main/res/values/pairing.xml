@@ -1,9 +1,9 @@
 <resources>
-    <string name="pairing_app_name">Storage Service</string>
+    <string name="pairing_app_name">Clover Service</string>
     <string name="pairing_devices">Your devices</string>
     <string name="pairing_add_device">Add device</string>
     <string name="pairing_single_pc">This phone can have one compatibility pairing at a time. Remove that pairing before adding another older PC.</string>
-    <string name="pairing_intro">Open Add device in Storage Service on both devices.</string>
+    <string name="pairing_intro">Open Add device in Clover Service on both devices.</string>
     <string name="pairing_no_sync">Pairing doesn’t sync or transfer files.</string>
     <string name="pairing_loading">Checking paired devices…</string>
     <string name="pairing_no_devices">No paired devices</string>
@@ -13,7 +13,7 @@
     <string name="pairing_device">%1$s · Paired Windows PC</string>
     <string name="pairing_paired_pc">Paired Windows PC</string>
     <string name="pairing_peer_no_routes">Saved connections aren’t available for this pairing yet.</string>
-    <string name="pairing_nearby_help">Open Add device in Storage Service on both devices on the same local network. Either device can send a pairing request.</string>
+    <string name="pairing_nearby_help">Open Add device in Clover Service on both devices on the same local network. Either device can send a pairing request.</string>
     <string name="pairing_local_details">This device’s pairing details</string>
     <string name="pairing_opening_lan">Opening LAN listeners…</string>
     <string name="pairing_no_lan">No LAN listener addresses available.</string>
@@ -43,13 +43,13 @@
     <string name="pairing_port">TCP port (default 48553)</string>
     <string name="pairing_port_error">Use port 1–65535. If the address also includes a port, the two ports must match.</string>
     <string name="pairing_connect">Connect</string>
-    <string name="pairing_scan_instructions">On the PC, open Storage Service and choose Add Android phone. If the PC has Compatibility options, open those first. Point the camera at the QR code.</string>
-    <string name="pairing_not_offer">That isn’t a Storage pairing QR code.</string>
+    <string name="pairing_scan_instructions">On the PC, open Clover Service and choose Add Android phone. If the PC has Compatibility options, open those first. Point the camera at the QR code.</string>
+    <string name="pairing_not_offer">That isn’t a Clover pairing QR code.</string>
     <string name="pairing_camera_unavailable">The camera is unavailable. You can still enter the PC’s address manually.</string>
     <string name="pairing_camera_denied">Camera access wasn’t granted. You can still enter the PC’s address manually.</string>
     <string name="pairing_connecting">Connecting to the Windows PC…</string>
     <string name="pairing_confirm">Do these codes match?</string>
-    <string name="pairing_confirm_instructions">Check that this code matches the one shown by Storage Service on %1$s. Approve on both devices only if the codes match.</string>
+    <string name="pairing_confirm_instructions">Check that this code matches the one shown by Clover Service on %1$s. Approve on both devices only if the codes match.</string>
     <string name="pairing_accessible_code">Confirmation code: %1$s</string>
     <string name="pairing_match">Codes match</string>
     <string name="pairing_mismatch">Codes don’t match</string>
@@ -58,7 +58,7 @@
     <string name="pairing_cancelled">Pairing cancelled.</string>
     <string name="pairing_declined">Pairing was declined. No trust was added by this attempt.</string>
     <string name="pairing_failed_manual">Couldn’t pair with the PC. Check the address, port, local network, and the Add device screen on the PC.</string>
-    <string name="pairing_failed_tailscale">Couldn’t pair over Tailscale. Check that Tailscale is connected and permits Storage Service to reach the PC’s address and port. If the name fails, try the PC’s Tailscale IPv4 address.</string>
+    <string name="pairing_failed_tailscale">Couldn’t pair over Tailscale. Check that Tailscale is connected and permits Clover Service to reach the PC’s address and port. If the name fails, try the PC’s Tailscale IPv4 address.</string>
     <string name="pairing_failed_scan">Couldn’t pair with this QR code. Check the local network and request a new code on the PC.</string>
     <string name="pairing_uncertain">Pairing could not be confirmed. Check the device lists on both devices before trying again.</string>
     <string name="pairing_success">Device paired.</string>
@@ -85,7 +85,7 @@
     <string name="connection_remove_description">%1$s will stay paired with this phone.</string>
     <string name="connection_cancelled">Connection check cancelled.</string>
     <string name="connection_unavailable">Couldn’t reach the PC. Check that its trusted connections listener is open on the correct network and port.</string>
-    <string name="connection_rejected">Couldn’t verify the paired PC and Storage network. No further routes were tried.</string>
+    <string name="connection_rejected">Couldn’t verify the paired PC and Clover network. No further routes were tried.</string>
     <string name="connection_failed">Couldn’t complete the connection operation. Refresh paired devices to review saved connections.</string>
     <string name="pairing_finishing">Finishing pairing…</string>
     <string name="pairing_routes_none">This phone didn’t save an automatic connection. You can add one manually.</string>
@@ -102,7 +102,7 @@
     <string name="connection_tools_collapsed">Collapsed</string>
     <string name="connection_tools_expanded">Expanded</string>
     <string name="connection_listen_instructions">Enter the paired PC’s LAN IPv4 address. Keep this screen open and use the displayed phone endpoint for Refresh routes, or for Add connection when listening for checks only.</string>
-    <string name="connection_listen_tailscale_instructions">Connect to Tailscale and enter the paired PC’s Tailscale IPv4 address. Keep this screen open and use the displayed phone endpoint in Windows Storage Service.</string>
+    <string name="connection_listen_tailscale_instructions">Connect to Tailscale and enter the paired PC’s Tailscale IPv4 address. Keep this screen open and use the displayed phone endpoint in Windows Clover Service.</string>
     <string name="connection_listen_address">Enter the paired PC’s LAN IPv4 address.</string>
     <string name="connection_listen_tailscale_address">Enter the paired PC’s Tailscale IPv4 address.</string>
     <string name="connection_listen_lan_hint">PC LAN IPv4 address</string>
@@ -117,8 +117,8 @@
     <string name="connection_refresh">Refresh routes</string>
     <string name="connection_refresh_start">Start refresh</string>
     <string name="connection_refreshing">Refreshing routes…</string>
-    <string name="connection_refresh_instructions">Open a trusted refresh listener for this phone in Windows Storage Service. Enter the displayed LAN endpoint. The default control port is 48553.</string>
-    <string name="connection_refresh_tailscale_instructions">Open a trusted refresh listener for this phone in Windows Storage Service. Enter the displayed Tailscale IPv4 endpoint. The default control port is 48553.</string>
+    <string name="connection_refresh_instructions">Open a trusted refresh listener for this phone in Windows Clover Service. Enter the displayed LAN endpoint. The default control port is 48553.</string>
+    <string name="connection_refresh_tailscale_instructions">Open a trusted refresh listener for this phone in Windows Clover Service. Enter the displayed Tailscale IPv4 endpoint. The default control port is 48553.</string>
     <string name="connection_refresh_port">Use the refresh listener port. Port 48555 is for checks only.</string>
     <string name="connection_refresh_result">Refresh complete. LAN: %1$s. Tailscale: %2$s.</string>
     <string name="connection_refresh_not_offered">not offered</string>

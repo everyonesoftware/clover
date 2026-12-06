@@ -1,4 +1,4 @@
-name: Storage CI
+name: Clover CI
 
 on:
   push:
@@ -17,17 +17,12 @@ permissions:
   contents: read
   actions: read
 
-env:
-  RUSTUP_TOOLCHAIN: '1.100.0'
-  CARGO_BUILD_JOBS: '2'
-
 jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     env:
       TMPDIR: ${{ github.workspace }}/artifacts/tmp
-      CARGO_TARGET_DIR: ${{ github.workspace }}/artifacts/cargo
     outputs:
       android: ${{ steps.select.outputs.android }}
       windows: ${{ steps.select.outputs.windows }}
@@ -59,19 +54,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TARGET_COMPONENT: ${{ github.event_name == 'workflow_dispatch' && inputs.component || 'auto' }}
         run: node scripts/release.mjs select --repository "$GITHUB_REPOSITORY" --target "$TARGET_COMPONENT" --github-output "$GITHUB_OUTPUT"
-      - name: Install pinned Rust validation components
-        run: rustup toolchain install 1.100.0 --profile minimal --component rustfmt --component clippy
-      - name: Test transactional core and native ABI
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo fmt --all -- --check
-          cargo test --workspace --locked
-          cargo clippy --workspace --all-targets --locked -- -D warnings
-          cargo build --locked -p storage-core --release
-          mkdir -p artifacts/native/linux-x64
-          cp "$CARGO_TARGET_DIR/release/libstorage_core.so" artifacts/native/linux-x64/
-          bash scripts/test-native-abi.sh
+
 
   android:
     needs: validate
@@ -80,7 +63,6 @@ jobs:
     timeout-minutes: 45
     env:
       TMPDIR: ${{ github.workspace }}/artifacts/tmp
-      CARGO_TARGET_DIR: ${{ github.workspace }}/artifacts/cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -104,12 +86,7 @@ jobs:
         run: |
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-36" "build-tools;36.0.0" "ndk;29.0.14206865"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865" >> "$GITHUB_ENV"
-      - name: Install pinned Android Rust cross targets
-        run: |
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup target add --toolchain 1.100.0 aarch64-linux-android x86_64-linux-android
-      - name: Build actual Android native engines
-        run: bash scripts/build-android-native.sh
+
       - name: Build disposable debug updater fixtures and restore code-1 test products
         run: bash apps/android/build-update-fixtures.sh
       - name: Build native-containing test APKs, unit tests and lint
@@ -117,21 +94,21 @@ jobs:
           bash apps/android/gradlew -p apps/android :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest :browser:testDebugUnitTest :browser:lintDebug :browser:assembleDebug :browser:assembleDebugAndroidTest :denied:assembleDebug :denied:assembleDebugAndroidTest --no-daemon --max-workers=2
       - name: Verify release signing configuration fails closed
         env:
-          STORAGE_ANDROID_GRADLE_TESTS: '1'
+          CLOVER_ANDROID_GRADLE_TESTS: '1'
         run: node --test tests/android-release.test.mjs
       - name: Enable KVM on the ephemeral hosted runner
         run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-storage-kvm.rules
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-clover-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Test real service authorization, transfer integrity and Browser
+      - name: Test repository conformance, service authorization, transfer integrity and Browser
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 29
           target: default
           arch: x86_64
           emulator-port: 5554
-          avd-name: storage-ci
+          avd-name: clover-ci
           cores: 2
           ram-size: 2048M
           disable-animations: true
@@ -147,31 +124,31 @@ jobs:
           COMMIT_COUNT: ${{ steps.version.outputs.count }}
           SOURCE_COMMIT: ${{ steps.version.outputs.sha }}
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-          STORAGE_KEYSTORE_BASE64: ${{ secrets.STORAGE_KEYSTORE_BASE64 }}
-          STORAGE_KEYSTORE_PASSWORD: ${{ secrets.STORAGE_KEYSTORE_PASSWORD }}
-          STORAGE_KEY_ALIAS: ${{ secrets.STORAGE_KEY_ALIAS }}
-          STORAGE_KEY_PASSWORD: ${{ secrets.STORAGE_KEY_PASSWORD }}
+          CLOVER_KEYSTORE_BASE64: ${{ secrets.STORAGE_KEYSTORE_BASE64 }}
+          CLOVER_KEYSTORE_PASSWORD: ${{ secrets.STORAGE_KEYSTORE_PASSWORD }}
+          CLOVER_KEY_ALIAS: ${{ secrets.STORAGE_KEY_ALIAS }}
+          CLOVER_KEY_PASSWORD: ${{ secrets.STORAGE_KEY_PASSWORD }}
         shell: bash
         run: |
           set -euo pipefail
-          for name in STORAGE_KEYSTORE_BASE64 STORAGE_KEYSTORE_PASSWORD STORAGE_KEY_ALIAS STORAGE_KEY_PASSWORD; do
+          for name in CLOVER_KEYSTORE_BASE64 CLOVER_KEYSTORE_PASSWORD CLOVER_KEY_ALIAS CLOVER_KEY_PASSWORD; do
             if [[ -z "${!name}" ]]; then
-              echo "::error::Missing repository secret: $name. See docs/RELEASING.md."
+              echo "::error::Missing repository secret: ${name/CLOVER_/STORAGE_}. See docs/RELEASING.md."
               exit 1
             fi
           done
           umask 077
-          export STORAGE_KEYSTORE_PATH="$RUNNER_TEMP/storage-release.jks"
-          trap 'rm -f "$STORAGE_KEYSTORE_PATH"' EXIT
-          printf '%s' "$STORAGE_KEYSTORE_BASE64" | base64 --decode > "$STORAGE_KEYSTORE_PATH"
-          bash apps/android/gradlew -p apps/android :service:assembleRelease :browser:assembleRelease "-PstorageCommitCount=$COMMIT_COUNT" "-PstorageSourceCommit=$SOURCE_COMMIT" --no-daemon --max-workers=2
+          export CLOVER_KEYSTORE_PATH="$RUNNER_TEMP/clover-release.jks"
+          trap 'rm -f "$CLOVER_KEYSTORE_PATH"' EXIT
+          printf '%s' "$CLOVER_KEYSTORE_BASE64" | base64 --decode > "$CLOVER_KEYSTORE_PATH"
+          bash apps/android/gradlew -p apps/android :service:assembleRelease :browser:assembleRelease "-PcloverCommitCount=$COMMIT_COUNT" "-PcloverSourceCommit=$SOURCE_COMMIT" --no-daemon --max-workers=2
           node scripts/package-android.mjs --version "$RELEASE_VERSION" --directory dist/android
           node scripts/release.mjs manifest --platform android --directory dist/android
       - name: Retain Android test and GUI diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: storage-android-diagnostics-${{ github.sha }}
+          name: clover-android-diagnostics-${{ github.sha }}
           overwrite: true
           path: |
             apps/android/build/device-validation/
@@ -184,7 +161,7 @@ jobs:
         if: success() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: storage-android-release-${{ github.sha }}
+          name: clover-android-release-${{ github.sha }}
           overwrite: true
           path: dist/android/
           if-no-files-found: error
@@ -196,8 +173,6 @@ jobs:
     if: needs.validate.outputs.windows == 'true'
     runs-on: windows-2025
     timeout-minutes: 45
-    env:
-      CARGO_TARGET_DIR: ${{ github.workspace }}/artifacts/cargo
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -213,27 +188,15 @@ jobs:
         id: version
         shell: pwsh
         run: node scripts/release.mjs version --github-output "$env:GITHUB_OUTPUT"
-      - name: Build and test the actual Windows native engine
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          rustup toolchain install 1.100.0 --profile minimal
-          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain installation failed.' }
-          rustup target add x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Rust target installation failed.' }
-          cargo test --workspace --locked
-          if ($LASTEXITCODE -ne 0) { throw 'Native Windows repository tests failed.' }
-          cargo build --locked -p storage-core --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { throw 'Windows native engine build failed.' }
-          New-Item -ItemType Directory -Force artifacts/native/windows-x64 | Out-Null
-          Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc/release/storage_core.dll') artifacts/native/windows-x64/storage_core.dll
-          dotnet run --project apps/windows/Storage.Tests --configuration Release -- (Resolve-Path artifacts/native/windows-x64/storage_core.dll).Path
-          if ($LASTEXITCODE -ne 0) { throw 'Native Windows client/service assertions failed.' }
+      - name: Test Windows repository and logical client transport
+        run: dotnet run --project apps/windows/Clover.Tests -c Release
+      - name: Run shared repository vectors on Windows
+        run: node scripts/test-repositories.mjs
       - name: Test Windows peer pairing and protected identity
         shell: pwsh
         run: |
           foreach ($suite in @('Protocol', 'Discovery', 'State', 'Window')) {
-            dotnet run --project "apps/windows/Storage.Pairing.$suite.Tests" --configuration Release
+            dotnet run --project "apps/windows/Clover.Pairing.$suite.Tests" --configuration Release
             if ($LASTEXITCODE -ne 0) { throw "Windows pairing $suite assertions failed." }
           }
       - name: Test Windows release and installer contracts
@@ -242,18 +205,18 @@ jobs:
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
-        run: ./scripts/build-windows-installer.ps1 -Version $env:RELEASE_VERSION -SourceCommit $env:GITHUB_SHA -NativeDll artifacts/native/windows-x64/storage_core.dll -OutputDirectory dist/windows -AllowUnsigned
+        run: ./scripts/build-windows-installer.ps1 -Version $env:RELEASE_VERSION -SourceCommit $env:GITHUB_SHA -OutputDirectory dist/windows -AllowUnsigned
       - name: Install, render, verify service IPC and uninstall
         timeout-minutes: 5
         shell: pwsh
-        run: ./scripts/test-windows-installer.ps1 -InstallerPath dist/windows/StorageWindows-${{ steps.version.outputs.version }}-win-x64-Setup.exe -EvidenceDirectory artifacts/windows-smoke
+        run: ./scripts/test-windows-installer.ps1 -InstallerPath dist/windows/CloverWindows-${{ steps.version.outputs.version }}-win-x64-Setup.exe -EvidenceDirectory artifacts/windows-smoke
       - name: Validate Windows inventory and source manifest
         run: node scripts/release.mjs manifest --platform windows --directory dist/windows
       - name: Retain Windows lifecycle diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: storage-windows-diagnostics-${{ github.sha }}
+          name: clover-windows-diagnostics-${{ github.sha }}
           overwrite: true
           path: artifacts/windows-smoke/
           if-no-files-found: warn
@@ -263,7 +226,7 @@ jobs:
         if: success() && github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: storage-windows-release-${{ github.sha }}
+          name: clover-windows-release-${{ github.sha }}
           overwrite: true
           path: dist/windows/
           if-no-files-found: error
@@ -294,14 +257,14 @@ jobs:
         if: needs.android.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: storage-android-release-${{ github.sha }}
+          name: clover-android-release-${{ github.sha }}
           path: dist/android
           digest-mismatch: error
       - name: Download this run's verified Windows release
         if: needs.windows.result == 'success'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          name: storage-windows-release-${{ github.sha }}
+          name: clover-windows-release-${{ github.sha }}
           path: dist/windows
           digest-mismatch: error
       - name: Publish successful platform inventories and read back exact bytes

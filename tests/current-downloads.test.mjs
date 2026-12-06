@@ -54,6 +54,26 @@ test('preserves original legacy installer links and rejects mixed or wrong-versi
   }
 });
 
+test('discovers Clover publications without relabeling unchanged historical downloads', async () => {
+  const { collectDownloads } = await import(moduleUrl);
+  const f = fixture(); f.add(12, ['android']); f.add(13, ['windows']);
+  const rebrand = name => name.replace(/^Storage/, 'Clover').replace(/^storage-/, 'clover-');
+  for (const asset of f.assets.get(13)) {
+    asset.browser_download_url = asset.browser_download_url.replace(asset.name, rebrand(asset.name));
+    asset.name = rebrand(asset.name);
+  }
+  const marker = f.assets.get(13).find(asset => asset.name.endsWith('-release.json'));
+  for (const file of f.manifests.get(marker.id).files) file.name = rebrand(file.name);
+  const inventory = collectDownloads({ repository, api: f.api });
+  assert.match(inventory.windows.url, /CloverWindows-0\.1\.13-win-x64-Setup\.exe$/);
+  assert.match(inventory.android.service, /Storage-Service-0\.1\.12\.apk$/);
+  f.assets.get(13).push({ ...marker, id: marker.id + 1, name: 'storage-windows-release.json' });
+  assert.throws(() => collectDownloads({ repository, api: f.api }), /ambiguous/i);
+  f.assets.get(13).pop();
+  f.manifests.get(marker.id).files[1].name = 'StorageWindows-0.1.13-win-x64-Setup.exe.sha256';
+  assert.throws(() => collectDownloads({ repository, api: f.api }), /inventory/);
+});
+
 test('fails closed on malformed stable inventory instead of silently selecting older publications', async () => {
   const { collectDownloads } = await import(moduleUrl);
   for (const mutate of [

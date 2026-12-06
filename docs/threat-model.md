@@ -1,4 +1,4 @@
-# Storage security boundaries: initial local slice
+# Clover security boundaries: initial local slice
 
 This document specifies the intended threat model and review checklist. It is not evidence that all listed controls have been implemented or tested. See component validation records and `docs/acceptance.md` for actual coverage.
 
@@ -25,7 +25,7 @@ Debug APK signing is a development arrangement, not a release identity policy. T
 
 ## Windows
 
-Named pipe ACLs restrict OS users but are not sufficient application identity. Reject remote connections. Authenticate the connecting process/package using connection-derived information, and consult an explicit approved app grant. Requests cannot self-identify as Storage Browser. Unpackaged development execution must not silently become the release authorization mechanism.
+Named pipe ACLs restrict OS users but are not sufficient application identity. Reject remote connections. Authenticate the connecting process/package using connection-derived information, and consult an explicit approved app grant. Requests cannot self-identify as Clover Browser. Unpackaged development execution must not silently become the release authorization mechanism.
 
 A full-trust same-user process and a per-user repository are not an absolute isolation boundary against an administrator, debugger/injector, or every malicious process with the owner's unrestricted filesystem/token powers. Describe this limitation rather than promising an OS sandbox that does not exist. Production installer/service ACLs and app identity continuity across updates are separate gates.
 

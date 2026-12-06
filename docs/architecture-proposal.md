@@ -1,56 +1,50 @@
-# Storage: proposed first-release architecture
+# Clover: proposed first-release architecture
 
-Status: Dan approved the stack and owner-authorized offline pin reads with delayed remote revocation. The subsequent peer-to-peer decision supersedes the initial Windows metadata coordinator. The decentralized protocol and replication described below are implementation targets, not shipped behavior.
+Status: Dan approved service-local C# and Kotlin repository engines with shared conformance tests, superseding the Rust-core decision. He also approved owner-authorized offline pin reads with delayed remote revocation. The peer-to-peer decision supersedes the initial Windows metadata coordinator. The decentralized protocol and replication described below are implementation targets, not shipped behavior.
 
 ## Scope and environment
 
-The supplied engineering brief is the product specification. The initial product has native Windows and Android Storage Browser clients, independent device services, and no required cloud service. A web client is not part of the requested initial demonstration.
+The supplied engineering brief is the product specification. The initial product has native Windows and Android Clover Browser clients, independent device services, and no required cloud service. A web client is not part of the requested initial demonstration.
 
-The checkout at `/opt/data/code/storage` has an unborn `main` branch, no application files, and origin `https://github.com/everyonesoftware/storage`. Inspection found Go 1.25.14, Node 26.12.1, .NET SDK 10.0.404, Java 21.0.13, Android API 36 and an emulator binary. Several tools are installed outside PATH. Rust and an Android NDK were not found in the inspected locations. Windows command interop was not available through PATH; native Windows launch and visual verification require a Windows execution target. These observations are not a complete host inventory.
+At the time of the proposal, the original checkout had an unborn `main` branch and no application files. The toolchain and published-artifact state have changed since then; see [toolchain evidence](toolchains.md) and the [current downloads](../README.md#current-downloads).
 
 Music's Windows implementation uses WinUI, `ExtendsContentIntoTitleBar`, `SetTitleBar`, and caption colors. Reuse its native title-bar approach, not a web wrapper.
 
 ## 1. Proposed architecture
 
 ```text
-Windows Storage Browser                Android Storage Browser APK
+Windows Clover Browser                Android Clover Browser APK
   C# / WinUI 3                           Kotlin / Compose
           |                                       |
   C# logical client SDK                  Kotlin logical client SDK
           | named pipe                            | Binder / AIDL + file descriptors
           v                                       v
-Windows Storage Service                Android Storage Service APK
-  C# platform host                        Kotlin platform host
-          | C ABI                                 | JNI
-          +------------ Rust Storage Core --------+
-                         per-device instance
-                         SQLite metadata + private content store
+Windows Clover Service                Android Clover Service APK
+  C# repository engine                    Kotlin repository engine
+          |                                       |
+  Local SQLite + private files            Local SQLite + private files
 
 Device services <====== authenticated TLS device protocol ======> device services
 ```
 
-Browser processes never link the repository engine, read its database, handle peer credentials, or choose blob paths. Core code is shared, but runtime instances and repositories are independent on each device. Platform hosts own IPC, OS identities, key custody, lifecycle, networking adapters, and OS integration. Core owns logical operations, invariants, authorization decisions, transactional state, placement planning, and transfer state machines. The exact core/host adapter boundary must be proven before full implementation.
+Browser processes never call a repository engine, read its database, handle peer credentials, or choose blob paths. Each Service owns its engine and repository, alongside the native IPC, OS identity, networking, and lifecycle integration. Both engines implement the same [repository contract](../contracts/first-slice.md) and run the same [conformance scenarios](../contracts/repository-vectors.json); authorization and transactional invariants remain service-owned.
 
 ## 2. Technology recommendation and alternatives
 
 - Windows: C# on .NET 10, WinUI 3, a separately running per-user service process, and a C# client library. No LocalSystem privilege requirement for the first release. Installer and startup registration must make the service independently startable and observable.
 - Android: Kotlin, Jetpack Compose, a separate service APK and Browser APK, Binder/AIDL, and file-descriptor streaming. The service's sandbox owns the repository; its UI owns pairing and application-grant approval. The Browser requests logical operations only.
-- Core: Rust library with a narrow versioned C ABI on Windows and JNI on Android. Use Rust for shared invariants rather than sharing platform process models. This adds Rust/NDK setup and FFI build work; that cost is explicit.
+- Repository: C# on Windows and Kotlin on Android, using the same SQLite schema and conformance fixtures. This removes the cross-compiled repository library and its FFI build path. Android's unrelated descriptor/interface shim remains native for the older APIs it supports.
 - Persistence: SQLite with foreign keys, migrations, transactions, explicit durability settings, and optimistic entity revisions; private content-addressed SHA-256 blob storage. SQLite's transaction does not include arbitrary filesystem blob writes, so recovery is a first-class subsystem.
 - Contracts: versioned JSON Schema for logical request/response records, structured Query AST, event envelopes, and shared conformance fixtures. C# and Kotlin SDKs use native transports. TypeScript is appropriate for contract tooling and a future SDK; it need not run inside either native service.
 - Device protocol: separate, versioned control messages and bounded content streams over an established TLS implementation. No custom cryptographic primitives.
-- Alternatives: separate C# and Kotlin engines avoid FFI but duplicate the security and integrity implementation. Electron/Tauri would not provide the requested native Windows UI. A cloud coordinator is unnecessary. A shared .NET Android host trades away the preferred native Kotlin service tooling; sharing the core alone is the recommended compromise.
-
-Before committing to Rust, the first implementation gate is a real Windows DLL and Android JNI library executing the same transactional repository test. Failure at that gate requires revisiting this recommendation, not silently forking engines.
+- Tradeoff: each platform implements the authorization, integrity, and recovery rules, so conformance runs on both. Add repository behavior changes and bug regressions to the shared contract and fixture suite, not just one platform's local runner.
 
 ## 3. Proposed repository structure
 
 ```text
 apps/windows/                 WinUI Browser, client SDK, platform service host
 apps/android/                 Browser APK, service APK, client SDK
-core/                         shared Rust engine and migrations
-bindings/                     versioned C ABI and JNI adapters
-contracts/                    logical schemas, peer protocol, fixtures
+contracts/                    repository schema/fixtures, logical APIs, peer protocol
 tests/                        shared and cross-process tests
   conformance/                shared behavioral vectors
   integration/                IPC, restart, transfers, two-service scenarios
@@ -64,7 +58,7 @@ Only create directories as real code or documentation arrives. No placeholder pl
 
 ## 4. Core entity relationships
 
-- `StorageNetwork`: if needed, a stable authorization scope identifier, not the identity of a first device or a holder of authority. No coordinator or required central service.
+- `CloverNetwork`: if needed, a stable authorization scope identifier, not the identity of a first device or a holder of authority. No coordinator or required central service.
 - `Device`: stable cryptographic identity, platform/capabilities, trust state. Connectivity is observed separately, not a claim a remote caller can assert.
 - `DataStore`: stable random ID and medium identity where available, associated with a device. A mount/path is a mutable service-private binding. A missing medium must not silently become a new empty store with the old identity.
 - `ApplicationIdentity` and `ApplicationGrant`: OS-bound app identity and independently mutable operation capabilities.
@@ -149,8 +143,8 @@ The approved model is owner-authorized offline reads of verified pins with clear
 
 ## 9. Implementation roadmap and acceptance gates
 
-0. Prove Windows C ABI and Android JNI repository integration. Pin tested tool/dependency versions, not floating latest versions.
-1. Local Windows vertical slice: shared engine, migrations, identity, one Data Store, transactional import/versioning, secure local client, real WinUI drag/drop, browsing, preview and export. Verify actual GUI and restart persistence.
+0. Run shared repository conformance on both real engines. Pin tested tool/dependency versions, not floating latest versions.
+1. Local Windows vertical slice: C# engine, migrations, identity, one Data Store, transactional import/versioning, secure local client, real WinUI drag/drop, browsing, preview and export. Verify actual GUI and restart persistence.
 2. Android local slice: dedicated service APK, authenticated Binder SDK, native Browser, file picker/import/export, collections and offline repository restart tests. Verify on an owned emulator and then a physical phone.
 3. Network slice: unified native Add Device and confirmations, mutually authenticated peer routes, durable decentralized metadata propagation, verified bidirectional transfer, placements, and interrupted-transfer retry. Verify pairing in both directions on Windows and Android. Use three devices to demonstrate operation without a required hub, no implicit transitive trust, and reconnection after concurrent edits and revocation.
 4. Abstractions: full inspectors, properties/attributes, collections, structured Queries, independent AccessPolicies, replication/locality policies and Item/Collection/Query pinning.

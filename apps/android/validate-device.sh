@@ -22,22 +22,24 @@ if (!match || Number(match[1]) !== Number(process.argv[3]) || /FAILURES!!!|short
 }
 JS
 }
-run_test updates-installer com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.updates.UpdateInstallerTest 4
-run_test updates-settings com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.updates.UpdateSettingsTest 4
-run_test updates-panel com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.updates.UpdatePanelTest 8
+run_test updates-installer com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateInstallerTest 4
+run_test updates-settings com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateSettingsTest 4
+run_test updates-panel com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdatePanelTest 8
 # API 35 can kill the UID when REQUEST_INSTALL_PACKAGES is revoked. Keep that
 # transition outside instrumentation, including failure cleanup. Never approve installs.
 run_restart_tests() (
- local package=com.everyonesoftware.storage.browser before mode
+ local package=com.everyonesoftware.clover.browser before mode
  before=$(adb -s "$serial" shell appops get "$package" REQUEST_INSTALL_PACKAGES)
  mode=$(printf '%s\n' "$before" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>console.log(s.match(/REQUEST_INSTALL_PACKAGES: ([a-z]+)/)?.[1] ?? "default"))')
  trap 'adb -s "$serial" shell appops set "$package" REQUEST_INSTALL_PACKAGES "$mode"' EXIT
  adb -s "$serial" shell appops set "$package" REQUEST_INSTALL_PACKAGES allow
- run_test updates-restart "$package" com.everyonesoftware.storage.browser.updates.UpdateRestartTest 5
+ run_test updates-restart "$package" com.everyonesoftware.clover.browser.updates.UpdateRestartTest 5
 )
 run_restart_tests
-run_test service-binder com.everyonesoftware.storage.service com.everyonesoftware.storage.service.StorageBinderTest 8
-adb -s "$serial" shell pm revoke com.everyonesoftware.storage.service android.permission.CAMERA
+run_test repository-conformance com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryConformanceTest 1
+run_test repository-engine com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryEngineTest 6
+run_test service-binder com.everyonesoftware.clover.service com.everyonesoftware.clover.service.CloverBinderTest 8
+adb -s "$serial" shell pm revoke com.everyonesoftware.clover.service android.permission.CAMERA
 # The fresh API 29 CI emulator has no prior permission decision and does not
 # implement clear-permission-flags. On supported systems, reset reused test data.
 # The API 29 help handler prints a valid command list but returns -1 (255 via adb).
@@ -48,20 +50,20 @@ if (( help_status != 0 && help_status != 255 )) || [[ "$package_help" != 'Packag
  exit "$((help_status == 0 ? 1 : help_status))"
 fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
- adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.storage.service android.permission.CAMERA user-set user-fixed
+ adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.storage.service com.everyonesoftware.storage.service.PairingActivityTest 26
-run_test denied-caller com.everyonesoftware.storage.denied com.everyonesoftware.storage.denied.DeniedCallerTest 1
-adb -s "$serial" shell am force-stop com.everyonesoftware.storage.browser
-run_test cold-seed com.everyonesoftware.storage.service com.everyonesoftware.storage.service.ColdRestartTest 1 -e phase seed
-adb -s "$serial" shell am force-stop com.everyonesoftware.storage.service
-run_test cold-verify com.everyonesoftware.storage.service com.everyonesoftware.storage.service.ColdRestartTest 1 -e phase verify
-run_test cold-binding com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.ColdBindingRestartTest 1
-run_test updates-continuity-seed com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.updates.UpdateContinuityTest 1 -e phase seed
-adb -s "$serial" shell am force-stop com.everyonesoftware.storage.service
-run_test updates-continuity-verify com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.updates.UpdateContinuityTest 1 -e phase verify
-run_test listing-notice com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.ListingNoticeTest 2
-run_test browser-binder com.everyonesoftware.storage.browser com.everyonesoftware.storage.browser.BrowserBinderTest 2
-adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.storage.browser/files/items-grid.png "$out/items-grid.png"
-adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.storage.browser/files/item-details.png "$out/item-details.png"
+run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 26
+run_test denied-caller com.everyonesoftware.clover.denied com.everyonesoftware.clover.denied.DeniedCallerTest 1
+adb -s "$serial" shell am force-stop com.everyonesoftware.clover.browser
+run_test cold-seed com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase seed
+adb -s "$serial" shell am force-stop com.everyonesoftware.clover.service
+run_test cold-verify com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase verify
+run_test cold-binding com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.ColdBindingRestartTest 1
+run_test updates-continuity-seed com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateContinuityTest 1 -e phase seed
+adb -s "$serial" shell am force-stop com.everyonesoftware.clover.service
+run_test updates-continuity-verify com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateContinuityTest 1 -e phase verify
+run_test listing-notice com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.ListingNoticeTest 2
+run_test browser-binder com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.BrowserBinderTest 2
+adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.clover.browser/files/items-grid.png "$out/items-grid.png"
+adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.clover.browser/files/item-details.png "$out/item-details.png"
 printf 'Device validation passed; logs and screenshots: %s\n' "$out"

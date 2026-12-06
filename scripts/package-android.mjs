@@ -41,13 +41,13 @@ export async function packageAndroid({ root = repository, version, directory, ru
     const signer = digests[0][1].toLowerCase();
     if (products.length && signer !== products[0].signer) throw new Error('Service and Browser release signers differ');
     const inspect = field => run(tools.apkanalyzer, ['manifest', field, source]).trim();
-    if (inspect('application-id') !== `com.everyonesoftware.storage.${app}`) throw new Error(`${app}: wrong application ID`);
+    if (inspect('application-id') !== `com.everyonesoftware.clover.${app}`) throw new Error(`${app}: wrong application ID`);
     if (inspect('version-name') !== version || inspect('version-code') !== match[1]) throw new Error(`${app}: wrong APK release version`);
     const entries = run(tools.apkanalyzer, ['files', 'list', source]).split(/\r?\n/).map(s => s.trim().replace(/^\//, ''));
-    const native = entries.filter(s => /(?:^|\/)libstorage_(?:core|descriptor_io)\.so$/.test(s)).sort();
-    const expected = app === 'service' ? ['arm64-v8a', 'x86_64'].flatMap(abi => [`lib/${abi}/libstorage_core.so`, `lib/${abi}/libstorage_descriptor_io.so`]).sort() : [];
+    const native = entries.filter(s => /(?:^|\/)lib(?:clover|storage)_(?:core|descriptor_io)\.so$/.test(s)).sort();
+    const expected = app === 'service' ? ['arm64-v8a', 'x86_64'].map(abi => `lib/${abi}/libclover_descriptor_io.so`) : [];
     if (JSON.stringify(native) !== JSON.stringify(expected)) throw new Error(`${app}: incorrect service-private native ABI inventory`);
-    const name = `Storage-${app === 'service' ? 'Service' : 'Browser'}-${version}.apk`;
+    const name = `Clover-${app === 'service' ? 'Service' : 'Browser'}-${version}.apk`;
     products.push({ source, signer, target: resolve(directory, name) });
   }
   // Validate the complete pair before writing any publishable-looking output.

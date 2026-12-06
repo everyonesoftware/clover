@@ -1,15 +1,15 @@
-# Storage for Android — local vertical slice
+# Clover for Android — local vertical slice
 
 Two applications, one private repository:
 
-- `service` — `com.everyonesoftware.storage.service`; the native engine and service-private data live here, in a separate `:engine` process.
-- `browser` — `com.everyonesoftware.storage.browser`; Compose UI, document-picker import/export, no repository path or native engine.
-- `client` — shared AIDL (`IStorage`) and explicit lifecycle-aware binding helper.
+- `service` — `com.everyonesoftware.clover.service`; the native engine and service-private data live here, in a separate `:engine` process.
+- `browser` — `com.everyonesoftware.clover.browser`; Compose UI, document-picker import/export, no repository path or native engine.
+- `client` — shared AIDL (`IClover`) and explicit lifecycle-aware binding helper.
 - `denied` — **test fixture only**, not a product APK. A same-signer package with the signature permission but no application grant; its instrumentation must fail to read diagnostics.
 
 ## Product icon inventory
 
-- Browser's canonical `browser/src/main/res/drawable/ic_storage.xml` remains the
+- Browser's canonical `browser/src/main/res/drawable/ic_clover.xml` remains the
   approved folder, unchanged. Service's corresponding canonical vector is the
   approved two-bay engine. Both use the 48-unit viewport, teal `#006B64` background
   and `#E8FFFC` foreground. The engine's fixed dots and slots are decorative,
@@ -19,7 +19,7 @@ Two applications, one private repository:
   transparent 108-unit foreground. API-33 resources additionally reference a
   single-color glyph with transparent detail cutouts for themed icons. The same
   glyph geometry is preserved inside the central adaptive safe area. Browser has
-  its existing launcher activity. The Storage Service launcher opens only the
+  its existing launcher activity. The Clover Service launcher opens only the
   device pairing screen and uses the engine icon.
 - Browser's root top bar and shared Items/search/Queries empty-state illustration
   use the untinted canonical folder. Detail/collection navigation retains Back.
@@ -44,23 +44,14 @@ Prerequisites: JDK 21, Android platform/build tools 36, NDK `29.0.14206865`; Gra
 
 ```sh
 source /opt/data/tools/android-env.sh
-cd /opt/data/code/storage
-# Native build is owned by the repository/native worker; never run it concurrently.
-bash scripts/build-native.sh
+cd /opt/data/code/clover
 cd apps/android
 bash gradlew :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest \
   :browser:testDebugUnitTest :browser:lintDebug :browser:assembleDebug :browser:assembleDebugAndroidTest \
   :denied:assembleDebug :denied:assembleDebugAndroidTest --console=plain --max-workers=2
 ```
 
-Gradle copies the prebuilt Rust core artifacts; it does **not** invoke Cargo. It also compiles a tiny service-only descriptor-flags JNI shim with the pinned NDK:
-
-```
-artifacts/native/android/x86_64/libstorage_core.so
-artifacts/native/android/arm64-v8a/libstorage_core.so
-```
-
-`:service:verifyNativeLibs` fails when either artifact is absent. `-PallowMissingNative=true` is available **only for compile/lint checks while another worker builds native code**. An APK made with missing native code is not runnable or a deliverable; rebuild normally before device installation.
+The Service repository runs in Kotlin on Android's SQLite. Gradle uses the pinned NDK to compile the Service's small descriptor/interface JNI shim for `x86_64` and `arm64-v8a`; no prebuilt repository library or Cargo is needed. `validate-device.sh` runs the shared repository fixtures against the actual Android engine.
 
 Artifacts under this directory:
 
@@ -78,67 +69,59 @@ Install Service before Browser. Both product APKs must share their signing certi
 ## Release builds
 
 The two product modules apply shared `release.gradle`. Pass the committed-history
-count derived by `node scripts/release.mjs version` as `-PstorageCommitCount=N`:
+count derived by `node scripts/release.mjs version` as `-PcloverCommitCount=N`:
 `versionName=0.1.N`, `versionCode=N`, with `N` in `1..65534`. Local debug builds
 without the property retain `0.1.0` / code `1`; no Git history is needed for them.
-Release tasks require the explicit count, reject `allowMissingNative`, and never
-fall back to the debug signing identity. Existing package IDs and signature
+Release tasks require the explicit count and never fall back to the debug signing identity. Clover package IDs and signature
 permission remain unchanged.
 
-Provision a Storage-owned release key separately. CI uses secrets
-`STORAGE_KEYSTORE_BASE64`, `STORAGE_KEYSTORE_PASSWORD`, `STORAGE_KEY_ALIAS`, and
-`STORAGE_KEY_PASSWORD`. The workflow decodes the first secret into a private
-runner-temporary file and supplies its path as `STORAGE_KEYSTORE_PATH`; the other
+Provision a Clover-owned release key separately. CI uses secrets
+`CLOVER_KEYSTORE_BASE64`, `CLOVER_KEYSTORE_PASSWORD`, `CLOVER_KEY_ALIAS`, and
+`CLOVER_KEY_PASSWORD`. The workflow decodes the first secret into a private
+runner-temporary file and supplies its path as `CLOVER_KEYSTORE_PATH`; the other
 three values are environment variables with their secret names. Do not put key
 material or passwords in Gradle properties, command-line arguments, repository
-files or logs. Missing/partial values and a missing keystore fail closed. Storage
+files or logs. Missing/partial values and a missing keystore fail closed. Clover
 has no configured production signing secrets; a disposable validation key is not
 a production identity and must never be published.
 
-From the repository root, after setting up JDK/SDK/NDK/Rust and the signing
+From the repository root, after setting up the JDK/SDK/NDK and the signing
 environment:
 
 ```sh
-# Only Android engines, no LLVM-MinGW dependency; honors the pinned Rust toolchain.
-bash scripts/build-android-native.sh
 bash apps/android/gradlew -p apps/android :service:assembleRelease :browser:assembleRelease \
-  -PstorageCommitCount="$COMMIT_COUNT" -PstorageSourceCommit="$SOURCE_COMMIT" --no-daemon --console=plain --max-workers=2
+  -PcloverCommitCount="$COMMIT_COUNT" -PcloverSourceCommit="$SOURCE_COMMIT" --no-daemon --console=plain --max-workers=2
 node scripts/package-android.mjs --version "$RELEASE_VERSION" --directory dist/android
 node scripts/release.mjs manifest --platform android --directory dist/android
 ```
 
-The Android-only helper accepts `ANDROID_NDK_HOME`, or resolves the pinned NDK
-under `ANDROID_HOME` (also accepts `ANDROID_SDK_ROOT`). Output is
-`artifacts/native/android/{arm64-v8a,x86_64}/libstorage_core.so`. The existing
-all-target `scripts/build-native.sh` remains the local multi-platform option.
-
 Packaging requires the SDK's real `apksigner` and `apkanalyzer`. It verifies both
 signatures, rejects Android debug certificates and differing signers, checks exact
-application IDs and embedded versions, and requires both core/descriptor ABIs in
-Service and neither service-private library in Browser. It validates the complete
-pair before copying `Storage-Service-0.1.N.apk` and `Storage-Browser-0.1.N.apk`;
+application IDs and embedded versions, requires the descriptor shim for both ABIs in
+Service, and rejects the retired native repository library in either APK. It validates the complete
+pair before copying `Clover-Service-0.1.N.apk` and `Clover-Browser-0.1.N.apk`;
 parent release tooling owns checksums and the manifest.
 
 `node --test tests/android-release.test.mjs` runs SDK-independent mocked-boundary
-checks. With an installed SDK/JDK, set `STORAGE_ANDROID_GRADLE_TESTS=1` to also run
+checks. With an installed SDK/JDK, set `CLOVER_ANDROID_GRADLE_TESTS=1` to also run
 actual Gradle fail-closed configuration checks. Real signed/debug APK builds and
 real signature verification are separately recorded in `VALIDATION.md`.
 
 ## Device verification
 
-Use only an explicitly owned emulator; never adopt another task's device, start an emulator implicitly, or kill the shared adb server. Leave any VPN disconnected for the standard pairing instrumentation (it tests the production joiner's no-VPN rejection). The updater validation used its own `storage-updates-task29` AVD at `emulator-5586`; the earlier `emulator-5592` target in historical records is not implicitly available to other tasks.
+Use only an explicitly owned emulator; never adopt another task's device, start an emulator implicitly, or kill the shared adb server. Leave any VPN disconnected for the standard pairing instrumentation (it tests the production joiner's no-VPN rejection). The updater validation used its own `clover-updates-task29` AVD at `emulator-5586`; the earlier `emulator-5592` target in historical records is not implicitly available to other tasks.
 
 After a **normal native-containing build**, the emulator owner can run:
 
 ```sh
 source /opt/data/tools/android-env.sh
-cd /opt/data/code/storage/apps/android
+cd /opt/data/code/clover/apps/android
 bash validate-device.sh emulator-5592
 ```
 
 This script installs six APKs, tests actual cross-process Binder import/list/read/version retention, same-signer ungranted caller denial, cold process-death persistence (seed → force-stop service → verify), and the actual Compose Browser against the actual service and native engine. It rejects missing/wrong JUnit totals, negative test status codes, skipped tests and instrumentation crashes, rather than relying on adb's exit status.
 
-Expected passing counts: service Binder 8, denied caller 1, cold seed 1, cold verify 1, same-client cold binding restart 1, listing notice UI 2, Browser 2. `build/device-validation/` receives stdout logs plus real `items-grid.png` and `item-details.png` screenshots. Binding-death callbacks are injected only for deterministic lifecycle cases; the cold-binding test separately force-stops the actual service process, requires the old Binder to fail a ping, reconnects the same client, and checks stable identity/exact bytes. The Browser test creates one uniquely named fixture file through Binder; it never inserts directly into service storage. Fixture items remain on the task-owned emulator for inspection. A cold test must be explicitly selected with phase `seed` or `verify`; do not run the entire service test package without a phase.
+Expected passing counts: service Binder 8, denied caller 1, cold seed 1, cold verify 1, same-client cold binding restart 1, listing notice UI 2, Browser 2. `build/device-validation/` receives stdout logs plus real `items-grid.png` and `item-details.png` screenshots. Binding-death callbacks are injected only for deterministic lifecycle cases; the cold-binding test separately force-stops the actual service process, requires the old Binder to fail a ping, reconnects the same client, and checks stable identity/exact bytes. The Browser test creates one uniquely named fixture file through Binder; it never inserts directly into service clover. Fixture items remain on the task-owned emulator for inspection. A cold test must be explicitly selected with phase `seed` or `verify`; do not run the entire service test package without a phase.
 
 The task API-29 image reports night mode locked off: `cmd uimode night yes` still returns `no`. Existing screenshots from that image are light-theme evidence only, regardless of filenames. Dark-theme runtime evidence needs a device/image where the actual night configuration changes. Manually exercise document-picker import, current/historical export, export-and-open, grid/list toggle, collections and navigation; test APIs do not replace these platform-picker acceptance gates.
 
@@ -160,7 +143,7 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 ## Add a device
 
-Pairing requires Android 10 or later. Launch **Storage Service** (not Storage Browser) on both devices.
+Pairing requires Android 10 or later. Launch **Clover Service** (not Clover Browser) on both devices.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator, granting file access, or verifying saved routes. The nearby flow uses LAN only and requires a local interface the Service can bind and verify.
 
@@ -169,8 +152,8 @@ On the same local network, open **Devices → Add device** on both devices (the 
 For an older Windows Service or explicit QR/manual enrollment, choose **Compatibility options** on Android. On newer Windows Services, the legacy Windows actions are under **Devices → + → Compatibility options**.
 
 - **Scan QR code:** on Windows, choose **Devices → Add Android phone** and show the pairing QR code. Both devices must be on the same local network. The existing QR format and enrollment port (TCP 48553) are unchanged.
-- **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `storage://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.
-- **Tailscale:** first connect both devices to Tailscale and allow the Windows host's TCP port in your tailnet. Use the Windows Tailscale IPv4 address. Android does not resolve MagicDNS or other names in Tailscale mode: a changing VPN path could otherwise cause Android to use default-network DNS. LAN hostname entry is unchanged. Android checks for an active VPN with a Tailscale-style IPv4 source and a route to the eligible peer on that tunnel, then binds the connection to that Android network and source. It does not retry on the LAN. Android does not expose the active VPN app's owner UID to Storage, so these checks validate the VPN path, not the identity of the VPN package. Another VPN configured with the same addresses and routes can meet that check; it cannot replace the Storage code comparison and approvals.
+- **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `clover://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.
+- **Tailscale:** first connect both devices to Tailscale and allow the Windows host's TCP port in your tailnet. Use the Windows Tailscale IPv4 address. Android does not resolve MagicDNS or other names in Tailscale mode: a changing VPN path could otherwise cause Android to use default-network DNS. LAN hostname entry is unchanged. Android checks for an active VPN with a Tailscale-style IPv4 source and a route to the eligible peer on that tunnel, then binds the connection to that Android network and source. It does not retry on the LAN. Android does not expose the active VPN app's owner UID to Clover, so these checks validate the VPN path, not the identity of the VPN package. Another VPN configured with the same addresses and routes can meet that check; it cannot replace the Clover code comparison and approvals.
 
 Compare all six digits on both screens. Confirm the match on Android, then approve the device on Windows. This saves the paired coordinator and does not copy files or extend Browser permissions. See the [device pairing contract](../../contracts/device-pairing.md).
 
@@ -178,11 +161,11 @@ Compare all six digits on both screens. Confirm the match on Android, then appro
 
 When both Services negotiate pairing v2, they can check routes after both devices save trust. Android saves only the addresses this phone verified; route failure does not undo pairing. Automatic LAN checks use a verified on-link Wi-Fi or Ethernet network, with no unbound retry. On TCP 48555, Android can advertise a temporary LAN endpoint, a Tailscale endpoint, or both. Each endpoint requires a known peer IPv4 address, an exact local IPv4 bind, and kernel ingress-interface binding with readback. Tailscale additionally requires the phone’s active VPN, a single eligible tunnel IPv4 address, and an installed tunnel route to the peer. A listener closes after Done or on abort; VPN loss also closes its active check. Android omits any endpoint it cannot scope and can still verify the PC’s advertised routes. Physical-device ingress over Tailscale remains unverified.
 
-To let Windows contact the phone later, open **Connection tools** under the paired PC in Android Storage Service. Choose **Open LAN listener** or **Open Tailscale listener** and enter the PC’s matching IPv4 address. **Listen for checks only** uses TCP 48555; enter the displayed phone endpoint in Windows **Add connection**. **Listen for route refresh** uses TCP 48553; enter the displayed phone endpoint in Windows **Refresh routes**. Keep the listener screen open. It is restricted to the paired coordinator and expires after up to 60 seconds, or closes on cancellation, path loss, or pairing removal. If the binding cannot be verified, it does not open. A check-only listener does not save a route on the phone.
+To let Windows contact the phone later, open **Connection tools** under the paired PC in Android Clover Service. Choose **Open LAN listener** or **Open Tailscale listener** and enter the PC’s matching IPv4 address. **Listen for checks only** uses TCP 48555; enter the displayed phone endpoint in Windows **Add connection**. **Listen for route refresh** uses TCP 48553; enter the displayed phone endpoint in Windows **Refresh routes**. Keep the listener screen open. It is restricted to the paired coordinator and expires after up to 60 seconds, or closes on cancellation, path loss, or pairing removal. If the binding cannot be verified, it does not open. A check-only listener does not save a route on the phone.
 
-To start refresh from the phone instead, open a temporary refresh listener for it in Windows Storage Service, then choose **Connection tools → Refresh routes** in Android and enter the displayed endpoint. Android and Windows can independently verify routes advertised on TCP 48555. Android saves only locally verified routes after both peers exchange Done and keeps previously saved routes for modes that did not verify. The Android receiver knows the peer address for the listener’s transport; before it has read the other device’s offers, it can only open a listener on another transport if it has a saved IPv4 address for that transport. Refresh does not pair again or change trust. To retire trust and all associated routes on the phone, choose **Remove pairing** and confirm; this does not change the PC or any files.
+To start refresh from the phone instead, open a temporary refresh listener for it in Windows Clover Service, then choose **Connection tools → Refresh routes** in Android and enter the displayed endpoint. Android and Windows can independently verify routes advertised on TCP 48555. Android saves only locally verified routes after both peers exchange Done and keeps previously saved routes for modes that did not verify. The Android receiver knows the peer address for the listener’s transport; before it has read the other device’s offers, it can only open a listener on another transport if it has a saved IPv4 address for that transport. Refresh does not pair again or change trust. To retire trust and all associated routes on the phone, choose **Remove pairing** and confirm; this does not change the PC or any files.
 
-In Windows Storage Service, open the temporary trusted connections listener for the transport you want to check. On Android, select **Add connection** under the paired PC, choose **Local network (LAN)** or **Tailscale**, enter the displayed endpoint, and select **Save connection**. A successful mutual certificate and Storage network check saves or replaces that transport’s address on this phone; no new pairing code is needed. Cancel stops the save if publication has not started; once publication begins, Storage reports the actual save result. Removing a connection leaves the PC paired. Replace any older Tailscale hostname entry with the PC’s Tailscale IPv4 address; Storage does not attempt the older name.
+In Windows Clover Service, open the temporary trusted connections listener for the transport you want to check. On Android, select **Add connection** under the paired PC, choose **Local network (LAN)** or **Tailscale**, enter the displayed endpoint, and select **Save connection**. A successful mutual certificate and Clover network check saves or replaces that transport’s address on this phone; no new pairing code is needed. Cancel stops the save if publication has not started; once publication begins, Clover reports the actual save result. Removing a connection leaves the PC paired. Replace any older Tailscale hostname entry with the PC’s Tailscale IPv4 address; Clover does not attempt the older name.
 
 **Test connections** checks saved LAN first and tries saved Tailscale only if LAN is unavailable before certificate verification. A certificate or authenticated reply failure stops the check. The result reports which route passed this check; it is not an online indicator and does not enable transfers. See the [trusted connection contract](../../contracts/device-connections.md).
 
@@ -193,27 +176,27 @@ For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installati
 Settings shows the real installed Browser version in the compact **Current Version**
 heading. PackageManager's Browser and Service identities are independently checked
 for update eligibility; the retired Package versions section is not displayed.
-The Settings-only application header/refresh action, Updates heading, About Storage
+The Settings-only application header/refresh action, Updates heading, About Clover
 and Appearance sections are omitted; the five-tab navigation is retained.
 
 **What’s new** loads the complete installed-to-offered source range on demand,
 grouped into Improvements and Fixes with original subjects/hashes in Commit details.
 Complete per-commit file metadata determines platform relevance; mixed/shared changes
 are retained. Missing source identity, truncated history and network errors remain
-unavailable/retry states without blocking a valid download. `storageSourceCommit`
+unavailable/retry states without blocking a valid download. `cloverSourceCommit`
 embeds source identity only for matching clean committed release inputs; debug builds
 deliberately retain unknown source identity. CI supplies the same SHA as the release
 manifest. This is not a release-description or version-tag-based changelog.
 
 User flow: **Check now → Download update** (combined byte progress) → allow
-installs from Storage in Android Settings if necessary → **Install Service update**
+installs from Clover in Android Settings if necessary → **Install Service update**
 → **Continue installation…** → Android's Service confirmation → return to Settings
 → **Install Browser update** → **Continue installation…** → Android's Browser confirmation. No permission or install
 prompt is automatically approved. Check/download/install actions are serialized;
 cancellation and retries keep both installed packages and Service data intact.
 
 The credential-free client enumerates at most 20 pages of 100 public GitHub releases,
-ignores drafts/prereleases and releases without `storage-android-release.json`, and
+ignores drafts/prereleases and releases without `clover-android-release.json`, and
 validates the highest numeric Android publication's complete three-file inventory.
 A corrupt present marker, failed request or incomplete pagination is an error, never
 an “up to date” result. Both versioned APKs are required. HTTPS origins/redirects,

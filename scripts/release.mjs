@@ -28,13 +28,14 @@ const PLATFORMS = ['android', 'windows'];
 const HASH = /^[a-f0-9]{64}$/;
 const MAX_FILE = 4 * 1024 ** 3;
 const MANIFEST_LIMIT = 65536;
-function platformNames(platform, source, legacyInstaller = false) {
+function platformNames(platform, source, { historical = false, unversioned = false } = {}) {
   if (!PLATFORMS.includes(platform)) throw new Error('Invalid platform.');
-  const installer = legacyInstaller ? 'StorageWindows-win-x64-Setup.exe' : `StorageWindows-${source.version}-win-x64-Setup.exe`;
+  const brand = historical ? 'Storage' : 'Clover';
+  const installer = unversioned ? `${brand}Windows-win-x64-Setup.exe` : `${brand}Windows-${source.version}-win-x64-Setup.exe`;
   const payloads = platform === 'android'
-    ? [`Storage-Service-${source.version}.apk`, `Storage-Browser-${source.version}.apk`]
-    : [installer, `${installer}.sha256`, `StorageWindows-${source.version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
-  return { payloads, sums: `Storage-${platform}-SHA256SUMS`, manifestName: `storage-${platform}-release.json` };
+    ? [`${brand}-Service-${source.version}.apk`, `${brand}-Browser-${source.version}.apk`]
+    : [installer, `${installer}.sha256`, `${brand}Windows-${source.version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
+  return { payloads, sums: `${brand}-${platform}-SHA256SUMS`, manifestName: `${brand.toLowerCase()}-${platform}-release.json` };
 }
 function safeName(name) {
   return typeof name === 'string' && name.length <= 200 && /^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(name) && name !== '.' && name !== '..';
@@ -64,10 +65,10 @@ function checkSidecar(directory, platform, records) {
   const installer = records.find(f => f.name.endsWith('-Setup.exe'));
   if (smallText(directory, `${installer.name}.sha256`) !== sumText([installer])) throw new Error('Windows installer sidecar hash mismatch.');
 }
-export function validateManifest(manifest, platform, source) {
-  // Historical publications remain immutable; new local inventories are versioned.
-  const legacyInstaller = platform === 'windows' && manifest?.files?.some(f => f?.name === 'StorageWindows-win-x64-Setup.exe');
-  const { payloads, sums } = platformNames(platform, source, legacyInstaller);
+export function validateManifest(manifest, platform, source, { historical = false } = {}) {
+  const unversioned = historical && platform === 'windows' && Array.isArray(manifest?.files)
+    && manifest.files.some(f => f?.name === 'StorageWindows-win-x64-Setup.exe');
+  const { payloads, sums } = platformNames(platform, source, { historical, unversioned });
   if (!manifest || Object.keys(manifest).sort().join(',') !== ['schemaVersion', 'platform', 'version', 'count', 'tag', 'sourceCommit', 'signing', 'files'].sort().join(',') || manifest.schemaVersion !== 1 || manifest.platform !== platform || manifest.version !== source.version || manifest.count !== source.count || manifest.tag !== source.tag || manifest.sourceCommit !== source.sha || !SHA.test(manifest.sourceCommit) || manifest.signing !== (platform === 'android' ? 'release-key' : 'unsigned')) throw new Error('Manifest source/version/schema mismatch.');
   exactNames(manifest.files?.map(f => f?.name), [...payloads, sums]);
   for (const file of manifest.files) {
@@ -183,10 +184,13 @@ export function publishedBaseline(platform, { api, details = false }) {
     const count = Number(release.tag_name.slice(5));
     const source = { count, version: `0.1.${count}`, tag: release.tag_name, sha: release.target_commitish };
     const assets = api.list(`releases/${release.id}/assets`);
-    const marker = uniqueAsset(assets, `storage-${platform}-release.json`, { optional: true });
+    const current = uniqueAsset(assets, platformNames(platform, source).manifestName, { optional: true });
+    const historical = uniqueAsset(assets, platformNames(platform, source, { historical: true }).manifestName, { optional: true });
+    if (current && historical) throw new Error('Ambiguous platform publication markers.');
+    const marker = current ?? historical;
     if (!marker) continue; // A platform is not published until its manifest is present.
     if (!SHA.test(source.sha)) throw new Error('Published source must be an exact commit SHA.');
-    const manifest = validateManifest(api.manifest(marker), platform, source);
+    const manifest = validateManifest(api.manifest(marker), platform, source, { historical: Boolean(historical) });
     for (const record of manifest.files) checkAsset(uniqueAsset(assets, record.name), record);
     if (resolveTag(api, source.tag) !== source.sha) throw new Error('Published tag/source mismatch.');
     return details ? { source, release, manifest, assets } : source.sha;
@@ -259,7 +263,7 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
     if (JSON.stringify(deriveSource(root, { run })) !== JSON.stringify(source)) throw new Error('Source identity changed during publication.');
   };
   clean();
-  const workspace = mkdtempSync(resolve(process.env.TMPDIR || tmpdir(), 'storage-publish-'));
+  const workspace = mkdtempSync(resolve(process.env.TMPDIR || tmpdir(), 'clover-publish-'));
   const published = [], skipped = [], inventories = {}, errors = [];
   try {
     // Validate and snapshot every local input before any external writes.
@@ -281,8 +285,8 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
     if (release) assertRelease(release, source, api);
     else {
       clean();
-      const body = `Storage ${source.version}\n\nEarly local-storage release. Device pairing, replication and full distributed feature acceptance are not claimed. In-app automatic updating is not claimed.\n\nWindows installers are unsigned; Windows may show an unknown-publisher/SmartScreen warning. Verify the published SHA-256 checksums before installation. Android APKs use the configured Storage release key.\n\nOnly successful selected platform outputs are attached. Unchanged platforms retain their previous release, version and source identity; absence here does not imply a new platform binary.\n\nSource: ${source.sha}`;
-      invoke(run, 'gh', ['api', `repos/${repository}/releases`, '--method', 'POST', '--input', '-'], { input: JSON.stringify({ tag_name: source.tag, target_commitish: source.sha, name: `Storage ${source.version}`, body, draft: false, prerelease: false, generate_release_notes: false, make_latest: 'false' }) });
+      const body = `Clover ${source.version}\n\nEarly local-storage release. Device pairing, replication and full distributed feature acceptance are not claimed. In-app automatic updating is not claimed.\n\nWindows installers are unsigned; Windows may show an unknown-publisher/SmartScreen warning. Verify the published SHA-256 checksums before installation. Android APKs use the configured Clover release key.\n\nOnly successful selected platform outputs are attached. Unchanged platforms retain their previous release, version and source identity; absence here does not imply a new platform binary.\n\nSource: ${source.sha}`;
+      invoke(run, 'gh', ['api', `repos/${repository}/releases`, '--method', 'POST', '--input', '-'], { input: JSON.stringify({ tag_name: source.tag, target_commitish: source.sha, name: `Clover ${source.version}`, body, draft: false, prerelease: false, generate_release_notes: false, make_latest: 'false' }) });
       release = api.json(`releases/tags/${source.tag}`); assertRelease(release, source, api);
     }
     const originalRelease = releaseSnapshot(release);

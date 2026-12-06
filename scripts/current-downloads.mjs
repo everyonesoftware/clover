@@ -17,7 +17,8 @@ export function collectDownloads({ repository, api }) {
     const publication = publishedBaseline(platform, { api: verifiedApi, details: true });
     if (!publication) continue;
     const { source, assets, manifest } = publication;
-    const installer = platform === 'windows' ? manifest.files.find(f => f.name.endsWith('-Setup.exe')).name : null;
+    const find = suffix => manifest.files.find(f => f.name.endsWith(suffix)).name;
+    const installer = platform === 'windows' ? find('-Setup.exe') : null;
     const url = name => {
       const asset = assets.find(a => a.name === name);
       const expected = `https://github.com/${repository}/releases/download/${source.tag}/${name}`;
@@ -25,7 +26,7 @@ export function collectDownloads({ repository, api }) {
       return asset.browser_download_url;
     };
     inventory[platform] = { version: source.version, tag: source.tag, sourceCommit: source.sha,
-      ...(platform === 'android' ? { service: url(`Storage-Service-${source.version}.apk`), browser: url(`Storage-Browser-${source.version}.apk`), checksum: url('Storage-android-SHA256SUMS') } : { url: url(installer), checksum: url(`${installer}.sha256`) }) };
+      ...(platform === 'android' ? { service: url(find(`-Service-${source.version}.apk`)), browser: url(find(`-Browser-${source.version}.apk`)), checksum: url(find('-android-SHA256SUMS')) } : { url: url(installer), checksum: url(`${installer}.sha256`) }) };
   }
   return inventory;
 }
@@ -115,7 +116,7 @@ export function renderDownloads({ android, windows }) {
     'Choose your platform. Each platform keeps its newest verified manifest-backed publication; versions may differ.', '',
     '| Platform | Version | Download | Status |', '| --- | --- | --- | --- |',
     windows ? `| Windows x64 | ${windows.version} | [Installer (.exe)](${windows.url}) · [SHA-256](${windows.checksum}) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |` : '| Windows x64 | — | Not yet published | Unsigned installer when available. |',
-    android ? `| Android | ${android.version} | [Service APK](${android.service}) · [Browser APK](${android.browser}) · [SHA-256](${android.checksum}) | Install Service first, then Browser. Signed with the Storage release key. |` : '| Android | — | Not yet published | Install Service first, then Browser when available. |', '',
+    android ? `| Android | ${android.version} | [Service APK](${android.service}) · [Browser APK](${android.browser}) · [SHA-256](${android.checksum}) | Install Service first, then Browser. Signed with the release key. |` : '| Android | — | Not yet published | Install Service first, then Browser when available. |', '',
     'Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.',
   ].join('\n');
 }

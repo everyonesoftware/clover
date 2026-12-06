@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><TreatWarningsAsErrors>true</TreatWarningsAsErrors></PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Clover.Browser/WindowsUpdateController.cs" Condition="Exists('../Clover.Browser/WindowsUpdateController.cs')" Link="WindowsUpdateController.cs" />
+    <Compile Include="../Clover.Browser/WindowsUpdateBackend.cs" Condition="Exists('../Clover.Browser/WindowsUpdateBackend.cs')" Link="WindowsUpdateBackend.cs" />
+    <Compile Include="../Clover.Browser/WindowsChangelog.cs" Link="WindowsChangelog.cs" />
+    <Content Include="../Clover.Browser/Shell.xaml" Link="BrowserSource/Shell.xaml" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../Clover.Browser/MainWindow.cs" Link="BrowserSource/MainWindow.cs.txt" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../Clover.Browser/WindowsUpdateSettings.cs" Link="BrowserSource/WindowsUpdateSettings.cs.txt" CopyToOutputDirectory="PreserveNewest" />
+    <PackageReference Include="Velopack" Version="1.2.161" />
+  </ItemGroup>
+</Project>

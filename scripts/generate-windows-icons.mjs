@@ -13,21 +13,21 @@ for (let i = 0; i < args.length; i += 2) {
 }
 const application = options.get('--application') ?? 'browser';
 if (!['browser', 'service'].includes(application)) throw Error('Application must be browser or service.');
-const output = resolve(options.get('--output-directory') ?? resolve(root, `apps/windows/Storage.${application === 'browser' ? 'Browser' : 'Service'}/Assets`));
-const vector = readFileSync(resolve(root, `apps/android/${application}/src/main/res/drawable/ic_storage.xml`), 'utf8');
-if (!/android:viewportWidth="48"/.test(vector) || !/android:viewportHeight="48"/.test(vector)) throw Error('Unsupported Storage icon viewport.');
+const output = resolve(options.get('--output-directory') ?? resolve(root, `apps/windows/Clover.${application === 'browser' ? 'Browser' : 'Service'}/Assets`));
+const vector = readFileSync(resolve(root, `apps/android/${application}/src/main/res/drawable/ic_clover.xml`), 'utf8');
+if (!/android:viewportWidth="48"/.test(vector) || !/android:viewportHeight="48"/.test(vector)) throw Error('Unsupported Clover icon viewport.');
 // This is a narrow renderer, not an XML/VectorDrawable engine. Reject any
 // semantics (groups, alpha, strokes, etc.) that inkAt cannot reproduce.
 const structure = vector.replace(/<!--[^]*?-->/g, '').replace(/<path\s+([^>]+)\/>/g, (_, attributes) => {
     const rest = attributes.replace(/android:(?:pathData|fillColor)="[^"]*"/g, '').trim();
-    if (rest) throw Error('Unsupported Storage icon path attributes.');
+    if (rest) throw Error('Unsupported Clover icon path attributes.');
     return '';
 }).replace(/<vector\s+([^>]+)>/, (_, attributes) => {
     const rest = attributes.replace(/(?:xmlns:android|android:(?:width|height|viewportWidth|viewportHeight))="[^"]*"/g, '').trim();
-    if (rest) throw Error('Unsupported Storage icon vector attributes.');
+    if (rest) throw Error('Unsupported Clover icon vector attributes.');
     return '';
 }).replace('</vector>', '').trim();
-if (structure) throw Error('Unsupported Storage icon structure.');
+if (structure) throw Error('Unsupported Clover icon structure.');
 const paths = [...vector.matchAll(/<path\s+([^>]+)\/>/g)].map(([, attributes]) => ({
     data: attributes.match(/android:pathData="([^"]+)"/)?.[1],
     color: attributes.match(/android:fillColor="(#[a-fA-F0-9]{6})"/)?.[1],
@@ -43,7 +43,7 @@ const expected = application === 'browser' ? [
     'M14,13h20a2,2 0,0 1,2 2v6a2,2 0,0 1,-2 2H14a2,2 0,0 1,-2 -2v-6a2,2 0,0 1,2 -2M14,26h20a2,2 0,0 1,2 2v6a2,2 0,0 1,-2 2H14a2,2 0,0 1,-2 -2v-6a2,2 0,0 1,2 -2',
     'M16,17h8v2h-8zM16,30h8v2h-8zM32.5,18a1.5,1.5 0,1 0,-3 0a1.5,1.5 0,1 0,3 0M32.5,31a1.5,1.5 0,1 0,-3 0a1.5,1.5 0,1 0,3 0',
 ];
-if (paths.length !== expected.length || paths.some((p, i) => p.data !== expected[i] || !p.color)) throw Error('Unsupported Storage icon geometry/colors; update the renderer for the new artwork.');
+if (paths.length !== expected.length || paths.some((p, i) => p.data !== expected[i] || !p.color)) throw Error('Unsupported Clover icon geometry/colors; update the renderer for the new artwork.');
 const colors = paths.map(p => [1, 3, 5].map(offset => parseInt(p.color.slice(offset, offset + 2), 16)));
 function inkAt(x, y) {
     if (x < 4 || x >= 44 || y < 4 || y >= 44) return null;
@@ -106,6 +106,6 @@ for (const [index, size] of sizes.entries()) {
     position += images[index].length;
 }
 mkdirSync(output, { recursive: true });
-writeFileSync(resolve(output, 'Storage.ico'), Buffer.concat([directory, ...images]));
-if (application === 'browser') writeFileSync(resolve(output, 'Storage.png'), images.at(-1));
-console.log(`Generated Storage ${application === 'browser' ? 'folder' : 'engine'} branding: ${sizes.join(', ')}px ICO in ${output}`);
+writeFileSync(resolve(output, application === 'browser' ? 'CloverBrowser.ico' : 'LegacyEngine.ico'), Buffer.concat([directory, ...images]));
+if (application === 'browser') writeFileSync(resolve(output, 'CloverBrowser.png'), images.at(-1));
+console.log(`Generated Clover ${application === 'browser' ? 'folder' : 'engine'} branding: ${sizes.join(', ')}px ICO in ${output}`);

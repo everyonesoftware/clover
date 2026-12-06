@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-const read = name => readFileSync(new URL(`../apps/android/browser/src/main/java/com/everyonesoftware/storage/browser/updates/${name}.kt`, import.meta.url), 'utf8');
+const read = name => readFileSync(new URL(`../apps/android/browser/src/main/java/com/everyonesoftware/clover/browser/updates/${name}.kt`, import.meta.url), 'utf8');
 
 test('Controller finalizes through the tested boundary and permits only cleanup retries while pending', () => {
  const source = read('UpdateController');

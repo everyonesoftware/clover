@@ -2,20 +2,11 @@
 
 Status: approved architecture; this document fixes the initial cross-worker integration surface. Local storage only in this slice. Do not claim device pairing, replication, or global metadata authority is implemented.
 
-## Internal core ABI (service use only)
+## Internal repository commands (service use only)
 
-Library name `storage_core`; Rust workspace crate `storage-core` in `core/`.
+Windows implements the repository in C#, and Android implements it in Kotlin. Each device Service owns its repository; both implementations follow this contract and run the same [conformance scenarios](repository-vectors.json). The Service decides the trusted actor and constructs each command. Paths, trusted identities, and arbitrary repository commands are never accepted through public client IPC. Large content crosses public IPC as streams/file descriptors, never base64 JSON.
 
-```c
-char *storage_execute(const char *repository_root_utf8,
-                      const char *trusted_actor_json_utf8,
-                      const char *command_json_utf8);
-void storage_free(char *response);
-```
-
-The caller copies and frees the response. Null/invalid inputs return an error envelope without unwinding across FFI. Commands execute against the service-owned root. This is NOT the public application wire protocol: filesystem paths and trusted actor identities must never be accepted from client command JSON. Platform hosts construct them after authenticating callers. Large content crosses public IPC as streams/file descriptors, never base64 JSON.
-
-Android JNI entry point: `com.everyonesoftware.storage.service.NativeCore.execute(root: String, actorJson: String, commandJson: String): String`, a static native method. Loads `storage_core`. Same implementation and response envelope as C ABI.
+Both engines use [SQLite schema 1](repository-schema.sql), `metadata.sqlite3`, immutable SHA-256-addressed `blobs/`, and service-owned `staging/`. This preserves the on-disk format of the previous engine without changing profile locations or moving data between apps. A newer schema must be rejected without downgrading it. Blob publication must finish before the metadata transaction can commit; abandoned staging files and complete unreferenced blobs may be left for recovery, not opportunistically deleted.
 
 Trusted actor example: `{"principalId":"local-owner","capabilities":["readItems","createItems","createVersions","modifyItems","manageAccess","manageCollections","executeQueries","readDiagnostics"]}`. Missing capabilities deny. Initial platform hosts use the same local owner principal; this is not a claim of established distributed owner identity. App identity is separately authenticated by the host.
 
@@ -26,7 +17,7 @@ Error: `{"ok":false,"error":{"code":"PermissionDenied","message":"..."}}`.
 ## Operations
 
 - `health {}` -> `{deviceId,dataStoreId,itemCount,versionCount,status:"healthy"}`. Stable IDs survive reopening.
-- `listItems {}` -> `{items:[Item]}` (bounded to 500 for this local slice; `hasMore` explicitly indicates truncation if implemented).
+- `listItems {}` -> `{items:[Item],hasMore:bool}`. All listing operations return at most 500 records and a complete success envelope no larger than 400 KiB in UTF-8. Return `hasMore` for a truncated prefix (even if no record fits); it is not a continuation token.
 - `createItem {name,contentType,sourcePath}` -> `Item`. `sourcePath` is a service-private staged file, never a client-supplied path.
 - `getItem {itemId}` -> `Item`.
 - `createVersion {itemId,expectedRevision,sourcePath}` -> `Item`.
@@ -57,4 +48,4 @@ Errors: `PermissionDenied`, `NotFound`, `RevisionConflict`, `InvalidArgument`, `
 
 Transactional metadata, immutable versions, service-side capability checks AND current Item AccessPolicy checks, hash-verified reads, atomic content publication, revision conflicts, stable store identity, independent AccessPolicy revision and current/historical access checks are required. Recovery must never publish partial content. UI shows real empty, loading, error and data states; no seeded production Items or fabricated transfer/device rows.
 
-Platform public SDKs expose logical import/read/list/version operations. Service IPC must allowlist operations and reconstruct internal commands; never tunnel arbitrary core commands. Diagnostics may expose stable identities/counts, but not repository paths. Networking, saved Queries and policy placement planning may remain visibly not yet implemented. Do not claim full first-release acceptance.
+Platform public SDKs expose logical import/read/list/version operations. Service IPC must allowlist operations and reconstruct internal commands; never tunnel arbitrary repository commands. Diagnostics may expose stable identities/counts, but not repository paths. Networking, saved Queries and policy placement planning may remain visibly not yet implemented. Do not claim full first-release acceptance.

@@ -39,12 +39,11 @@ test('only serialized release job can publish, and failed builds do not become a
 test('release Android signing is gated away from PRs and secrets have no debug fallback', () => {
  const android = job(workflow(), 'android');
  assert.match(android, /github\.ref == 'refs\/heads\/main' && github\.event_name != 'pull_request'/);
- for (const secret of ['STORAGE_KEYSTORE_BASE64', 'STORAGE_KEYSTORE_PASSWORD', 'STORAGE_KEY_ALIAS', 'STORAGE_KEY_PASSWORD']) assert.match(android, new RegExp(`secrets\\.${secret}`));
+ for (const suffix of ['KEYSTORE_BASE64', 'KEYSTORE_PASSWORD', 'KEY_ALIAS', 'KEY_PASSWORD']) assert.match(android, new RegExp(`CLOVER_${suffix}: \\$\\{\\{ secrets\\.STORAGE_${suffix} \\}\\}`));
  assert.match(android, /Missing repository secret/);
  assert.match(android, /umask 077/);
  assert.match(android, /trap .*EXIT/);
  assert.match(android, /package-android\.mjs/);
- assert.match(android, /build-android-native\.sh/);
  assert.match(android, /validate-device\.sh emulator-5554/);
  assert.doesNotMatch(android, /allowMissingNative|assembleDebug.*dist\/android|debug\.keystore/);
 });
@@ -52,10 +51,10 @@ test('release Android signing is gated away from PRs and secrets have no debug f
 test('Windows publishes only after native installer lifecycle, with diagnostics retained', () => {
  const windows = job(workflow(), 'windows');
  assert.match(windows, /runs-on: windows-2025/);
- assert.match(windows, /x86_64-pc-windows-msvc/);
+
  assert.match(windows, /build-windows-installer\.ps1/);
  assert.match(windows, /test-windows-installer\.ps1/);
- assert.ok(windows.includes('StorageWindows-${{ steps.version.outputs.version }}-win-x64-Setup.exe'), 'Lifecycle gate must install the exact versioned output');
+ assert.ok(windows.includes('CloverWindows-${{ steps.version.outputs.version }}-win-x64-Setup.exe'), 'Lifecycle gate must install the exact versioned output');
  assert.match(windows, /timeout-minutes: 5/);
  assert.match(windows, /if: always\(\)/);
  assert.match(windows, /release\.mjs manifest --platform windows/);
@@ -63,11 +62,18 @@ test('Windows publishes only after native installer lifecycle, with diagnostics 
  assert.ok(windows.indexOf('test-windows-installer.ps1') < windows.indexOf('name: Retain verified Windows release'));
 });
 
-test('Android installs both Rust targets explicitly before cross compilation', () => {
- const android = job(workflow(), 'android');
- const install = android.indexOf('rustup target add --toolchain 1.100.0 aarch64-linux-android x86_64-linux-android');
- assert.ok(install >= 0, 'Fresh runners cannot rely on rust-toolchain.toml when RUSTUP_TOOLCHAIN overrides it');
- assert.ok(install < android.indexOf('bash scripts/build-android-native.sh'));
+test('platform conformance runs before packaging without provisioning Rust', () => {
+ const text = workflow();
+ assert.doesNotMatch(text, /rustup|CARGO_|\bcargo\b|clover_core|NativeDll|build-(?:android-)?native\.sh|test-native-abi\.sh/i);
+ const windows = job(text, 'windows');
+ const portable = windows.indexOf('dotnet run --project apps/windows/Clover.Tests -c Release\n');
+ const shared = windows.indexOf('node scripts/test-repositories.mjs\n');
+ assert.ok(portable >= 0 && shared >= 0 && shared < windows.indexOf('build-windows-installer.ps1'));
+ const android = job(text, 'android');
+ assert.ok(android.indexOf('validate-device.sh emulator-5554') < android.indexOf('name: Build signed Android release installers'));
+ const device = fs.readFileSync(new URL('../apps/android/validate-device.sh', import.meta.url), 'utf8');
+ const runs = device.split(/\r?\n/).filter(line => line.startsWith('run_test ') && line.includes('RepositoryConformanceTest'));
+ assert.deepEqual(runs, ['run_test repository-conformance com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryConformanceTest 1']);
 });
 
 test('Android CI runs Browser unit behavior tests before packaging updates', () => {
@@ -83,17 +89,17 @@ test('Android updater fixtures are built before instrumentation with the code-1 
  assert.ok(fixtures >= 0 && fixtures < testBuild, 'Fresh runners need both code-2 debug fixture APKs before assembling instrumentation');
  const command = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
  assert.ok(command);
- assert.doesNotMatch(command, /storageCommitCount|COMMIT_COUNT/, 'Fixture tests require code-1 products; release build separately embeds committed count');
- assert.match(android, /:service:assembleRelease :browser:assembleRelease "-PstorageCommitCount=\$COMMIT_COUNT"/);
+ assert.doesNotMatch(command, /cloverCommitCount|COMMIT_COUNT/, 'Fixture tests require code-1 products; release build separately embeds committed count');
+ assert.match(android, /:service:assembleRelease :browser:assembleRelease "-PcloverCommitCount=\$COMMIT_COUNT"/);
 });
 
 test('Android release embeds its exact platform source for installed-to-offered changelogs', () => {
  const android = job(workflow(), 'android');
  const release = android.split('name: Build signed Android release installers')[1]?.split('name: Retain Android test and GUI diagnostics')[0] ?? '';
  assert.ok(release.includes('SOURCE_COMMIT: ${{ steps.version.outputs.sha }}'), 'Use the same verified source as the platform manifest');
- assert.match(release, /:service:assembleRelease :browser:assembleRelease .*"-PstorageSourceCommit=\$SOURCE_COMMIT"/);
+ assert.match(release, /:service:assembleRelease :browser:assembleRelease .*"-PcloverSourceCommit=\$SOURCE_COMMIT"/);
  const debug = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
- assert.doesNotMatch(debug, /storageSourceCommit/, 'Disposable debug builds must not impersonate a published source');
+ assert.doesNotMatch(debug, /cloverSourceCommit/, 'Disposable debug builds must not impersonate a published source');
 });
 
 test('updater integration guards run in shared validation and Windows packaging', () => {
@@ -105,7 +111,7 @@ test('updater integration guards run in shared validation and Windows packaging'
 test('Android overrides hosted-runner NDK defaults and exercises real signing refusals', () => {
  const android = job(workflow(), 'android');
  assert.ok(android.includes('ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865'));
- assert.ok(android.includes("STORAGE_ANDROID_GRADLE_TESTS: '1'"));
+ assert.ok(android.includes("CLOVER_ANDROID_GRADLE_TESTS: '1'"));
  assert.ok(android.indexOf('name: Verify release signing configuration fails closed') > android.indexOf(':denied:assembleDebugAndroidTest'));
 });
 

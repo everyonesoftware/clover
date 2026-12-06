@@ -13,7 +13,7 @@ function git(root, ...args) {
   assert.equal(r.status, 0, r.stderr); return r.stdout.trim();
 }
 function fixture(t) {
-  const root = mkdtempSync(join(scratch, 'storage-release-test-'));
+  const root = mkdtempSync(join(scratch, 'clover-release-test-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   git(root, 'init', '-b', 'main'); git(root, 'config', 'user.email', 'fixture@example.invalid'); git(root, 'config', 'user.name', 'Fixture');
   return root;
@@ -24,9 +24,9 @@ function commit(root, name = 'core/input', content = 'one') {
 }
 
 function payloadDirectory(t, root, platform, version = '0.1.1') {
-  const directory = mkdtempSync(join(scratch, `storage-${platform}-`));
+  const directory = mkdtempSync(join(scratch, `clover-${platform}-`));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const names = platform === 'android' ? [`Storage-Service-${version}.apk`, `Storage-Browser-${version}.apk`] : [`StorageWindows-${version}-win-x64-Setup.exe`, `StorageWindows-${version}-win-x64-Setup.exe.sha256`, `StorageWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
+  const names = platform === 'android' ? [`Clover-Service-${version}.apk`, `Clover-Browser-${version}.apk`] : [`CloverWindows-${version}-win-x64-Setup.exe`, `CloverWindows-${version}-win-x64-Setup.exe.sha256`, `CloverWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
   for (const name of names) writeFileSync(join(directory, name), `disposable test payload ${name}`);
   if (platform === 'windows') writeFileSync(join(directory, names[1]), `${hash(readFileSync(join(directory, names[0])))}  ${names[0]}\n`);
   return directory;
@@ -54,13 +54,13 @@ test('manifest refuses unexpected files, symlinks, stale source and wrong sideca
   const directory = payloadDirectory(t, root, 'android');
   writeFileSync(join(directory, 'unexpected'), 'no');
   assert.throws(() => createManifest({ root, platform: 'android', directory }), /inventory|[Uu]nexpected/);
-  rmSync(join(directory, 'unexpected')); const apk = join(directory, 'Storage-Service-0.1.1.apk'); rmSync(apk); symlinkSync(join(directory, 'Storage-Browser-0.1.1.apk'), apk);
+  rmSync(join(directory, 'unexpected')); const apk = join(directory, 'Clover-Service-0.1.1.apk'); rmSync(apk); symlinkSync(join(directory, 'Clover-Browser-0.1.1.apk'), apk);
   assert.throws(() => createManifest({ root, platform: 'android', directory }), /regular|link/);
   rmSync(apk); writeFileSync(apk, 'restored'); createManifest({ root, platform: 'android', directory });
   commit(root, 'core/changed', 'next');
   assert.throws(() => validateDirectory({ root, platform: 'android', directory }), /inventory|source|version/);
   const windows = payloadDirectory(t, root, 'windows', '0.1.2');
-  writeFileSync(join(windows, 'StorageWindows-0.1.2-win-x64-Setup.exe.sha256'), `${'0'.repeat(64)}  StorageWindows-0.1.2-win-x64-Setup.exe\n`);
+  writeFileSync(join(windows, 'CloverWindows-0.1.2-win-x64-Setup.exe.sha256'), `${'0'.repeat(64)}  CloverWindows-0.1.2-win-x64-Setup.exe\n`);
   assert.throws(() => createManifest({ root, platform: 'windows', directory: windows }), /sidecar/);
 });
 function publicationApi({ source, platform, manifest, assets = [], releases, object }) {
@@ -70,7 +70,7 @@ function publicationApi({ source, platform, manifest, assets = [], releases, obj
     manifest() { return manifest; } };
 }
 function manifestAssets(manifest) {
-  return [...manifest.files, { name: `storage-${manifest.platform}-release.json`, bytes: Buffer.byteLength(JSON.stringify(manifest)), sha256: hash(JSON.stringify(manifest)) }].map((f, i) => ({ id: i + 1, name: f.name, size: f.bytes, state: 'uploaded', digest: `sha256:${f.sha256}` }));
+  return [...manifest.files, { name: `clover-${manifest.platform}-release.json`, bytes: Buffer.byteLength(JSON.stringify(manifest)), sha256: hash(JSON.stringify(manifest)) }].map((f, i) => ({ id: i + 1, name: f.name, size: f.bytes, state: 'uploaded', digest: `sha256:${f.sha256}` }));
 }
 
 test('selection compares per-platform verified publications, not previous push, and ignores docs', async t => {
@@ -98,7 +98,7 @@ test('baseline fails closed on present malformed or incomplete manifests, asset 
   const directory = payloadDirectory(t, root, 'android'); const manifest = createManifest({ root, platform: 'android', directory });
   for (const mutate of [
     x => { x.manifest.sourceCommit = 'a'.repeat(40); },
-    x => { x.assets.pop(); x.assets.push({ id: 55, name: 'storage-android-release.json', size: 9, state: 'uploaded' }); x.assets.shift(); },
+    x => { x.assets.pop(); x.assets.push({ id: 55, name: 'clover-android-release.json', size: 9, state: 'uploaded' }); x.assets.shift(); },
     x => { x.assets[0].digest = `sha256:${'0'.repeat(64)}`; },
     x => { x.object = { type: 'commit', sha: 'b'.repeat(40) }; },
     x => { x.assets.push({ ...x.assets[0] }); },
@@ -179,7 +179,7 @@ test('publisher creates one shared stable release, verifies bytes and is idempot
   const result = publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run });
   assert.deepEqual(result.published, ['android', 'windows']);
   const uploads = fake.writes.filter(w => w.upload).map(w => w.upload);
-  assert.equal(uploads.length, 12); assert.equal(uploads[3], 'storage-android-release.json'); assert.equal(uploads.at(-1), 'storage-windows-release.json');
+  assert.equal(uploads.length, 12); assert.equal(uploads[3], 'clover-android-release.json'); assert.equal(uploads.at(-1), 'clover-windows-release.json');
   const created = fake.writes.find(w => w.create).create;
   assert.equal(created.make_latest, 'false'); assert.equal(created.draft, false); assert.equal(created.prerelease, false);
   assert.match(created.body, /unsigned/i); assert.match(created.body, /local|pairing|replication/i);
@@ -193,15 +193,15 @@ test('publisher repairs only missing assets and never overwrites conflicts', asy
   const root = fixture(t); commit(root); const source = deriveSource(root), fake = fakeGitHub(source, { existing: true });
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
   fake.seed('unrelated.txt', Buffer.from('preserved'));
-  fake.seed('Storage-Service-0.1.1.apk', readFileSync(join(androidDirectory, 'Storage-Service-0.1.1.apk')));
-  fake.failName = 'Storage-Browser-0.1.1.apk';
+  fake.seed('Clover-Service-0.1.1.apk', readFileSync(join(androidDirectory, 'Clover-Service-0.1.1.apk')));
+  fake.failName = 'Clover-Browser-0.1.1.apk';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run }), /failure/);
-  assert.ok(!fake.assets.some(a => a.name === 'storage-android-release.json'));
+  assert.ok(!fake.assets.some(a => a.name === 'clover-android-release.json'));
   fake.failName = null;
   publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run });
   assert.equal(fake.release.name, 'Original title'); assert.equal(fake.release.body, 'Original notes'); assert.ok(!fake.writes.some(w => w.patch || w.create));
-  assert.ok(!fake.writes.some(w => w.upload === 'Storage-Service-0.1.1.apk'));
-  const conflict = fakeGitHub(source, { existing: true }); conflict.seed('Storage-Service-0.1.1.apk', Buffer.from('conflict'));
+  assert.ok(!fake.writes.some(w => w.upload === 'Clover-Service-0.1.1.apk'));
+  const conflict = fakeGitHub(source, { existing: true }); conflict.seed('Clover-Service-0.1.1.apk', Buffer.from('conflict'));
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: conflict.run }), /digest|hash|size|conflict/i);
   assert.equal(conflict.writes.length, 0);
 });
@@ -210,9 +210,9 @@ test('publisher rejects readback tampering, existing metadata mutation, wrong-so
   const { deriveSource, createManifest, publish } = await import(moduleUrl);
   const root = fixture(t); commit(root); const source = deriveSource(root);
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
-  const tampered = fakeGitHub(source); tampered.tamperName = 'Storage-Service-0.1.1.apk';
+  const tampered = fakeGitHub(source); tampered.tamperName = 'Clover-Service-0.1.1.apk';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: tampered.run }), /hash|digest|size/i);
-  assert.ok(!tampered.assets.some(a => a.name === 'storage-android-release.json'));
+  assert.ok(!tampered.assets.some(a => a.name === 'clover-android-release.json'));
   const metadata = fakeGitHub(source, { existing: true }); metadata.seed('unrelated.txt', Buffer.from('preserve'));
   metadata.mutateMetadata = assets => { assets[0].label = 'changed'; };
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: metadata.run }), /preserv|metadata|changed/i);
@@ -251,7 +251,7 @@ test('publisher lets successful Windows complete after Android upload failure wi
   const root = fixture(t); commit(root); const source = deriveSource(root), fake = fakeGitHub(source);
   const androidDirectory = payloadDirectory(t, root, 'android'), windowsDirectory = payloadDirectory(t, root, 'windows');
   createManifest({ root, platform: 'android', directory: androidDirectory }); createManifest({ root, platform: 'windows', directory: windowsDirectory });
-  fake.failName = 'Storage-Service-0.1.1.apk';
+  fake.failName = 'Clover-Service-0.1.1.apk';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run }), /verified platforms: windows/);
   const api = githubClient('owner/repo', { run: fake.run });
   assert.equal(publishedBaseline('android', { api }), null); assert.equal(publishedBaseline('windows', { api }), source.sha);
@@ -261,7 +261,7 @@ test('publisher preflights every existing platform asset before any new upload',
   const { deriveSource, createManifest, publish } = await import(moduleUrl);
   const root = fixture(t); commit(root); const fake = fakeGitHub(deriveSource(root), { existing: true });
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
-  fake.seed('Storage-android-SHA256SUMS', Buffer.from('conflicting checksum'));
+  fake.seed('Clover-android-SHA256SUMS', Buffer.from('conflicting checksum'));
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run }), /digest|size|hash/);
   assert.equal(fake.writes.length, 0);
 });
@@ -283,7 +283,7 @@ test('annotated tags are dereferenced with cycle and chain bounds; API manifest 
   let count = 0;
   assert.throws(() => resolveTag({ json: () => ({ object: { type: 'tag', sha: (++count).toString(16).padStart(40, '0') } }) }, 'v0.1.1'), /chain/);
   assert.equal(count, 17);
-  const text = '{"test":true}', asset = { id: 1, name: 'storage-android-release.json', size: Buffer.byteLength(text), state: 'uploaded', digest: `sha256:${hash(text)}` };
+  const text = '{"test":true}', asset = { id: 1, name: 'clover-android-release.json', size: Buffer.byteLength(text), state: 'uploaded', digest: `sha256:${hash(text)}` };
   const client = githubClient('owner/repo', { run: () => ({ status: 0, stdout: text }) });
   assert.deepEqual(client.manifest(asset), { test: true });
   assert.throws(() => client.manifest({ ...asset, digest: `sha256:${'0'.repeat(64)}` }), /digest/);
@@ -314,7 +314,7 @@ test('manifest schema rejects traversal, control characters, case collisions, du
   const { deriveSource, createManifest, validateManifest } = await import(moduleUrl);
   const root = fixture(t); commit(root); const source = deriveSource(root);
   const directory = payloadDirectory(t, root, 'android'), manifest = createManifest({ root, platform: 'android', directory });
-  for (const name of ['../escape.apk', '/absolute.apk', 'bad\nname.apk', 'Storage-Browser-0.1.1.apk', 'storage-browser-0.1.1.apk']) {
+  for (const name of ['../escape.apk', '/absolute.apk', 'bad\nname.apk', 'Clover-Browser-0.1.1.apk', 'clover-browser-0.1.1.apk']) {
     const invalid = structuredClone(manifest); invalid.files[0].name = name;
     assert.throws(() => validateManifest(invalid, 'android', source), /inventory/);
   }
@@ -341,7 +341,7 @@ test('older publisher exits without creating a release when a newer platform pub
   createManifest({ root, platform: 'android', directory: androidDirectory });
   commit(root, 'apps/android/new'); const newer = deriveSource(root), newerDirectory = payloadDirectory(t, root, 'android', newer.version);
   const manifest = createManifest({ root, platform: 'android', directory: newerDirectory }), fake = fakeGitHub(newer, { existing: true });
-  for (const name of [...manifest.files.map(f => f.name), 'storage-android-release.json']) fake.seed(name, readFileSync(join(newerDirectory, name)));
+  for (const name of [...manifest.files.map(f => f.name), 'clover-android-release.json']) fake.seed(name, readFileSync(join(newerDirectory, name)));
   git(root, 'checkout', '--detach', old);
   const result = publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run });
   assert.deepEqual(result.published, []); assert.deepEqual(result.skipped, ['android']); assert.equal(fake.writes.length, 0);
@@ -353,7 +353,7 @@ test('version uses full committed Git count and refuses unborn/shallow history',
   assert.throws(() => deriveSource(root), /committed|HEAD|unborn/);
   commit(root); const sha = commit(root, 'docs/readme.md');
   assert.deepEqual(deriveSource(root), { count: 2, version: '0.1.2', tag: 'v0.1.2', sha });
-  const output = join(scratch, `storage-output-${process.pid}`); t.after(() => rmSync(output, { force: true }));
+  const output = join(scratch, `clover-output-${process.pid}`); t.after(() => rmSync(output, { force: true }));
   main(['version', '--github-output', output], { root, output: () => {} });
   assert.match(readFileSync(output, 'utf8'), /version=0.1.2\ntag=v0.1.2\nsha=/);
   const shallow = join(root, 'shallow');

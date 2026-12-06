@@ -1,7 +1,7 @@
 plugins { id("com.android.application"); id("org.jetbrains.kotlin.android"); id("org.jetbrains.kotlin.plugin.compose") }
 android {
- namespace = "com.everyonesoftware.storage.browser"; compileSdk = 36
- defaultConfig { applicationId = "com.everyonesoftware.storage.browser"; minSdk = 26; targetSdk = 36; versionCode = 1; versionName = "0.1.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
+ namespace = "com.everyonesoftware.clover.browser"; compileSdk = 36
+ defaultConfig { applicationId = "com.everyonesoftware.clover.browser"; minSdk = 26; targetSdk = 36; versionCode = 1; versionName = "0.1.0"; testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner" }
  buildFeatures { compose = true }
  sourceSets.getByName("androidTest").assets.srcDir(layout.buildDirectory.dir("update-fixtures"))
  compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }

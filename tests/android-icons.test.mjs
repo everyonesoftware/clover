@@ -20,7 +20,7 @@ const paths = (xml) => [...xml.matchAll(/<path\b([^>]+)\/>/g)].map(([, attribute
 
 for (const [app, geometry] of Object.entries(family)) {
   test(`${app} canonical icon preserves approved 48-unit geometry and shared colors`, () => {
-    const xml = read(`${app}/src/main/res/drawable/ic_storage.xml`);
+    const xml = read(`${app}/src/main/res/drawable/ic_clover.xml`);
     for (const dimension of ['width="48dp"', 'height="48dp"', 'viewportWidth="48"', 'viewportHeight="48"']) assert.ok(xml.includes(`android:${dimension}`));
     assert.deepEqual(paths(xml), [
       { fillColor: '#006B64', pathData: background },
@@ -38,14 +38,14 @@ for (const [app, geometry] of Object.entries(family)) {
     for (const qualifier of ['mipmap-anydpi-v26', 'mipmap-anydpi-v33']) {
       const adaptive = read(`${app}/src/main/res/${qualifier}/ic_launcher.xml`);
       assert.match(adaptive, /<adaptive-icon\b/);
-      assert.match(adaptive, /<background android:drawable="@color\/storage_icon_background"\s*\/>/);
-      assert.match(adaptive, /<foreground android:drawable="@drawable\/ic_storage_foreground"\s*\/>/);
-      if (qualifier.endsWith('v33')) assert.match(adaptive, /<monochrome android:drawable="@drawable\/ic_storage_monochrome"\s*\/>/);
+      assert.match(adaptive, /<background android:drawable="@color\/clover_icon_background"\s*\/>/);
+      assert.match(adaptive, /<foreground android:drawable="@drawable\/ic_clover_foreground"\s*\/>/);
+      if (qualifier.endsWith('v33')) assert.match(adaptive, /<monochrome android:drawable="@drawable\/ic_clover_monochrome"\s*\/>/);
       else assert.doesNotMatch(adaptive, /monochrome/);
     }
-    assert.match(read(`${app}/src/main/res/values/icon_colors.xml`), /<color name="storage_icon_background">#006B64<\/color>/);
+    assert.match(read(`${app}/src/main/res/values/icon_colors.xml`), /<color name="clover_icon_background">#006B64<\/color>/);
     for (const variant of ['foreground', 'monochrome']) {
-      const xml = read(`${app}/src/main/res/drawable/ic_storage_${variant}.xml`);
+      const xml = read(`${app}/src/main/res/drawable/ic_clover_${variant}.xml`);
       assert.match(xml, /android:viewportWidth="108" android:viewportHeight="108"/);
       assert.match(xml, /<group android:scaleX="2" android:scaleY="2" android:translateX="6" android:translateY="6">/);
       // The same glyph fits entirely in the adaptive mask's central safe area.
@@ -68,12 +68,12 @@ for (const [app, geometry] of Object.entries(family)) {
 }
 
 test('Browser title and empty states use untinted canonical folder branding, not a service glyph', () => {
-  const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/MainActivity.kt');
+  const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/MainActivity.kt');
   assert.match(source, /import androidx.compose.foundation.Image/);
   assert.match(source, /import androidx.compose.ui.res.painterResource/);
-  assert.match(source, /else Image\(painterResource\(R.drawable.ic_storage\), null, Modifier.padding\(start = 12.dp\).size\(36.dp\)\)/);
+  assert.match(source, /else Image\(painterResource\(R.drawable.ic_clover\), null, Modifier.padding\(start = 12.dp\).size\(36.dp\)\)/);
   const empty = source.slice(source.indexOf('@Composable private fun EmptyState'), source.indexOf('@Composable private fun ItemCard'));
-  assert.match(empty, /Image\(painterResource\(R.drawable.ic_storage\), null, Modifier.size\(54.dp\)\)/);
+  assert.match(empty, /Image\(painterResource\(R.drawable.ic_clover\), null, Modifier.size\(54.dp\)\)/);
   assert.doesNotMatch(empty, /Icons.Outlined.FolderOpen|tint\s*=/);
   assert.match(source, /"Items" to Icons.Outlined.Folder/, 'functional navigation remains a folder, not product branding');
 });

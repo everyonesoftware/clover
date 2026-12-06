@@ -9,7 +9,7 @@ test('Restart permission is scoped outside instrumentation and restored even on 
  const source = read('validate-device.sh');
  const helper = source.match(/run_restart_tests\(\) \([\s\S]*?\n\)/)?.[0];
  assert.ok(helper, 'external restart permission boundary is required');
- const directory = mkdtempSync(join(tmpdir(), 'storage-restart-'));
+ const directory = mkdtempSync(join(tmpdir(), 'clover-restart-'));
  try {
   for (const status of [0, 1]) {
    const log = join(directory, `calls-${status}`);
@@ -24,7 +24,7 @@ test('Restart permission is scoped outside instrumentation and restored even on 
 });
 
 test('Native update card preserves approved title, pill and disclosure hierarchy', () => {
- const panel = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/UpdateSettings.kt');
+ const panel = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/UpdateSettings.kt');
  assert.match(panel, /Text\("Update available", style = MaterialTheme.typography.titleLarge/);
  assert.match(panel, /Button\(onClick = onDownload, enabled = enabled, modifier = Modifier.heightIn\(min = 48.dp\)\)/);
  assert.match(panel, /Icon\(if \(expanded\)[\s\S]*Text\("What’s new", Modifier.weight\(1f\)/);
@@ -34,16 +34,16 @@ test('Native update card preserves approved title, pill and disclosure hierarchy
 const read = path => readFileSync(new URL(`../apps/android/${path}`, import.meta.url), 'utf8');
 test('APK instrumentation fixtures never buffer entire packages in the emulator heap', () => {
  for (const name of ['UpdateInstallerTest', 'UpdateSettingsTest', 'UpdateRestartTest']) {
-  const source = read(`browser/src/androidTest/java/com/everyonesoftware/storage/browser/updates/${name}.kt`);
+  const source = read(`browser/src/androidTest/java/com/everyonesoftware/clover/browser/updates/${name}.kt`);
   assert.doesNotMatch(source, /\.readBytes\(/, `${name} must stream fixtures larger than the CI heap`);
   assert.match(source, /fixtureSha256\(file\)/);
  }
 });
 test('Approved Android Settings removes the shell topbar and retired sections only on Settings', () => {
- const shell = read('browser/src/main/java/com/everyonesoftware/storage/browser/MainActivity.kt');
+ const shell = read('browser/src/main/java/com/everyonesoftware/clover/browser/MainActivity.kt');
  assert.match(shell, /topBar = \{ if \(page != "Settings"\)/);
- assert.doesNotMatch(shell, /Section\("(?:About Storage|Appearance|Updates|Package versions)"\)/);
- const panel = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/UpdateSettings.kt');
+ assert.doesNotMatch(shell, /Section\("(?:About Clover|Appearance|Updates|Package versions)"\)/);
+ const panel = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/UpdateSettings.kt');
  assert.match(panel, /Current Version:/);
  assert.match(panel, /Check now/);
  assert.match(panel, /What’s new/);
@@ -51,7 +51,7 @@ test('Approved Android Settings removes the shell topbar and retired sections on
  assert.doesNotMatch(panel, /Updates replace both|never uninstall|Android asks separately/);
 });
 test('Changelog and generated source identity are wired to the real controller', () => {
- const controller = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/UpdateController.kt');
+ const controller = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/UpdateController.kt');
  assert.match(controller, /fun loadNotes\(/);
  assert.match(controller, /installedSource\(/);
  assert.match(controller, /BUILD_SOURCE_COMMIT/);
@@ -60,7 +60,7 @@ test('Changelog and generated source identity are wired to the real controller',
  assert.match(read('validate-device.sh'), /run_test updates-panel .*UpdatePanelTest 8/);
 });
 test('Settings uses installed versions and actual updater rather than placeholder', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/MainActivity.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/MainActivity.kt');
  assert.match(source, /UpdateSettings\(/);
  assert.doesNotMatch(source, /Browser 0\.1\.0|No release feed configured/);
 });
@@ -72,14 +72,14 @@ test('Only Browser obtains network/install capability, installer callback is pri
  assert.doesNotMatch(read('service/src/main/AndroidManifest.xml'), /REQUEST_INSTALL_PACKAGES/);
 });
 test('Release discovery propagates the operation cancellation predicate into every fetch', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/ReleaseClient.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/ReleaseClient.kt');
  assert.match(source, /fun latest\(serviceCode: Long, browserCode: Long, cancelled: \(\) -> Boolean/);
  assert.match(source, /page=\$page", true, cancelled\)/);
  assert.match(source, /fetch\(url, false, cancelled\)/);
- assert.match(read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/UpdateController.kt'), /client\.latest\([^\n]+\{ gate\.cancelled \}/);
+ assert.match(read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/UpdateController.kt'), /client\.latest\([^\n]+\{ gate\.cancelled \}/);
 });
 test('Installer durably journals preparation before writing or linking each exact session', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/AndroidUpdateInstaller.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/AndroidUpdateInstaller.kt');
  assert.match(source, /putString\("phase", "preparing"\)[\s\S]*?commit\(\)[\s\S]*?fun createRecorded/);
  assert.match(source, /setAppLabel\(marker\)/);
  assert.match(source, /val id = sessions\.createSession\(params\)[\s\S]*?putStringSet\("sessions",[\s\S]*?commit\(\)/);
@@ -91,7 +91,7 @@ test('Installer durably journals preparation before writing or linking each exac
  assert.match(source, /it\.sessionId in ids \|\| marker != null && it\.appLabel\?\.toString\(\) == marker/);
 });
 test('Installer distinguishes durable preparation from the OS commit boundary on restart', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/AndroidUpdateInstaller.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/AndroidUpdateInstaller.kt');
  assert.match(source, /putString\("phase", "prepared"\)\.commit\(\)/);
  assert.match(source, /putString\("phase", "committing"\)\.commit\(\)[\s\S]*?it\.commit\(result\.intentSender\)/);
  assert.match(source, /val keep = UpdateRecovery\.keep\(/);
@@ -99,15 +99,15 @@ test('Installer distinguishes durable preparation from the OS commit boundary on
  assert.match(source, /if \(!keep\) cancel\(\)/);
 });
 test('Installer failure callback retains cleanup evidence instead of crashing the Browser', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/AndroidUpdateInstaller.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/AndroidUpdateInstaller.kt');
  assert.match(source, /val cleaned = runCatching \{ installer\.cancel\(\) \}\.isSuccess/);
  assert.match(source, /putInt\("status", status\)\.remove\("confirmation"\)/);
  assert.match(source, /putString\("statusMessage", intent\.getStringExtra\(PackageInstaller\.EXTRA_STATUS_MESSAGE\)\)/);
 });
 test('Every Android uses standalone sessions and explicit per-product actions', () => {
- const source = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/AndroidUpdateInstaller.kt');
+ const source = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/AndroidUpdateInstaller.kt');
  assert.doesNotMatch(source, /setMultiPackage\(|addChildSessionId\(/);
- const ui = read('browser/src/main/java/com/everyonesoftware/storage/browser/updates/UpdateSettings.kt');
+ const ui = read('browser/src/main/java/com/everyonesoftware/clover/browser/updates/UpdateSettings.kt');
  assert.match(ui, /Install Service update/);
  assert.match(ui, /Install Browser update/);
 });

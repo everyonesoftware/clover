@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net10.0</TargetFramework><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><InvariantGlobalization>true</InvariantGlobalization><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Compile Include="Program.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Clover.Service/TrayWin32.cs" Link="TrayWin32.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Clover.Client/WindowsStartup.cs" Link="WindowsStartup.cs" /></ItemGroup>
+  <ItemGroup><Compile Include="../Clover.Service/TrayController.cs" Link="TrayController.cs" /><Compile Include="../Clover.Service/TrayPolicy.cs" Link="TrayPolicy.cs" /></ItemGroup>
+</Project>

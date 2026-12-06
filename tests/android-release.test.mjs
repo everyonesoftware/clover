@@ -3,7 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 
 const root = resolve(import.meta.dirname, '..');
@@ -37,51 +37,40 @@ adb() {
   }
 });
 
-test('portable Android native helper builds only two pinned Android targets', () => {
-  assert.ok(existsSync(join(root, 'scripts/build-android-native.sh')), 'Android-only native helper is implemented');
-  const fixture = mkdtempSync(join(scratch, 'storage-native-helper-test-'));
-  try {
-    const bin = join(fixture, 'bin');
-    const ndk = join(fixture, 'sdk/ndk/29.0.14206865');
-    const ndkBin = join(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin');
-    mkdirSync(bin, { recursive: true }); mkdirSync(ndkBin, { recursive: true });
-    writeFileSync(join(ndk, 'source.properties'), 'Pkg.Revision = 29.0.14206865\n');
-    for (const tool of ['aarch64-linux-android26-clang', 'x86_64-linux-android26-clang', 'llvm-ar']) writeFileSync(join(ndkBin, tool), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
-    writeFileSync(join(bin, 'cargo'), '#!/bin/bash\nprintf "%s\\n" "$*" >> "$HELPER_TEST_LOG"\ntarget="${@: -1}"\nmkdir -p "$CARGO_TARGET_DIR/$target/release"\nprintf "test-only native fixture" > "$CARGO_TARGET_DIR/$target/release/libstorage_core.so"\n', { mode: 0o755 });
-    const result = spawnSync('bash', [join(root, 'scripts/build-android-native.sh')], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ANDROID_NDK_HOME: '', ANDROID_HOME: join(fixture, 'sdk'), CARGO_TARGET_DIR: join(fixture, 'cargo'), STORAGE_ANDROID_NATIVE_OUTPUT: join(fixture, 'out'), HELPER_TEST_LOG: join(fixture, 'calls'), LLVM_MINGW_HOME: '' } });
-    assert.equal(result.status, 0, result.stderr);
-    const commands = readFileSync(join(fixture, 'calls'), 'utf8').trim().split('\n');
-    assert.deepEqual(commands, ['build --locked -p storage-core --release --target aarch64-linux-android', 'build --locked -p storage-core --release --target x86_64-linux-android']);
-    for (const abi of ['arm64-v8a', 'x86_64']) assert.equal(readFileSync(join(fixture, 'out', abi, 'libstorage_core.so'), 'utf8'), 'test-only native fixture');
-    writeFileSync(join(ndk, 'source.properties'), 'Pkg.Revision = 29x0x14206865\n');
-    const wrongNdk = spawnSync('bash', [join(root, 'scripts/build-android-native.sh')], { encoding: 'utf8', env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, ANDROID_NDK_HOME: ndk, CARGO_TARGET_DIR: join(fixture, 'cargo'), STORAGE_ANDROID_NATIVE_OUTPUT: join(fixture, 'out'), HELPER_TEST_LOG: join(fixture, 'calls') } });
-    assert.notEqual(wrongNdk.status, 0, 'NDK version must match literally, not as an unescaped regex');
-    assert.match(wrongNdk.stderr, /NDK 29\.0\.14206865 required/);
-  } finally { rmSync(fixture, { recursive: true, force: true }); }
+test('Android builds only descriptor JNI and separates the production schema from test vectors', () => {
+  const service = readFileSync(join(root, 'apps/android/service/build.gradle.kts'), 'utf8');
+  assert.doesNotMatch(service, /allowMissingNative|clover_core|generated\/nativeLibs|artifacts\/native/);
+  assert.match(service, /x86_64-linux-android26/);
+  assert.match(service, /aarch64-linux-android26/);
+  assert.match(service, /descriptor_io\.c/);
+  assert.match(service, /variant\.sources\.assets\?\.addGeneratedSourceDirectory\(prepareRepositorySchema,/);
+  assert.match(service, /androidTest\.sources\.assets\?\.addGeneratedSourceDirectory\(prepareRepositoryVectors,/);
+  assert.match(service, /val prepareRepositorySchema[^\n]*\n[^\n]*repository-schema\.sql/);
+  assert.match(service, /val prepareRepositoryVectors[^\n]*\n[^\n]*repository-vectors\.json/);
 });
 
-test('Gradle release without credentials fails closed before execution', { skip: process.env.STORAGE_ANDROID_GRADLE_TESTS !== '1' }, () => {
+test('Gradle release without credentials fails closed before execution', { skip: process.env.CLOVER_ANDROID_GRADLE_TESTS !== '1' }, () => {
   const env = { ...process.env };
-  for (const key of ['STORAGE_KEYSTORE_PATH', 'STORAGE_KEYSTORE_PASSWORD', 'STORAGE_KEY_ALIAS', 'STORAGE_KEY_PASSWORD']) delete env[key];
-  const result = spawnSync('bash', ['gradlew', ':service:assembleRelease', ':browser:assembleRelease', '-PstorageCommitCount=7', '--dry-run', '--offline', '--console=plain', '--max-workers=2'], { cwd: join(root, 'apps/android'), env, encoding: 'utf8', timeout: 180000 });
+  for (const key of ['CLOVER_KEYSTORE_PATH', 'CLOVER_KEYSTORE_PASSWORD', 'CLOVER_KEY_ALIAS', 'CLOVER_KEY_PASSWORD']) delete env[key];
+  const result = spawnSync('bash', ['gradlew', ':service:assembleRelease', ':browser:assembleRelease', '-PcloverCommitCount=7', '--dry-run', '--offline', '--console=plain', '--max-workers=2'], { cwd: join(root, 'apps/android'), env, encoding: 'utf8', timeout: 180000 });
   assert.notEqual(result.status, 0, result.stdout);
-  assert.match(result.stdout + result.stderr, /release signing requires all four STORAGE_KEYSTORE/);
+  assert.match(result.stdout + result.stderr, /release signing requires all four CLOVER_KEYSTORE/);
 });
 
-test('Gradle rejects partial signing, missing keystore, absent count and invalid counts', { skip: process.env.STORAGE_ANDROID_GRADLE_TESTS !== '1' }, () => {
-  const fixture = mkdtempSync(join(scratch, 'storage-gradle-config-test-'));
+test('Gradle rejects partial signing, missing keystore, absent count and invalid counts', { skip: process.env.CLOVER_ANDROID_GRADLE_TESTS !== '1' }, () => {
+  const fixture = mkdtempSync(join(scratch, 'clover-gradle-config-test-'));
   try {
     const key = join(fixture, 'not-a-key-configuration-fixture');
     writeFileSync(key, 'Configuration-only fixture; dry-run never signs');
     const base = { ...process.env };
-    for (const name of ['STORAGE_KEYSTORE_PATH', 'STORAGE_KEYSTORE_PASSWORD', 'STORAGE_KEY_ALIAS', 'STORAGE_KEY_PASSWORD']) delete base[name];
-    const complete = { STORAGE_KEYSTORE_PATH: key, STORAGE_KEYSTORE_PASSWORD: 'not-a-secret-test', STORAGE_KEY_ALIAS: 'not-a-key-test', STORAGE_KEY_PASSWORD: 'not-a-secret-test' };
+    for (const name of ['CLOVER_KEYSTORE_PATH', 'CLOVER_KEYSTORE_PASSWORD', 'CLOVER_KEY_ALIAS', 'CLOVER_KEY_PASSWORD']) delete base[name];
+    const complete = { CLOVER_KEYSTORE_PATH: key, CLOVER_KEYSTORE_PASSWORD: 'not-a-secret-test', CLOVER_KEY_ALIAS: 'not-a-key-test', CLOVER_KEY_PASSWORD: 'not-a-secret-test' };
     const cases = [
-      { vars: { STORAGE_KEY_ALIAS: 'partial-test' }, args: ['-PstorageCommitCount=7'], expected: /release signing requires all four/ },
-      { vars: { ...complete, STORAGE_KEYSTORE_PATH: join(fixture, 'absent') }, args: ['-PstorageCommitCount=7'], expected: /keystore file does not exist/ },
-      { vars: complete, args: [], expected: /release requires explicit -PstorageCommitCount/ },
-      ...['0', '-1', '01', '65535', '999999999999999', 'seven'].map(value => ({ vars: complete, args: [`-PstorageCommitCount=${value}`], expected: /storageCommitCount must be an integer in 1\.\.65534/ })),
-      { vars: complete, args: ['-PstorageCommitCount=7', '-PallowMissingNative=true'], expected: /release cannot use allowMissingNative/ },
+      { vars: { CLOVER_KEY_ALIAS: 'partial-test' }, args: ['-PcloverCommitCount=7'], expected: /release signing requires all four/ },
+      { vars: { ...complete, CLOVER_KEYSTORE_PATH: join(fixture, 'absent') }, args: ['-PcloverCommitCount=7'], expected: /keystore file does not exist/ },
+      { vars: complete, args: [], expected: /release requires explicit -PcloverCommitCount/ },
+      ...['0', '-1', '01', '65535', '999999999999999', 'seven'].map(value => ({ vars: complete, args: [`-PcloverCommitCount=${value}`], expected: /cloverCommitCount must be an integer in 1\.\.65534/ })),
+      { vars: complete, args: ['-PcloverCommitCount=7', '-PallowMissingNative=true'], expected: /release cannot use allowMissingNative/ },
     ];
     for (const scenario of cases) {
       const result = spawnSync('bash', ['gradlew', ':service:assembleRelease', ':browser:assembleRelease', ...scenario.args, '--dry-run', '--offline', '--console=plain', '--max-workers=2'], { cwd: join(root, 'apps/android'), env: { ...base, ...scenario.vars }, encoding: 'utf8', timeout: 180000 });
@@ -93,7 +82,7 @@ test('Gradle rejects partial signing, missing keystore, absent count and invalid
 
 test('Android packager requires pinned build-tools 36.0.0 despite newer installed tools', async () => {
   const { packageAndroid } = await import('../scripts/package-android.mjs');
-  const fixture = mkdtempSync(join(scratch, 'storage-android-sdk-test-'));
+  const fixture = mkdtempSync(join(scratch, 'clover-android-sdk-test-'));
   const oldHome = process.env.ANDROID_HOME;
   const oldRoot = process.env.ANDROID_SDK_ROOT;
   try {
@@ -136,7 +125,7 @@ test('Android packager requires pinned build-tools 36.0.0 despite newer installe
 test('Android packager verifies both release identities before copying exact names', async () => {
   assert.ok(existsSync(join(root, 'scripts/package-android.mjs')), 'Android release packager is implemented');
   const { packageAndroid } = await import('../scripts/package-android.mjs');
-  const fixture = mkdtempSync(join(scratch, 'storage-android-release-test-'));
+  const fixture = mkdtempSync(join(scratch, 'clover-android-release-test-'));
   try {
     for (const app of ['service', 'browser']) {
       const path = join(fixture, `apps/android/${app}/build/outputs/apk/release`);
@@ -146,20 +135,20 @@ test('Android packager verifies both release identities before copying exact nam
     const commands = [];
     const run = (tool, args) => {
       commands.push([tool, ...args]);
-      const app = args.at(-1).includes('/service/') ? 'service' : 'browser';
-      if (tool === 'signer') return `Signer #1 certificate DN: CN=Storage release test\nSigner #1 certificate SHA-256 digest: ${'a'.repeat(64)}\n`;
-      if (args[0] === 'files') return app === 'service' ? ['/lib/arm64-v8a/libstorage_core.so', '/lib/x86_64/libstorage_core.so', '/lib/arm64-v8a/libstorage_descriptor_io.so', '/lib/x86_64/libstorage_descriptor_io.so'].join('\n') : '/classes.dex\n/lib/arm64-v8a/libandroidx.graphics.path.so';
-      return { 'application-id': `com.everyonesoftware.storage.${app}`, 'version-name': '0.1.7', 'version-code': '7' }[args[1]];
+      const app = basename(args.at(-1)).startsWith('service-') ? 'service' : 'browser';
+      if (tool === 'signer') return `Signer #1 certificate DN: CN=Clover release test\nSigner #1 certificate SHA-256 digest: ${'a'.repeat(64)}\n`;
+      if (args[0] === 'files') return app === 'service' ? ['/lib/arm64-v8a/libclover_descriptor_io.so', '/lib/x86_64/libclover_descriptor_io.so'].join('\n') : '/classes.dex\n/lib/arm64-v8a/libandroidx.graphics.path.so';
+      return { 'application-id': `com.everyonesoftware.clover.${app}`, 'version-name': '0.1.7', 'version-code': '7' }[args[1]];
     };
     const directory = join(fixture, 'dist');
     const files = await packageAndroid({ root: fixture, version: '0.1.7', directory, run, tools: { apksigner: 'signer', apkanalyzer: 'analyzer' } });
-    assert.deepEqual(files.map(p => p.split('/').at(-1)).sort(), ['Storage-Browser-0.1.7.apk', 'Storage-Service-0.1.7.apk']);
+    assert.deepEqual(files.map(p => basename(p)).sort(), ['Clover-Browser-0.1.7.apk', 'Clover-Service-0.1.7.apk']);
     assert.match(readFileSync(files[0], 'utf8'), /unit-test fixture/);
     assert.ok(commands.some(c => c[0] === 'signer' && c.includes('--print-certs')));
     const negatives = [
-      ['mismatched-signers', (tool, args, text) => tool === 'signer' && args.at(-1).includes('/browser/') ? text.replace('a'.repeat(64), 'b'.repeat(64)) : text, /signers differ/],
-      ['debug-signer', (tool, args, text) => tool === 'signer' ? text.replace('CN=Storage release test', 'CN=Android Debug') : text, /non-debug release signer/],
-      ['debug-signer-case-spacing', (tool, args, text) => tool === 'signer' ? text.replace('CN=Storage release test', 'CN = android debug, O=Android') : text, /non-debug release signer/],
+      ['mismatched-signers', (tool, args, text) => tool === 'signer' && basename(args.at(-1)) === 'browser-release.apk' ? text.replace('a'.repeat(64), 'b'.repeat(64)) : text, /signers differ/],
+      ['debug-signer', (tool, args, text) => tool === 'signer' ? text.replace('CN=Clover release test', 'CN=Android Debug') : text, /non-debug release signer/],
+      ['debug-signer-case-spacing', (tool, args, text) => tool === 'signer' ? text.replace('CN=Clover release test', 'CN = android debug, O=Android') : text, /non-debug release signer/],
       ['missing-signer', (tool, args, text) => tool === 'signer' ? 'Verifies\nNumber of signers: 0\n' : text, /non-debug release signer/],
       ['multiple-signers', (tool, args, text) => tool === 'signer' ? text + text.replaceAll('#1', '#2').replaceAll('a'.repeat(64), 'b'.repeat(64)) : text, /non-debug release signer/],
       ['malformed-digest', (tool, args, text) => tool === 'signer' ? text.replace('a'.repeat(64), 'a'.repeat(63)) : text, /non-debug release signer/],
@@ -169,8 +158,12 @@ test('Android packager verifies both release identities before copying exact nam
       ['inconsistent-signer-count', (tool, args, text) => tool === 'signer' ? 'Number of signers: 2\n' + text : text, /non-debug release signer/],
       ['wrong-version', (tool, args, text) => args[1] === 'version-name' ? '0.1.8' : text, /wrong APK release version/],
       ['wrong-package', (tool, args, text) => args[1] === 'application-id' ? 'unrelated.application' : text, /wrong application ID/],
-      ['missing-native', (tool, args, text) => args[0] === 'files' && args.at(-1).includes('/service/') ? text.split('\n').slice(1).join('\n') : text, /native ABI inventory/],
-      ['browser-native-leak', (tool, args, text) => args[0] === 'files' && args.at(-1).includes('/browser/') ? text + '\n/lib/arm64-v8a/libstorage_core.so' : text, /native ABI inventory/],
+      ['missing-native', (tool, args, text) => args[0] === 'files' && basename(args.at(-1)) === 'service-release.apk' ? text.split('\n').slice(1).join('\n') : text, /native ABI inventory/],
+      ...['service', 'browser'].map(app => [`${app}-obsolete-core`, (tool, args, text) => args[0] === 'files' && basename(args.at(-1)) === `${app}-release.apk` ? text + '\n/lib/arm64-v8a/libclover_core.so' : text, /native ABI inventory/]),
+      ...['service', 'browser'].flatMap(app => ['core', 'descriptor_io'].map(library => [
+        `${app}-historical-${library}`, (tool, args, text) => args[0] === 'files' && basename(args.at(-1)) === `${app}-release.apk` ? text + `\n/lib/arm64-v8a/libstorage_${library}.so` : text, /native ABI inventory/,
+      ])),
+      ['browser-native-leak', (tool, args, text) => args[0] === 'files' && basename(args.at(-1)) === 'browser-release.apk' ? text + '\n/lib/arm64-v8a/libclover_descriptor_io.so' : text, /native ABI inventory/],
     ];
     for (const [name, alter, expected] of negatives) {
       const rejectedDirectory = join(fixture, name);

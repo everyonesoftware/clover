@@ -2,10 +2,10 @@
 
 These are the user's original success criteria. A check requires runtime evidence, not just source code or a successful compile. Keep this list separate from progress on the initial local vertical slice.
 
-- [ ] 1. Run the Windows Storage Service on Windows.
-- [ ] 2. Run the Android Storage Service on Android.
+- [ ] 1. Run the Windows Clover Service on Windows.
+- [ ] 2. Run the Android Clover Service on Android.
 - [ ] 3. Pair devices through the graphical interface.
-- [ ] 4. Open native Storage Browser on both devices.
+- [ ] 4. Open native Clover Browser on both devices.
 - [ ] 5. Drag a file into Windows Browser.
 - [ ] 6. Observe it become an Item.
 - [ ] 7. Inspect automatically populated Attributes.

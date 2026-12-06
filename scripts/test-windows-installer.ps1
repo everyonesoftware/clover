@@ -9,12 +9,12 @@ $started=[DateTime]::UtcNow
 $evidence = [IO.Path]::GetFullPath($EvidenceDirectory)
 if ((Test-Path -LiteralPath $evidence) -and @(Get-ChildItem -LiteralPath $evidence -Force).Count) { throw 'EvidenceDirectory must be new/empty' }
 $null = New-Item -ItemType Directory -Path $evidence -Force
-$installRoot = Join-Path ([IO.Path]::GetTempPath()) ('StorageWindows-smoke-' + [guid]::NewGuid().ToString('N'))
-$profile = Join-Path $env:LOCALAPPDATA 'Everyonesoftware/Storage'
-$registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\StorageWindows'
-$serviceExe = Join-Path $installRoot 'current/Storage.Service.exe'
+$installRoot = Join-Path ([IO.Path]::GetTempPath()) ('CloverWindows-smoke-' + [guid]::NewGuid().ToString('N'))
+$profile = Join-Path $env:LOCALAPPDATA 'Everyonesoftware/Clover'
+$registry = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CloverWindows'
+$serviceExe = Join-Path $installRoot 'current/Clover.Service.exe'
 $startupKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
-$startupValue = 'Everyonesoftware.Storage.Service'
+$startupValue = 'Everyonesoftware.Clover.Service'
 $startupCommand = '"' + [IO.Path]::GetFullPath($serviceExe) + '"'
 $mutated = $false
 $summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
@@ -40,14 +40,14 @@ function Invoke-Bounded([string]$Executable, [string[]]$Arguments, [string]$Labe
 function Get-OwnedProcesses {
     Get-CimInstance Win32_Process | Where-Object { $_.ExecutablePath -and $_.ExecutablePath.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase) }
 }
-function Get-StorageLinks {
+function Get-CloverLinks {
     $shell=New-Object -ComObject WScript.Shell
     try {
         foreach ($directory in @([Environment]::GetFolderPath('StartMenu'),[Environment]::GetFolderPath('DesktopDirectory'))) {
             foreach ($file in Get-ChildItem -LiteralPath $directory -Filter '*.lnk' -Recurse -File) {
                 $shortcut=$shell.CreateShortcut($file.FullName)
                 try {
-                    if ($file.BaseName -in @('Storage','StorageWindows') -or $shortcut.TargetPath.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
+                    if ($file.BaseName -in @('Clover','CloverWindows') -or $shortcut.TargetPath.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)) {
                         [pscustomobject]@{ path=$file.FullName; target=$shortcut.TargetPath }
                     }
                 } finally { $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($shortcut) }
@@ -56,7 +56,7 @@ function Get-StorageLinks {
     } finally { $null=[Runtime.InteropServices.Marshal]::FinalReleaseComObject($shell) }
 }
 function Get-RemainingInstallation {
-    [pscustomobject]@{ files=@(if(Test-Path -LiteralPath $installRoot){Get-ChildItem -LiteralPath $installRoot -Recurse -File -Force | Select-Object -ExpandProperty FullName}); registryPresent=(Test-Path -LiteralPath $registry); shortcuts=@(Get-StorageLinks); processes=@(Get-OwnedProcesses | Select-Object ProcessId,ExecutablePath) }
+    [pscustomobject]@{ files=@(if(Test-Path -LiteralPath $installRoot){Get-ChildItem -LiteralPath $installRoot -Recurse -File -Force | Select-Object -ExpandProperty FullName}); registryPresent=(Test-Path -LiteralPath $registry); shortcuts=@(Get-CloverLinks); processes=@(Get-OwnedProcesses | Select-Object ProcessId,ExecutablePath) }
 }
 function Get-Elements([int]$ProcessId, [string]$Title) {
     $condition=[Windows.Automation.AndCondition]::new(
@@ -68,7 +68,7 @@ function Get-ConsentBrowserText($Dialog) {
     $Dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
 }
 function Get-ConsentWindowFacts($Window) {
-    [StorageSmoke.Native]::ReadConsentWindow([IntPtr]::new($Window.Current.NativeWindowHandle))
+    [CloverSmoke.Native]::ReadConsentWindow([IntPtr]::new($Window.Current.NativeWindowHandle))
 }
 function Get-ConsentElementEvidence($Element) {
     $current=$Element.Current
@@ -81,7 +81,7 @@ function Get-ConsentElementEvidence($Element) {
 function Assert-OwnedConsentTarget($Dialog, $Yes, $No, [int]$ServiceProcessId) {
     $owned=@(Get-OwnedProcesses | Where-Object { $_.ProcessId -eq $ServiceProcessId -and $_.ExecutablePath -ieq $serviceExe })
     if ($owned.Count -ne 1) { throw 'Consent service PID/path no longer belongs to this installation' }
-    $title='Storage Service — Browser approval'
+    $title='Clover Service — Browser approval'
     if ($Dialog.Current.ProcessId -ne $ServiceProcessId -or $Dialog.Current.Name -cne $title) { throw 'Unexpected consent dialog owner/title' }
     if (-not @(Get-ConsentBrowserText $Dialog | Where-Object { $_.Contains($appExe) }).Count) { throw 'Service consent is not for this exact installed Browser' }
     $dialogWindow=Get-ConsentWindowFacts $Dialog
@@ -97,19 +97,19 @@ function Assert-OwnedConsentTarget($Dialog, $Yes, $No, [int]$ServiceProcessId) {
 }
 function Get-LegacyConsentPattern($Button) {
     # LegacyIAccessible is a native UIA pattern, not a managed InvokePattern.
-    [StorageSmoke.LegacyAction]::FromHandle([IntPtr]::new($Button.Current.NativeWindowHandle))
+    [CloverSmoke.LegacyAction]::FromHandle([IntPtr]::new($Button.Current.NativeWindowHandle))
 }
 function Invoke-NativeConsentButton($Dialog, $Yes, $No, [int]$ServiceProcessId) {
     Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
     $dialogHandle=[IntPtr]::new($Dialog.Current.NativeWindowHandle)
     $buttonHandle=[IntPtr]::new($Yes.Current.NativeWindowHandle)
-    if (-not [StorageSmoke.Native]::Responsive($dialogHandle)) { throw 'Consent dialog is hung' }
+    if (-not [CloverSmoke.Native]::Responsive($dialogHandle)) { throw 'Consent dialog is hung' }
     # BM_CLICK requires an active dialog. Foregrounding is not an activation retry.
     # https://learn.microsoft.com/windows/win32/controls/bm-click
-    $null=[StorageSmoke.Native]::SetForegroundWindow($dialogHandle)
-    if ([StorageSmoke.Native]::GetForegroundWindow() -ne $dialogHandle) { throw 'Cannot foreground the owned consent dialog' }
+    $null=[CloverSmoke.Native]::SetForegroundWindow($dialogHandle)
+    if ([CloverSmoke.Native]::GetForegroundWindow() -ne $dialogHandle) { throw 'Cannot foreground the owned consent dialog' }
     Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-    [StorageSmoke.Native]::ClickConsentButton($dialogHandle,$buttonHandle)
+    [CloverSmoke.Native]::ClickConsentButton($dialogHandle,$buttonHandle)
 }
 function Invoke-OwnedConsentButton($Dialog, $Yes, $No, [int]$ServiceProcessId) {
     Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
@@ -137,7 +137,7 @@ function Invoke-OwnedConsentButton($Dialog, $Yes, $No, [int]$ServiceProcessId) {
 }
 function Approve-OwnedService {
     foreach ($owned in @(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -ieq $serviceExe })) {
-        foreach ($dialog in @(Get-Elements ([int]$owned.ProcessId) 'Storage Service — Browser approval')) {
+        foreach ($dialog in @(Get-Elements ([int]$owned.ProcessId) 'Clover Service — Browser approval')) {
             $yesControls=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'6')))
             $noControls=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'7')))
             if ($yesControls.Count -ne 1 -or $noControls.Count -ne 1) { throw 'Expected unique service-owned Yes/No consent controls' }
@@ -149,7 +149,7 @@ function Approve-OwnedService {
             $action=Invoke-OwnedConsentButton $dialog $yes $no ([int]$owned.ProcessId)
             Write-Evidence @{ action=$action; servicePid=$owned.ProcessId; dialogHwnd=$dialogHandle } 'consent-action.json'
             $consentDeadline=[DateTime]::UtcNow.AddSeconds(5)
-            while (@(Get-Elements ([int]$owned.ProcessId) 'Storage Service — Browser approval').Count) {
+            while (@(Get-Elements ([int]$owned.ProcessId) 'Clover Service — Browser approval').Count) {
                 if ([DateTime]::UtcNow -ge $consentDeadline) { throw 'Consent dialog did not close after real button activation' }
                 Start-Sleep -Milliseconds 100
             }
@@ -159,12 +159,12 @@ function Approve-OwnedService {
 }
 function Save-WindowScreenshot($Window) {
     $handle=[IntPtr]::new($Window.Current.NativeWindowHandle)
-    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Clover window is hung' }
-    $null=[StorageSmoke.Native]::SetForegroundWindow($handle)
+    if (-not [CloverSmoke.Native]::Responsive($handle)) { throw 'Clover window is hung' }
+    $null=[CloverSmoke.Native]::SetForegroundWindow($handle)
     Start-Sleep -Milliseconds 750
-    if ([StorageSmoke.Native]::GetForegroundWindow() -ne $handle) { throw 'Cannot foreground Clover for screenshot' }
-    $rect=[StorageSmoke.Native+RECT]::new()
-    if ([StorageSmoke.Native]::DwmGetWindowAttribute($handle,9,[ref]$rect,[Runtime.InteropServices.Marshal]::SizeOf($rect)) -ne 0) { throw 'DWM frame unavailable' }
+    if ([CloverSmoke.Native]::GetForegroundWindow() -ne $handle) { throw 'Cannot foreground Clover for screenshot' }
+    $rect=[CloverSmoke.Native+RECT]::new()
+    if ([CloverSmoke.Native]::DwmGetWindowAttribute($handle,9,[ref]$rect,[Runtime.InteropServices.Marshal]::SizeOf($rect)) -ne 0) { throw 'DWM frame unavailable' }
     $bounds=[Windows.Forms.SystemInformation]::VirtualScreen
     $width=$rect.Right-$rect.Left; $height=$rect.Bottom-$rect.Top
     if ($width -lt 100 -or $height -lt 100 -or $rect.Left -lt $bounds.Left -or $rect.Top -lt $bounds.Top -or $rect.Right -gt $bounds.Right -or $rect.Bottom -gt $bounds.Bottom) { throw 'Invalid/offscreen Clover bounds' }
@@ -177,12 +177,12 @@ function Save-WindowScreenshot($Window) {
         if ($colors.Count -lt 8) { throw 'Blank screenshot' }
         Write-Evidence @{ width=$width; height=$height; sampledColors=$colors.Count; sha256=(Get-FileHash (Join-Path $evidence 'window.png')).Hash } 'screenshot.json'
     } finally { $graphics.Dispose(); $image.Dispose() }
-    if (-not [StorageSmoke.Native]::Responsive($handle)) { throw 'Clover became unresponsive' }
+    if (-not [CloverSmoke.Native]::Responsive($handle)) { throw 'Clover became unresponsive' }
 }
 try {
     if (-not [Environment]::UserInteractive -or (Get-Process -Id $PID).SessionId -eq 0) { throw 'Unlocked interactive desktop required, not assumed on CI' }
-    if ($null -ne (Get-StartupRegistration)) { throw 'Existing Storage startup registration: refusing to modify it' }
-    if ((Test-Path -LiteralPath $profile) -or (Test-Path -LiteralPath $registry) -or (Test-Path (Join-Path $env:LOCALAPPDATA 'StorageWindows')) -or @(Get-StorageLinks).Count -or @(Get-Process -Name Storage.Browser,Storage.Service -ErrorAction SilentlyContinue).Count) { throw 'Existing Storage installation/profile/process: refusing to alter personal repositories or other tasks' }
+    if ($null -ne (Get-StartupRegistration)) { throw 'Existing Clover startup registration: refusing to modify it' }
+    if ((Test-Path -LiteralPath $profile) -or (Test-Path -LiteralPath $registry) -or (Test-Path (Join-Path $env:LOCALAPPDATA 'CloverWindows')) -or @(Get-CloverLinks).Count -or @(Get-Process -Name Clover.Browser,Clover.Service -ErrorAction SilentlyContinue).Count) { throw 'Existing Clover installation/profile/process: refusing to alter personal repositories or other tasks' }
     $installer=(Resolve-Path -LiteralPath $InstallerPath).Path
     Add-Type -AssemblyName System.Windows.Forms,System.Drawing
     # PowerShell ships the UIA assemblies matching its own modern .NET runtime.
@@ -196,7 +196,7 @@ try {
     Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
-namespace StorageSmoke {
+namespace CloverSmoke {
  // Native UIA COM prefixes in Windows SDK UIAutomationClient.h vtable order.
  // Only ElementFromHandle, GetCurrentPattern and DoDefaultAction are called.
  // https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationlegacyiaccessiblepattern
@@ -306,20 +306,20 @@ namespace StorageSmoke {
  }
 }
 '@
-    $null=[StorageSmoke.Native]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
-    $desktop=[StorageSmoke.Native]::OpenInputDesktop(0,$false,0x0100)
+    $null=[CloverSmoke.Native]::SetThreadDpiAwarenessContext([IntPtr]::new(-4))
+    $desktop=[CloverSmoke.Native]::OpenInputDesktop(0,$false,0x0100)
     if ($desktop -eq [IntPtr]::Zero) { throw 'No accessible input desktop' }
-    try { if(-not [StorageSmoke.Native]::SwitchDesktop($desktop)){throw 'Locked desktop'} } finally { $null=[StorageSmoke.Native]::CloseDesktop($desktop) }
+    try { if(-not [CloverSmoke.Native]::SwitchDesktop($desktop)){throw 'Locked desktop'} } finally { $null=[CloverSmoke.Native]::CloseDesktop($desktop) }
     $mutated=$true
     Invoke-Bounded $installer @('--silent','--installto',$installRoot,'--log',(Join-Path $evidence 'install.log')) 'install' 45
     if ($null -ne (Get-StartupRegistration)) { throw 'Installation enabled startup without user opt-in' }
-    foreach ($relative in @('Update.exe','current/Storage.Service.exe','current/Assets/Clover.ico','current/Assets/Clover.png','current/storage_core.dll','current/resources.pri','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Velopack.dll')) {
+    foreach ($relative in @('Update.exe','current/Clover.Service.exe','current/Assets/Clover.ico','current/Assets/Clover.png','current/Microsoft.Data.Sqlite.dll','current/e_sqlite3.dll','current/resources.pri','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Velopack.dll')) {
         if ((Get-Item -LiteralPath (Join-Path $installRoot $relative)).Length -le 0) { throw "Empty installed payload: $relative" }
     }
     $registration=Get-ItemProperty -LiteralPath $registry
-    if (@(Get-ChildItem -LiteralPath (Join-Path $installRoot 'current') -Recurse -File -Filter 'Storage.Browser.*').Count) { throw 'Unexpected installed Browser payload' }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $installRoot 'current') -Recurse -File -Filter 'Clover.Browser.*').Count) { throw 'Unexpected installed Browser payload' }
     if ($registration.InstallLocation.TrimEnd('\') -ine $installRoot.TrimEnd('\')) { throw 'Registration points at a different installation' }
-    $links=@(Get-StorageLinks)
+    $links=@(Get-CloverLinks)
     if (-not @($links | Where-Object {$_.target.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)}).Count) { throw 'No task-install shortcut' }
     Write-Evidence $links 'shortcuts.json'; $summary.installVerified=$true
     $service=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'service-stdout.txt') -RedirectStandardError (Join-Path $evidence 'service-stderr.txt')
@@ -341,9 +341,9 @@ namespace StorageSmoke {
         }
         if($window){break}
         if (-not $posted) {
-            $receiver=[StorageSmoke.Native]::FindWindow('Storage.Service.TrayHost','Clover')
-            if ($receiver -ne [IntPtr]::Zero -and ([StorageSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id) {
-                $posted=[StorageSmoke.Native]::PostMessage($receiver,0x8001,$anchor,$selection)
+            $receiver=[CloverSmoke.Native]::FindWindow('Clover.Service.TrayHost','Clover')
+            if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id) {
+                $posted=[CloverSmoke.Native]::PostMessage($receiver,0x8001,$anchor,$selection)
             }
         }
         Start-Sleep -Milliseconds 250
