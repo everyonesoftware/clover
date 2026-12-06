@@ -196,6 +196,30 @@ function Approve-OwnedService {
         }
     }
 }
+function Measure-TrayScreenshot($Image) {
+    $width=$Image.Width; $height=$Image.Height
+    $colors=[Collections.Generic.HashSet[int]]::new()
+    $rowColors=@(foreach ($row in 0,1) {
+        $interior=[Collections.Generic.HashSet[int]]::new()
+        # Inspect the middle of each action row, away from the DWM frame and divider.
+        # A 19px grid misses the compact text and glyphs at the hosted runner's DPI.
+        $top=[int][Math]::Floor($height*(1+4*$row)/8)
+        $bottom=[int][Math]::Floor($height*(3+4*$row)/8)
+        $left=[int][Math]::Floor($width/8)
+        $right=[int][Math]::Floor(7*$width/8)
+        for($y=$top;$y -lt $bottom;$y+=3){
+            for($x=$left;$x -lt $right;$x+=3){
+                $color=$Image.GetPixel($x,$y).ToArgb()
+                $null=$interior.Add($color); $null=$colors.Add($color)
+            }
+        }
+        $interior.Count
+    })
+    if ($colors.Count -lt 8 -or $rowColors[0] -lt 2 -or $rowColors[1] -lt 2) {
+        throw "Blank screenshot: $($colors.Count) interior colors; Open/Quit counts: $($rowColors -join '/')"
+    }
+    return $colors.Count
+}
 function Save-WindowScreenshot($Window) {
     $handle=[IntPtr]::new($Window.Current.NativeWindowHandle)
     if (-not [CloverSmoke.Native]::Responsive($handle)) { throw 'Clover window is hung' }
@@ -210,11 +234,9 @@ function Save-WindowScreenshot($Window) {
     $image=[Drawing.Bitmap]::new($width,$height); $graphics=[Drawing.Graphics]::FromImage($image)
     try {
         $graphics.CopyFromScreen($rect.Left,$rect.Top,0,0,$image.Size)
-        $colors=[Collections.Generic.HashSet[int]]::new()
-        for($x=0;$x -lt $width;$x+=19){for($y=0;$y -lt $height;$y+=19){$null=$colors.Add($image.GetPixel($x,$y).ToArgb())}}
         $image.Save((Join-Path $evidence 'window.png'),[Drawing.Imaging.ImageFormat]::Png)
-        if ($colors.Count -lt 8) { throw 'Blank screenshot' }
-        Write-Evidence @{ width=$width; height=$height; sampledColors=$colors.Count; sha256=(Get-FileHash (Join-Path $evidence 'window.png')).Hash } 'screenshot.json'
+        $sampledColors=Measure-TrayScreenshot $image
+        Write-Evidence @{ width=$width; height=$height; sampledColors=$sampledColors; sha256=(Get-FileHash (Join-Path $evidence 'window.png')).Hash } 'screenshot.json'
     } finally { $graphics.Dispose(); $image.Dispose() }
     if (-not [CloverSmoke.Native]::Responsive($handle)) { throw 'Clover became unresponsive' }
 }

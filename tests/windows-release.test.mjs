@@ -275,6 +275,50 @@ test('native gate requires the installed Clover tray, Devices activation and ind
  assert.ok(!source.includes('MUSIC_'));
 });
 
+test('tray screenshot gate detects compact rendered rows and rejects empty interiors', () => {
+ const result=ps(`
+ $ErrorActionPreference='Stop'; Set-StrictMode -Version Latest
+ $tokens=$null; $errors=$null
+ $ast=[Management.Automation.Language.Parser]::ParseFile('./scripts/test-windows-installer.ps1',[ref]$tokens,[ref]$errors)
+ if($errors){throw ($errors -join '\\n')}
+ $function=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Measure-TrayScreenshot'},$true)
+ Invoke-Expression $function.Extent.Text
+ Add-Type @'
+ public sealed class TrayImage {
+  public int Width => 310;
+  public int Height => 108;
+  public enum Mode { Flat, Frame, TopOnly, LowDetail, BothRows }
+  private readonly Mode mode;
+  public TrayImage(Mode mode) { this.mode = mode; }
+  public struct Pixel { public int Color; public int ToArgb() => Color; }
+  public Pixel GetPixel(int x, int y) {
+   int color = 32;
+   if (mode != Mode.Flat) {
+    if (y < 5 || y >= 103 || x < 5 || x >= 305) color = mode == Mode.Frame ? 40 + (x + y) % 12 : 40;
+    else if (y < 55) color = 46;
+    else if (y == 58) color = 63;
+    // Compact antialiased glyphs, deliberately between the old y=19/38 and 76/95 scanlines.
+    if (x >= 23 && x < 115 && ((y >= 25 && y <= 33 && (mode == Mode.BothRows || mode == Mode.TopOnly || mode == Mode.LowDetail)) ||
+                               (y >= 79 && y <= 86 && (mode == Mode.BothRows || mode == Mode.LowDetail)))) {
+     color = mode == Mode.LowDetail ? 80 : 80 + (x / 4 + y / 4) % 16;
+    }
+   }
+   return new Pixel { Color = color };
+  }
+ }
+'@
+ try { $null=Measure-TrayScreenshot ([TrayImage]::new('BothRows')) }
+ catch { Write-Output ('Rendered fixture rejected: '+$_.ToString()); exit 1 }
+ foreach($mode in @('Flat','Frame','TopOnly','LowDetail')) {
+  $rejection=''; try { $null=Measure-TrayScreenshot ([TrayImage]::new($mode)) } catch { $rejection=$_.ToString() }
+  if($rejection -notlike 'Blank screenshot*'){throw ('Expected blank screenshot rejection for '+$mode+' (got: '+$rejection+')')}
+ }
+ Write-Output 'COMPACT_TRAY_SCREENSHOT_PASSED'
+ `);
+ assert.equal(result.status,0,result.stdout+result.stderr);
+ assert.match(result.stdout,/COMPACT_TRAY_SCREENSHOT_PASSED/);
+});
+
 test('native uninstall exercises the hook with the approved service still running', () => {
  const source = read('scripts/test-windows-installer.ps1');
  assert.doesNotMatch(source, /'stop-before-uninstall'/);
