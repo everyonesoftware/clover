@@ -7,7 +7,7 @@ Choose your platform. Each platform keeps its newest verified manifest-backed pu
 
 | Platform | Version | Download | Status |
 | --- | --- | --- | --- |
-| Windows x64 | 0.1.67 | [Installer (.exe)](https://github.com/everyonesoftware/clover/releases/download/v0.1.67/CloverWindows-0.1.67-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.67/CloverWindows-0.1.67-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
+| Windows x64 | 0.1.70 | [Installer (.exe)](https://github.com/everyonesoftware/clover/releases/download/v0.1.70/CloverWindows-0.1.70-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.70/CloverWindows-0.1.70-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
 | Android | 0.1.67 | [Service APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.67/Clover-Service-0.1.67.apk) · [Browser APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.67/Clover-Browser-0.1.67.apk) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.67/Clover-android-SHA256SUMS) | Install Service first, then Browser. Signed with the release key. |
 
 Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.
