@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -62,8 +62,11 @@ if (!override) {
 const command = override ?? 'dotnet';
 const args = override ? overrideArgs : [join(dirname(project), 'bin/Release/net10.0/Clover.Tests.dll')];
 
+// Windows temp directories may use a short name that .NET expands when it
+// returns an absolute blob path. Give both runtimes the same physical root.
+const temp = realpathSync.native(process.env.TMPDIR || tmpdir());
 for (const vector of fixture.cases) {
-  const root = mkdtempSync(join(process.env.TMPDIR || tmpdir(), 'clover-repository-'));
+  const root = mkdtempSync(join(temp, 'clover-repository-'));
   const values = new Map([['root', root]]);
   function expand(value) {
     if (typeof value === 'string' && value.startsWith('$')) {
@@ -80,7 +83,7 @@ for (const vector of fixture.cases) {
   }
   function fixturePath(path) {
     const full = resolve(expand(path)), fromRoot = relative(root, full);
-    assert.ok(fromRoot && !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`), 'fixture file escaped its repository');
+    assert.ok(fromRoot && !isAbsolute(fromRoot) && fromRoot !== '..' && !fromRoot.startsWith(`..${sep}`), `fixture file escaped its repository: ${full} is outside ${root}`);
     return full;
   }
   let engine = runner(command, args, root);
