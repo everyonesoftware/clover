@@ -8,7 +8,7 @@ Choose your platform. Each platform keeps its newest verified manifest-backed pu
 | Platform | Version | Download | Status |
 | --- | --- | --- | --- |
 | Windows x64 | 0.1.59 | [Installer (.exe)](https://github.com/everyonesoftware/clover/releases/download/v0.1.59/StorageWindows-0.1.59-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.59/StorageWindows-0.1.59-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
-| Android | 0.1.59 | [Service APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.59/Storage-Service-0.1.59.apk) · [Browser APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.59/Storage-Browser-0.1.59.apk) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.59/Storage-android-SHA256SUMS) | Install Service first, then Browser. Signed with the release key. |
+| Android | 0.1.61 | [Service APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.61/Clover-Service-0.1.61.apk) · [Browser APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.61/Clover-Browser-0.1.61.apk) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.61/Clover-android-SHA256SUMS) | Install Service first, then Browser. Signed with the release key. |
 
 Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.
 <!-- current-downloads:end -->
