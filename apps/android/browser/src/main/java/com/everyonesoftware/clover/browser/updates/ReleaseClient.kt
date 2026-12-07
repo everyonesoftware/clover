@@ -1,6 +1,8 @@
 package com.everyonesoftware.clover.browser.updates
 
+import net.everyonesoftware.android.apktransfer.VerifiedApkWriter
 import okhttp3.Authenticator
+import okhttp3.Call
 import okhttp3.CookieJar
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
@@ -10,6 +12,10 @@ import okhttp3.Response
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.util.concurrent.CancellationException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
 internal data class ReleaseFile(val name: String, val bytes: Long, val sha256: String)
@@ -21,6 +27,8 @@ internal data class AndroidRelease(val count: Int, val files: List<ReleaseFile>,
 
 /** Public, credential-free transport, isolated from Clover's service and all account state. */
 internal class ReleaseClient(private val testOrigin: HttpUrl? = null, private val afterFetch: () -> Unit = {}) {
+ // Synchronous calls leave OkHttp's dispatcher when headers arrive, before the body is consumed.
+ private val apkCalls = ConcurrentHashMap.newKeySet<Call>()
  private val http = OkHttpClient.Builder().authenticator(Authenticator.NONE).proxyAuthenticator(Authenticator.NONE)
   .cookieJar(CookieJar.NO_COOKIES).followRedirects(false).followSslRedirects(false)
   .connectTimeout(15, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).callTimeout(120, TimeUnit.SECONDS).build()
@@ -126,7 +134,7 @@ internal class ReleaseClient(private val testOrigin: HttpUrl? = null, private va
   return release
  }
 
- fun cancel() { http.dispatcher.cancelAll() }
+ fun cancel() { http.dispatcher.cancelAll(); apkCalls.forEach { it.cancel() } }
  fun latest(serviceCode: Long, browserCode: Long, cancelled: () -> Boolean = { false }): AndroidRelease? {
   val candidates = mutableListOf<JSONObject>()
   var exhausted = false
@@ -159,28 +167,25 @@ internal class ReleaseClient(private val testOrigin: HttpUrl? = null, private va
   return release
  }
  fun download(release: AndroidRelease, file: ReleaseFile, target: File, cancelled: () -> Boolean, progress: (Long, Long) -> Unit) {
-  check(file in release.apks && release.count in 1..65534 && file.bytes in 1..512L * 1024 * 1024)
+  check(file in release.apks && release.count in 1..65534 && file.bytes in 1..VerifiedApkWriter.MAX_APK_BYTES)
   check(file.name in setOf("Clover-Service-${release.version}.apk", "Clover-Browser-${release.version}.apk"))
-  var owned = false
+  val destination = target.absoluteFile.toPath()
+  check(!Files.exists(destination, NOFOLLOW_LINKS))
+  val checkCancelled = { if (cancelled()) throw CancellationException() }
+  var staged: File? = null
   try {
-   check(target.createNewFile()); owned = true
-   fetch(release.url(file.name), false, cancelled) { response ->
+   fetch(release.url(file.name), false, cancelled, trackApkBody = true) { response ->
     val body = requireNotNull(response.body)
     check(body.contentLength() == -1L || body.contentLength() == file.bytes)
-    val digest = java.security.MessageDigest.getInstance("SHA-256")
-    var received = 0L
-    body.byteStream().use { input -> target.outputStream().use { output ->
-     val buffer = ByteArray(32 * 1024); progress(0, file.bytes)
-     while (true) {
-      if (cancelled()) throw java.util.concurrent.CancellationException()
-      val n = input.read(buffer); if (n < 0) break
-      check(received + n <= file.bytes)
-      output.write(buffer, 0, n); digest.update(buffer, 0, n); received += n; progress(received, file.bytes)
-     }
-     check(received == file.bytes && hex(digest.digest()) == file.sha256)
-    } }
+    staged = VerifiedApkWriter.stageFresh(requireNotNull(destination.parent).toFile(), file.bytes, file.sha256,
+     openInput = body::byteStream, checkCancelled = checkCancelled, onProgress = { progress(it, file.bytes) })
    }
-  } catch (e: Exception) { if (owned) target.delete(); throw e }
+   checkCancelled()
+   // Keep Clover's existing restart/readback paths. This cache is copied into OS-owned sessions.
+   Files.move(requireNotNull(staged).toPath(), destination)
+  } finally {
+   staged?.let { it.delete(); it.parentFile?.delete() }
+  }
  }
  private fun text(response: Response, limit: Int, cancelled: () -> Boolean): String {
   val body = requireNotNull(response.body); check(body.contentLength() <= limit)
@@ -195,7 +200,7 @@ internal class ReleaseClient(private val testOrigin: HttpUrl? = null, private va
    output.toString("UTF-8")
   }
  }
- private fun <T> fetch(initial: String, api: Boolean, cancelled: () -> Boolean = { false }, consume: (Response) -> T): T {
+ private fun <T> fetch(initial: String, api: Boolean, cancelled: () -> Boolean = { false }, trackApkBody: Boolean = false, consume: (Response) -> T): T {
   var url = initial.toHttpUrl()
   try {
   repeat(6) { hop ->
@@ -206,11 +211,16 @@ internal class ReleaseClient(private val testOrigin: HttpUrl? = null, private va
    val transport = testOrigin?.newBuilder()?.encodedPath(url.encodedPath)?.encodedQuery(url.encodedQuery)?.build() ?: url
    val request = Request.Builder().url(transport).header("User-Agent", "Clover-Android-Updater").header("Accept-Encoding", "identity").header("Accept", if (api) "application/vnd.github+json" else "application/octet-stream").build()
    val call = http.newCall(request)
-   if (cancelled()) throw java.util.concurrent.CancellationException()
-   call.execute().use { response ->
-    if (response.code in setOf(301, 302, 303, 307, 308)) {
-     check(hop < 5 && !api); url = requireNotNull(url.resolve(requireNotNull(response.header("Location"))))
-    } else { check(response.isSuccessful) { "Public release request failed (${response.code})" }; return consume(response) }
+   if (trackApkBody) apkCalls.add(call)
+   try {
+    if (cancelled()) throw java.util.concurrent.CancellationException()
+    call.execute().use { response ->
+     if (response.code in setOf(301, 302, 303, 307, 308)) {
+      check(hop < 5 && !api); url = requireNotNull(url.resolve(requireNotNull(response.header("Location"))))
+     } else { check(response.isSuccessful) { "Public release request failed (${response.code})" }; return consume(response) }
+    }
+   } finally {
+    if (trackApkBody) apkCalls.remove(call)
    }
   }
   error("Redirect limit")

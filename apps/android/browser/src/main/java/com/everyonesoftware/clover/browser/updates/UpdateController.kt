@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
 
 internal enum class UpdateCheckStatus { Unknown, Checking, Current, Failed }
 
@@ -121,9 +122,11 @@ internal class UpdateController(context: Context, private val client: ReleaseCli
   check(installer.sessionId == -1)
   val release = requireNotNull(mutable.value.release)
   check(UpdatePolicy.plan(android.os.Build.VERSION.SDK_INT, release.count, installer.installed(SERVICE_PACKAGE), installer.installed(BROWSER_PACKAGE)).isNotEmpty()) { "Both products already match this release" }
-  installer.directory.mkdirs()
   // Only this fixed private staging directory is cleared; no Service data is accessible here.
-  installer.directory.listFiles()?.forEach { check(it.delete()) }
+  check(installer.directory.canonicalFile == installer.directory)
+  val directory = Files.createDirectories(installer.directory.toPath())
+  // Process death can leave an incomplete writer reservation. Do not follow symlinks.
+  Files.walk(directory).use { paths -> paths.sorted(Comparator.reverseOrder()).forEach { if (it != directory) Files.delete(it) } }
   val total = release.apks.sumOf { it.bytes }; var completed = 0L
   mutable.update { it.copy(ready = false, received = 0, total = total, message = "Downloading verified product APKs…") }
   for (file in release.apks) {

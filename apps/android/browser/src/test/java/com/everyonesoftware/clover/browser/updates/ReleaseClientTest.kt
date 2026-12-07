@@ -6,6 +6,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
+import java.io.IOException
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import okhttp3.HttpUrl.Companion.toHttpUrl
 
 class ReleaseClientTest {
  private fun inventory(n: Int) = JSONObject().put("schemaVersion", 1).put("platform", "android")
@@ -80,7 +87,7 @@ class ReleaseClientTest {
    }
   }
  }
- @Test fun downloadReportsExactProgressAndRejectsOverrunTruncationCancellation() {
+ @Test fun downloadReportsExactProgressAndRejectsOverrunAndTruncation() {
   val digest = ReleaseClient.hex(java.security.MessageDigest.getInstance("SHA-256").digest("abc".toByteArray()))
   for (body in listOf("abc", "ab", "abcd")) {
    MockWebServer().use { server ->
@@ -90,7 +97,7 @@ class ReleaseClientTest {
     try {
      val action = { ReleaseClient(server.url("/")).download(AndroidRelease(4, listOf(f)), f, file, { false }) { n, total -> values.add(n); assertEquals(3L, total) } }
      if (body == "abc") { action(); assertEquals("abc", file.readText()); assertEquals(0L, values.first()); assertEquals(3L, values.last()) }
-     else { assertThrows(IllegalStateException::class.java, action); assertFalse(file.exists()) }
+     else { assertThrows(IOException::class.java, action); assertEquals(emptyList<String>(), dir.list()!!.toList()) }
     } finally { dir.deleteRecursively() }
    }
   }
@@ -127,11 +134,69 @@ class ReleaseClientTest {
    val file = java.io.File(dir, "update.apk")
    try {
     val f = ReleaseFile("Clover-Service-0.1.4.apk", 3, "b".repeat(64))
-    assertThrows(IllegalStateException::class.java) { ReleaseClient(server.url("/")).download(AndroidRelease(4, listOf(f)), f, file, { false }) { _, _ -> } }
-    assertFalse(file.exists())
+    assertThrows(IOException::class.java) { ReleaseClient(server.url("/")).download(AndroidRelease(4, listOf(f)), f, file, { false }) { _, _ -> } }
+    assertEquals(emptyList<String>(), dir.list()!!.toList())
    } finally { dir.deleteRecursively() }
   }
  }
+ @Test fun verifiedPairFilesAreOnlyVisibleAfterEachDownloadCompletes() {
+  val bodies = mapOf("Clover-Service-0.1.4.apk" to "one", "Clover-Browser-0.1.4.apk" to "two")
+  val files = bodies.map { (name, body) -> ReleaseFile(name, 3, sha256(body)) }
+  val release = AndroidRelease(4, files)
+  val dir = kotlin.io.path.createTempDirectory().toFile()
+  try {
+   MockWebServer().use { server ->
+    val client = ReleaseClient(server.url("/"))
+    for (file in files) {
+     server.enqueue(MockResponse().setBody(bodies.getValue(file.name)))
+     val target = dir.resolve(file.name)
+     client.download(release, file, target, { false }) { _, _ ->
+      assertFalse("Progress does not publish an unverified APK", target.exists())
+     }
+     assertEquals(bodies.getValue(file.name), target.readText())
+    }
+    assertEquals(bodies.keys, dir.list()!!.toSet())
+   }
+  } finally { dir.deleteRecursively() }
+ }
+ @Test fun cancelInterruptsBlockedBodyReadAfterHeaders() {
+  ServerSocket(0, 1, InetAddress.getByName("127.0.0.1")).use { server ->
+   server.soTimeout = 3000
+   val dir = kotlin.io.path.createTempDirectory().toFile()
+   val client = ReleaseClient("http://127.0.0.1:${server.localPort}/".toHttpUrl())
+   val file = ReleaseFile("Clover-Service-0.1.4.apk", 3, sha256("abc"))
+   val responseBodyStarted = CountDownLatch(1)
+   val releaseServer = CountDownLatch(1)
+   val executor = Executors.newFixedThreadPool(2)
+   try {
+    val stalledResponse = executor.submit {
+     server.accept().use { socket ->
+      socket.soTimeout = 3000
+      val request = socket.getInputStream().bufferedReader()
+      while (!request.readLine().isNullOrEmpty()) Unit
+      socket.getOutputStream().apply { write("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\na".toByteArray()); flush() }
+      releaseServer.await()
+     }
+    }
+    val task = executor.submit {
+     assertThrows(IOException::class.java) {
+      client.download(AndroidRelease(4, listOf(file)), file, dir.resolve(file.name), { false }) { _, _ ->
+       responseBodyStarted.countDown()
+      }
+     }
+    }
+    assertTrue(responseBodyStarted.await(3, TimeUnit.SECONDS))
+    client.cancel()
+    task.get(3, TimeUnit.SECONDS)
+    assertEquals(emptyList<String>(), dir.list()!!.toList())
+    releaseServer.countDown()
+    stalledResponse.get(3, TimeUnit.SECONDS)
+   } finally {
+    releaseServer.countDown(); client.cancel(); executor.shutdownNow(); dir.deleteRecursively()
+   }
+  }
+ }
+ private fun sha256(body: String) = ReleaseClient.hex(java.security.MessageDigest.getInstance("SHA-256").digest(body.toByteArray()))
  @Test fun discoversAndroidOnLaterPageNotLatestWindows() {
   MockWebServer().use { server ->
    server.enqueue(MockResponse().setBody(JSONArray((101..200).map { release(it, false) }).toString()))

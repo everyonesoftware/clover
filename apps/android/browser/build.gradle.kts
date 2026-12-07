@@ -10,6 +10,7 @@ android {
 apply(from = rootProject.file("release.gradle"))
 dependencies {
  implementation(project(":client"))
+ implementation("net.everyonesoftware.android:apk-transfer:0.1.15")
  implementation("com.squareup.okhttp3:okhttp:4.12.0")
  testImplementation("junit:junit:4.13.2")
  testImplementation("org.json:json:20240303")
