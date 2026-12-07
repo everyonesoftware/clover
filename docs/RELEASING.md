@@ -5,7 +5,7 @@
 `.github/workflows/ci.yml` follows the current Music release pattern:
 
 1. **validate** tests orchestration, then selects platform builds against each platform's last verified publication. Repository conformance runs in both selected platform jobs.
-2. **android** builds both APKs, runs unit/lint and real repository/Binder/Browser emulator checks, and produces two release-key-signed APKs on main.
+2. **android** runs unit/lint and real repository/Binder/Browser emulator checks with development APKs, then produces only the release-key-signed Clover Service APK on main. Browser remains in development and is not distributed in new releases.
 3. **windows** tests the C# repository and native client/service, publishes the complete WinUI/service payload, builds Velopack output and gates it on installed-app lifecycle verification.
 4. **release** is the only job with write permission. It serializes publication, downloads only successful platform outputs, verifies their source/bytes, and attaches them to one normal `v0.1.N` Clover release. No separate Windows preview release is created.
 
@@ -13,7 +13,7 @@ Pushes to main run automatically. Pull requests validate/build but never publish
 
 A failed platform never advances its publication baseline. Another successful platform may still publish; the overall workflow remains failed because of the failed build. Unchanged platforms keep their original release assets, source SHA and version. They are not copied or relabeled into a newer release. A docs-only/no-op push creates no empty release.
 
-The final serialized job also refreshes the root README and newest stable release's **Current downloads** table from verified platform publications, including a repair pass on main-branch docs-only/no-op runs. Android links include both required APKs; unchanged platform downloads remain at their original URLs and versions. See [current download discovery](CURRENT-DOWNLOADS.md) for read-only previews, write authorization and concurrency limits.
+The final serialized job also refreshes the root README and newest stable release's **Current downloads** table from verified platform publications, including a repair pass on main-branch docs-only/no-op runs. New Android rows link one Clover APK and its checksums. Historical two-APK rows retain the original assets and URLs until a newer Android publication replaces them in the table. See [current download discovery](CURRENT-DOWNLOADS.md) for read-only previews, write authorization and concurrency limits.
 
 ## Signing configuration and remaining activation
 
@@ -51,8 +51,7 @@ Versioning derives from complete committed history: `0.1.<git rev-list --count H
 
 Expected Android user downloads:
 
-- `Clover-Service-0.1.N.apk` — install first.
-- `Clover-Browser-0.1.N.apk`.
+- `Clover-0.1.N.apk` — the Service, preserving the existing package ID and release signer. No Browser release APK.
 
 Expected Windows/update inventory:
 
@@ -72,7 +71,7 @@ A Velopack package is not permission to bypass Clover's per-application authoriz
 
 The initial Android debug APKs already delivered are signed with a development certificate. A production-key-signed build cannot silently update those installations. Export any needed content before manually transitioning; uninstalling/clearing Clover Service deletes its local repository. There is no automatic debug-to-release repository migration.
 
-A published update feed is not proof of in-app upgrade acceptance. Storage users install Clover separately because the Windows installer identity and Android package IDs changed; see the [README](../README.md) before removing Storage. Updates between releases of Clover itself retain the Clover installer/package identities and use the verified release feed; on Android install Service first and keep both apps on the release signing identity. See the [update contract](../contracts/application-updates.md) and each platform README for native acceptance gates.
+A published update feed is not proof of in-app upgrade acceptance. Storage users install Clover separately because the Windows installer identity and Android package IDs changed; see the [README](../README.md) before removing Storage. For the Android single-APK cutover, download the new Clover APK directly: the previously shipped Browser updater expects the historical two-APK inventory. Install it over Clover Service without uninstalling or clearing its data. See the [update contract](../contracts/application-updates.md) and each platform README for native acceptance gates.
 
 ## Local checks and hosted acceptance
 

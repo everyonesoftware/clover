@@ -28,12 +28,14 @@ const PLATFORMS = ['android', 'windows'];
 const HASH = /^[a-f0-9]{64}$/;
 const MAX_FILE = 4 * 1024 ** 3;
 const MANIFEST_LIMIT = 65536;
-function platformNames(platform, source, { historical = false, unversioned = false } = {}) {
+function platformNames(platform, source, { historical = false, splitAndroid = false, unversioned = false } = {}) {
   if (!PLATFORMS.includes(platform)) throw new Error('Invalid platform.');
   const brand = historical ? 'Storage' : 'Clover';
   const installer = unversioned ? `${brand}Windows-win-x64-Setup.exe` : `${brand}Windows-${source.version}-win-x64-Setup.exe`;
   const payloads = platform === 'android'
-    ? [`${brand}-Service-${source.version}.apk`, `${brand}-Browser-${source.version}.apk`]
+    ? historical || splitAndroid
+      ? [`${brand}-Service-${source.version}.apk`, `${brand}-Browser-${source.version}.apk`]
+      : [`Clover-${source.version}.apk`]
     : [installer, `${installer}.sha256`, `${brand}Windows-${source.version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
   return { payloads, sums: `${brand}-${platform}-SHA256SUMS`, manifestName: `${brand.toLowerCase()}-${platform}-release.json` };
 }
@@ -65,12 +67,15 @@ function checkSidecar(directory, platform, records) {
   const installer = records.find(f => f.name.endsWith('-Setup.exe'));
   if (smallText(directory, `${installer.name}.sha256`) !== sumText([installer])) throw new Error('Windows installer sidecar hash mismatch.');
 }
-export function validateManifest(manifest, platform, source, { historical = false } = {}) {
-  const unversioned = historical && platform === 'windows' && Array.isArray(manifest?.files)
-    && manifest.files.some(f => f?.name === 'StorageWindows-win-x64-Setup.exe');
-  const { payloads, sums } = platformNames(platform, source, { historical, unversioned });
+export function validateManifest(manifest, platform, source, { historical = false, currentOnly = false } = {}) {
+  const files = Array.isArray(manifest?.files) ? manifest.files : [];
+  const unversioned = historical && platform === 'windows' && files.some(f => f?.name === 'StorageWindows-win-x64-Setup.exe');
+  // Historical Clover uses the current marker name. Only inventory readers
+  // may recognize its exact Service/Browser pair.
+  const splitAndroid = !currentOnly && platform === 'android' && files.some(f => f?.name === `Clover-Service-${source.version}.apk`);
+  const { payloads, sums } = platformNames(platform, source, { historical, splitAndroid, unversioned });
   if (!manifest || Object.keys(manifest).sort().join(',') !== ['schemaVersion', 'platform', 'version', 'count', 'tag', 'sourceCommit', 'signing', 'files'].sort().join(',') || manifest.schemaVersion !== 1 || manifest.platform !== platform || manifest.version !== source.version || manifest.count !== source.count || manifest.tag !== source.tag || manifest.sourceCommit !== source.sha || !SHA.test(manifest.sourceCommit) || manifest.signing !== (platform === 'android' ? 'release-key' : 'unsigned')) throw new Error('Manifest source/version/schema mismatch.');
-  exactNames(manifest.files?.map(f => f?.name), [...payloads, sums]);
+  exactNames(files.map(f => f?.name), [...payloads, sums]);
   for (const file of manifest.files) {
     if (!file || Object.keys(file).sort().join(',') !== 'bytes,name,sha256' || !Number.isSafeInteger(file.bytes) || file.bytes < 1 || file.bytes > MAX_FILE || !HASH.test(file.sha256)) throw new Error('Invalid manifest file metadata.');
   }
@@ -98,7 +103,7 @@ export function createManifest({ root = ROOT, platform, directory, run = spawnSy
 export function validateDirectory({ root = ROOT, platform, directory, run = spawnSync }) {
   const source = deriveSource(root, { run }), { payloads, sums, manifestName } = platformNames(platform, source);
   exactNames(directoryNames(directory), [...payloads, sums, manifestName]);
-  const manifest = validateManifest(JSON.parse(smallText(directory, manifestName)), platform, source);
+  const manifest = validateManifest(JSON.parse(smallText(directory, manifestName)), platform, source, { currentOnly: true });
   const files = manifest.files.map(f => {
     const record = fileRecord(directory, f.name);
     if (record.bytes !== f.bytes || record.sha256 !== f.sha256) throw new Error(`Local file hash/metadata mismatch: ${f.name}`);
@@ -157,6 +162,15 @@ function uniqueAsset(assets, name, { optional = false } = {}) {
   if (found.length !== 1 || found[0].name !== name) throw new Error(`Missing or duplicate published asset: ${name}`);
   checkAsset(found[0]); return found[0];
 }
+function checkAndroidAssets(assets, expected, { partial = false } = {}) {
+  // Releases can co-host Windows and unrelated attachments. Reject extra
+  // Android packages and Android-namespaced sidecars, not other assets.
+  if (assets.some(a => typeof a?.name !== 'string')) throw new Error('Invalid release asset inventory.');
+  const android = assets.filter(a => /\.(?:apk|apks|aab)(?:\.|$)|^(?:(?:clover|storage)[-_.])?android[-_.]/i.test(a.name));
+  const names = android.map(a => a.name);
+  exactNames(names, partial ? expected.filter(name => names.includes(name)) : expected);
+  if (new Set(android.map(a => a.id)).size !== android.length) throw new Error('Duplicate Android asset IDs in platform inventory.');
+}
 export function resolveTag(api, tag, { optional = false } = {}) {
   const ref = api.json(`git/ref/tags/${tag}`, { optional });
   if (ref === null && optional) return null;
@@ -192,6 +206,7 @@ export function publishedBaseline(platform, { api, details = false }) {
     if (!SHA.test(source.sha)) throw new Error('Published source must be an exact commit SHA.');
     const manifest = validateManifest(api.manifest(marker), platform, source, { historical: Boolean(historical) });
     for (const record of manifest.files) checkAsset(uniqueAsset(assets, record.name), record);
+    if (platform === 'android') checkAndroidAssets(assets, [...manifest.files.map(f => f.name), marker.name]);
     if (resolveTag(api, source.tag) !== source.sha) throw new Error('Published tag/source mismatch.');
     return details ? { source, release, manifest, assets } : source.sha;
   }
@@ -285,7 +300,7 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
     if (release) assertRelease(release, source, api);
     else {
       clean();
-      const body = `Clover ${source.version}\n\nEarly local-storage release. Device pairing, replication and full distributed feature acceptance are not claimed. In-app automatic updating is not claimed.\n\nWindows installers are unsigned; Windows may show an unknown-publisher/SmartScreen warning. Verify the published SHA-256 checksums before installation. Android APKs use the configured Clover release key.\n\nOnly successful selected platform outputs are attached. Unchanged platforms retain their previous release, version and source identity; absence here does not imply a new platform binary.\n\nSource: ${source.sha}`;
+      const body = `Clover ${source.version}\n\nEarly local-storage release. Device pairing, replication and full distributed feature acceptance are not claimed. In-app automatic updating is not claimed.\n\nWindows installers are unsigned; Windows may show an unknown-publisher/SmartScreen warning. Verify the published SHA-256 checksums before installation. The Android APK uses the configured Clover release key.\n\nOnly successful selected platform outputs are attached. Unchanged platforms retain their previous release, version and source identity; absence here does not imply a new platform binary.\n\nSource: ${source.sha}`;
       invoke(run, 'gh', ['api', `repos/${repository}/releases`, '--method', 'POST', '--input', '-'], { input: JSON.stringify({ tag_name: source.tag, target_commitish: source.sha, name: `Clover ${source.version}`, body, draft: false, prerelease: false, generate_release_notes: false, make_latest: 'false' }) });
       release = api.json(`releases/tags/${source.tag}`); assertRelease(release, source, api);
     }
@@ -318,22 +333,29 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
     for (const platform of active) {
       try {
         const inventory = inventories[platform];
-        for (const file of inventory.files) {
+        const expected = inventory.files.map(f => f.name);
+        const platformAssets = ({ partial = true } = {}) => {
           const assets = preserve();
+          if (platform === 'android') checkAndroidAssets(assets, expected, { partial });
+          return assets;
+        };
+        for (const file of inventory.files) {
+          const assets = platformAssets();
           if (uniqueAsset(assets, file.name, { optional: true })) readback(file, assets);
         }
         for (const file of inventory.files) {
-          let assets = preserve(), asset = uniqueAsset(assets, file.name, { optional: true });
+          let assets = platformAssets(), asset = uniqueAsset(assets, file.name, { optional: true });
           if (!asset) {
             clean();
             const local = fileRecord(inventory.directory, file.name);
             if (local.bytes !== file.bytes || local.sha256 !== file.sha256) throw new Error(`Snapshot file changed: ${file.name}`);
             invoke(run, 'gh', ['release', 'upload', source.tag, resolve(inventory.directory, file.name), '--repo', repository]);
-            assets = preserve();
+            assets = platformAssets();
           }
           readback(file, assets);
         }
-        for (const file of inventory.files) readback(file, preserve());
+        for (const file of inventory.files) readback(file, platformAssets({ partial: false }));
+        if (platform === 'android') platformAssets({ partial: false });
         published.push(platform);
       } catch (error) { errors.push(`${platform}: ${error.message}`); }
     }

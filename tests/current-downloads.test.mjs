@@ -8,15 +8,18 @@ const repository = 'owner/repo';
 function fixture() {
   const releases = [], assets = new Map(), manifests = new Map();
   const state = { releases, assets, manifests };
-  state.add = (count, platforms, { legacyInstaller = false } = {}) => {
+  state.add = (count, platforms, { legacyInstaller = false, androidLayout = 'storage' } = {}) => {
     const version = `0.1.${count}`, tag = `v${version}`, sha = String(count).padStart(40, 'a');
     const release = { id: count, tag_name: tag, target_commitish: sha, draft: false, prerelease: false, body: `Notes ${count}\n` };
     releases.push(release); const files = []; assets.set(count, files);
     for (const platform of platforms) {
       const installer = legacyInstaller ? 'StorageWindows-win-x64-Setup.exe' : `StorageWindows-${version}-win-x64-Setup.exe`;
-      const names = platform === 'android' ? [`Storage-Service-${version}.apk`, `Storage-Browser-${version}.apk`, 'Storage-android-SHA256SUMS'] : [installer, `${installer}.sha256`, `StorageWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64', 'Storage-windows-SHA256SUMS'];
+      const brand = platform === 'android' && androidLayout !== 'storage' ? 'Clover' : 'Storage';
+      const names = platform === 'android'
+        ? [...(androidLayout === 'single' ? [`Clover-${version}.apk`] : [`${brand}-Service-${version}.apk`, `${brand}-Browser-${version}.apk`]), `${brand}-android-SHA256SUMS`]
+        : [installer, `${installer}.sha256`, `StorageWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64', 'Storage-windows-SHA256SUMS'];
       const manifest = { schemaVersion: 1, platform, version, count, tag, sourceCommit: sha, signing: platform === 'android' ? 'release-key' : 'unsigned', files: names.map(name => ({ name, bytes: 10, sha256: 'b'.repeat(64) })) };
-      const records = [...manifest.files, { name: `storage-${platform}-release.json`, bytes: 10, sha256: 'c'.repeat(64) }];
+      const records = [...manifest.files, { name: `${brand.toLowerCase()}-${platform}-release.json`, bytes: 10, sha256: 'c'.repeat(64) }];
       for (const record of records) {
         const asset = { id: count * 100 + files.length + 1, name: record.name, state: 'uploaded', size: record.bytes, digest: `sha256:${record.sha256}`, browser_download_url: `https://github.com/${repository}/releases/download/${tag}/${record.name}` };
         files.push(asset); if (record.name.endsWith('-release.json')) manifests.set(asset.id, manifest);
@@ -41,6 +44,32 @@ test('selects verified platforms independently in numeric stable order and retai
   const table = renderDownloads(inventory);
   assert.match(table, /Storage-Browser-0\.1\.9\.apk/); assert.match(table, /Storage-android-SHA256SUMS/);
   assert.match(table, /StorageWindows-0\.1\.12-win-x64-Setup\.exe\.sha256/);  assert.match(table, /service first/i); assert.match(table, /unsigned/i);
+});
+
+test('keeps original split-Clover links until a verified single-APK release replaces them', async () => {
+  const { collectDownloads, renderDownloads } = await import(moduleUrl);
+  const f = fixture();
+  f.add(9, ['android']); f.add(12, ['android'], { androidLayout: 'split' }); f.add(14, ['windows']);
+  f.add(13, ['android'], { androidLayout: 'single' });
+  const marker = f.assets.get(13).pop();
+  const collect = () => collectDownloads({ repository, api: f.api });
+  const base = `https://github.com/${repository}/releases/download/`;
+  assert.equal(collect().android.service, `${base}v0.1.12/Clover-Service-0.1.12.apk`);
+  assert.equal(collect().android.browser, `${base}v0.1.12/Clover-Browser-0.1.12.apk`);
+  assert.equal(collect().android.checksum, `${base}v0.1.12/Clover-android-SHA256SUMS`);
+  assert.match(renderDownloads(collect()), /Install Service first, then Browser/);
+  f.assets.get(13).push(marker);
+  const inventory = collect();
+  assert.deepEqual(inventory.android, {
+    version: '0.1.13', tag: 'v0.1.13', sourceCommit: f.releases.at(-1).target_commitish,
+    apk: `${base}v0.1.13/Clover-0.1.13.apk`, checksum: `${base}v0.1.13/Clover-android-SHA256SUMS`,
+  });
+  const row = renderDownloads(inventory).split('\n').find(line => line.startsWith('| Android |'));
+  assert.ok(row.includes(`[Clover APK](${inventory.android.apk}) · [SHA-256](${inventory.android.checksum})`));
+  assert.doesNotMatch(row, /Service|Browser|release\.json|undefined/);
+  assert.equal(inventory.windows.version, '0.1.14');
+  f.assets.get(13)[0].browser_download_url = `${base}v0.1.12/Clover-0.1.13.apk`;
+  assert.throws(collect, /download URL/);
 });
 
 test('preserves original legacy installer links and rejects mixed or wrong-version inventories', async () => {

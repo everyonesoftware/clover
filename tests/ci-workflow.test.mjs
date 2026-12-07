@@ -70,7 +70,7 @@ test('platform conformance runs before packaging without provisioning Rust', () 
  const shared = windows.indexOf('node scripts/test-repositories.mjs\n');
  assert.ok(portable >= 0 && shared >= 0 && shared < windows.indexOf('build-windows-installer.ps1'));
  const android = job(text, 'android');
- assert.ok(android.indexOf('validate-device.sh emulator-5554') < android.indexOf('name: Build signed Android release installers'));
+ assert.ok(android.indexOf('validate-device.sh emulator-5554') < android.indexOf('name: Build signed Android release APK'));
  const device = fs.readFileSync(new URL('../apps/android/validate-device.sh', import.meta.url), 'utf8');
  const runs = device.split(/\r?\n/).filter(line => line.startsWith('run_test ') && line.includes('RepositoryConformanceTest'));
  assert.deepEqual(runs, ['run_test repository-conformance com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryConformanceTest 1']);
@@ -79,7 +79,7 @@ test('platform conformance runs before packaging without provisioning Rust', () 
 test('Android CI runs Browser unit behavior tests before packaging updates', () => {
  const android = job(workflow(), 'android');
  assert.match(android, /:browser:testDebugUnitTest/);
- assert.ok(android.indexOf(':browser:testDebugUnitTest') < android.indexOf('name: Build signed Android release installers'));
+ assert.ok(android.indexOf(':browser:testDebugUnitTest') < android.indexOf('name: Build signed Android release APK'));
 });
 
 test('Android updater fixtures are built before instrumentation with the code-1 debug baseline', () => {
@@ -90,14 +90,17 @@ test('Android updater fixtures are built before instrumentation with the code-1 
  const command = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
  assert.ok(command);
  assert.doesNotMatch(command, /cloverCommitCount|COMMIT_COUNT/, 'Fixture tests require code-1 products; release build separately embeds committed count');
- assert.match(android, /:service:assembleRelease :browser:assembleRelease "-PcloverCommitCount=\$COMMIT_COUNT"/);
+ for (const task of [':browser:lintDebug', ':browser:assembleDebug', ':browser:assembleDebugAndroidTest', ':denied:assembleDebugAndroidTest']) {
+  assert.ok(command.split(/\s+/).includes(task), `retain ${task} in the debug validation build`);
+ }
 });
 
 test('Android release embeds its exact platform source for installed-to-offered changelogs', () => {
  const android = job(workflow(), 'android');
- const release = android.split('name: Build signed Android release installers')[1]?.split('name: Retain Android test and GUI diagnostics')[0] ?? '';
+ const release = android.split('name: Build signed Android release ')[1]?.split('name: Retain Android test and GUI diagnostics')[0] ?? '';
  assert.ok(release.includes('SOURCE_COMMIT: ${{ steps.version.outputs.sha }}'), 'Use the same verified source as the platform manifest');
- assert.match(release, /:service:assembleRelease :browser:assembleRelease .*"-PcloverSourceCommit=\$SOURCE_COMMIT"/);
+ assert.match(release, /:service:assembleRelease "-PcloverCommitCount=\$COMMIT_COUNT" "-PcloverSourceCommit=\$SOURCE_COMMIT"/);
+ assert.deepEqual([...release.matchAll(/:[\w-]+:[\w-]+/g)].map(match => match[0]), [':service:assembleRelease']);
  const debug = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
  assert.doesNotMatch(debug, /cloverSourceCommit/, 'Disposable debug builds must not impersonate a published source');
 });

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Inspect the actual signed APKs; no filenames or Gradle metadata are trusted.
+// Inspect the actual signed Service APK; no filename or Gradle metadata is trusted.
 import { execFileSync } from 'node:child_process';
 import { constants, copyFileSync, existsSync, lstatSync, mkdirSync, readdirSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -26,36 +26,31 @@ export async function packageAndroid({ root = repository, version, directory, ru
   if (!match || Number(match[1]) > 65534) throw new Error('Release version must be 0.1.N with N in 1..65534');
   if (!directory) throw new Error('An output directory is required');
   tools ??= sdkTools();
-  const products = [];
-  for (const app of ['service', 'browser']) {
-    const source = join(root, `apps/android/${app}/build/outputs/apk/release/${app}-release.apk`);
-    if (!lstatSync(source).isFile() || lstatSync(source).isSymbolicLink()) throw new Error(`Expected a regular signed ${app} release APK`);
-    const certificate = run(tools.apksigner, ['verify', '--verbose', '--print-certs', source]);
-    // Accept only the pinned tool's single-signer report. Count all certificate
-    // identity records first so an unrecognized extra signer cannot be ignored.
-    const records = certificate.split(/\r?\n/).filter(line => /certificate (?:DN|SHA-256 digest):/.test(line));
-    const identities = records.filter(line => /^Signer #1 certificate DN: \S.*$/.test(line));
-    const digests = [...certificate.matchAll(/^Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]{64})[ \t]*\r?$/gm)];
-    const counts = certificate.split(/\r?\n/).filter(line => line.startsWith('Number of signers:'));
-    if (records.length !== 2 || identities.length !== 1 || digests.length !== 1 || counts.some(line => line !== 'Number of signers: 1') || /(?:CN\s*=\s*Android Debug|Android Debug)/i.test(certificate)) throw new Error(`${app}: one non-debug release signer is required`);
-    const signer = digests[0][1].toLowerCase();
-    if (products.length && signer !== products[0].signer) throw new Error('Service and Browser release signers differ');
-    const inspect = field => run(tools.apkanalyzer, ['manifest', field, source]).trim();
-    if (inspect('application-id') !== `com.everyonesoftware.clover.${app}`) throw new Error(`${app}: wrong application ID`);
-    if (inspect('version-name') !== version || inspect('version-code') !== match[1]) throw new Error(`${app}: wrong APK release version`);
-    const entries = run(tools.apkanalyzer, ['files', 'list', source]).split(/\r?\n/).map(s => s.trim().replace(/^\//, ''));
-    const native = entries.filter(s => /(?:^|\/)lib(?:clover|storage)_(?:core|descriptor_io)\.so$/.test(s)).sort();
-    const expected = app === 'service' ? ['arm64-v8a', 'x86_64'].map(abi => `lib/${abi}/libclover_descriptor_io.so`) : [];
-    if (JSON.stringify(native) !== JSON.stringify(expected)) throw new Error(`${app}: incorrect service-private native ABI inventory`);
-    const name = `Clover-${app === 'service' ? 'Service' : 'Browser'}-${version}.apk`;
-    products.push({ source, signer, target: resolve(directory, name) });
-  }
-  // Validate the complete pair before writing any publishable-looking output.
-  if (existsSync(directory) && (!lstatSync(directory).isDirectory() || lstatSync(directory).isSymbolicLink())) throw new Error('Output must be a real directory');
-  for (const p of products) if (existsSync(p.target)) throw new Error(`Refusing to overwrite ${p.target}`);
+  const source = join(root, 'apps/android/service/build/outputs/apk/release/service-release.apk');
+  if (!lstatSync(source, { throwIfNoEntry: false })?.isFile()) throw new Error('Expected a regular signed Service release APK');
+  const certificate = run(tools.apksigner, ['verify', '--verbose', '--print-certs', source]);
+  // Accept only the pinned tool's single-signer report. Count all certificate
+  // identity records first so an unrecognized extra signer cannot be ignored.
+  const records = certificate.split(/\r?\n/).filter(line => /certificate (?:DN|SHA-256 digest):/.test(line));
+  const identities = records.filter(line => /^Signer #1 certificate DN: \S.*$/.test(line));
+  const digests = [...certificate.matchAll(/^Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]{64})[ \t]*\r?$/gm)];
+  const counts = certificate.split(/\r?\n/).filter(line => line.startsWith('Number of signers:'));
+  if (records.length !== 2 || identities.length !== 1 || digests.length !== 1 || counts.some(line => line !== 'Number of signers: 1') || /(?:CN\s*=\s*Android Debug|Android Debug)/i.test(certificate)) throw new Error('Service: one non-debug release signer is required');
+  const inspect = field => run(tools.apkanalyzer, ['manifest', field, source]).trim();
+  if (inspect('application-id') !== 'com.everyonesoftware.clover.service') throw new Error('Service: wrong application ID');
+  if (inspect('version-name') !== version || inspect('version-code') !== match[1]) throw new Error('Service: wrong APK release version');
+  const entries = run(tools.apkanalyzer, ['files', 'list', source]).split(/\r?\n/).map(s => s.trim().replace(/^\//, ''));
+  const native = entries.filter(s => /(?:^|\/)lib(?:clover|storage)_(?:core|descriptor_io)\.so$/.test(s)).sort();
+  const expected = ['arm64-v8a', 'x86_64'].map(abi => `lib/${abi}/libclover_descriptor_io.so`);
+  if (JSON.stringify(native) !== JSON.stringify(expected)) throw new Error('Service: incorrect service-private native ABI inventory');
+  // Do not mix verified output with stale APKs or test artifacts.
+  const output = lstatSync(directory, { throwIfNoEntry: false });
+  if (output && !output.isDirectory()) throw new Error('Output must be a real directory');
+  if (output && readdirSync(directory).length !== 0) throw new Error('Output must be empty');
+  const target = resolve(directory, `Clover-${version}.apk`);
   mkdirSync(directory, { recursive: true });
-  for (const p of products) copyFileSync(p.source, p.target, constants.COPYFILE_EXCL);
-  return products.map(p => p.target);
+  copyFileSync(source, target, constants.COPYFILE_EXCL);
+  return [target];
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {

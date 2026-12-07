@@ -18,15 +18,23 @@ export function collectDownloads({ repository, api }) {
     if (!publication) continue;
     const { source, assets, manifest } = publication;
     const find = suffix => manifest.files.find(f => f.name.endsWith(suffix)).name;
-    const installer = platform === 'windows' ? find('-Setup.exe') : null;
+
     const url = name => {
       const asset = assets.find(a => a.name === name);
       const expected = `https://github.com/${repository}/releases/download/${source.tag}/${name}`;
       if (asset?.browser_download_url !== expected) throw Error('Invalid published download URL.');
       return asset.browser_download_url;
     };
-    inventory[platform] = { version: source.version, tag: source.tag, sourceCommit: source.sha,
-      ...(platform === 'android' ? { service: url(find(`-Service-${source.version}.apk`)), browser: url(find(`-Browser-${source.version}.apk`)), checksum: url(find('-android-SHA256SUMS')) } : { url: url(installer), checksum: url(`${installer}.sha256`) }) };
+    const identity = { version: source.version, tag: source.tag, sourceCommit: source.sha };
+    if (platform === 'android') {
+      const apk = `Clover-${source.version}.apk`;
+      const installers = manifest.files.some(f => f.name === apk) ? { apk: url(apk) }
+        : { service: url(find(`-Service-${source.version}.apk`)), browser: url(find(`-Browser-${source.version}.apk`)) };
+      inventory.android = { ...identity, ...installers, checksum: url(find('-android-SHA256SUMS')) };
+    } else {
+      const installer = find('-Setup.exe');
+      inventory.windows = { ...identity, url: url(installer), checksum: url(`${installer}.sha256`) };
+    }
   }
   return inventory;
 }
@@ -111,12 +119,17 @@ export function replaceDownloads(text, table, { readme = false } = {}) {
   return block + (text ? '\n\n' + text : '\n');
 }
 export function renderDownloads({ android, windows }) {
+  const androidRow = android?.apk
+    ? `| Android | ${android.version} | [Clover APK](${android.apk}) · [SHA-256](${android.checksum}) | Signed with the release key. |`
+    : android
+      ? `| Android | ${android.version} | [Service APK](${android.service}) · [Browser APK](${android.browser}) · [SHA-256](${android.checksum}) | Install Service first, then Browser. Signed with the release key. |`
+      : '| Android | — | Not yet published | Signed APK when available. |';
   return [
     '## Current downloads', '',
     'Choose your platform. Each platform keeps its newest verified manifest-backed publication; versions may differ.', '',
     '| Platform | Version | Download | Status |', '| --- | --- | --- | --- |',
     windows ? `| Windows x64 | ${windows.version} | [Installer (.exe)](${windows.url}) · [SHA-256](${windows.checksum}) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |` : '| Windows x64 | — | Not yet published | Unsigned installer when available. |',
-    android ? `| Android | ${android.version} | [Service APK](${android.service}) · [Browser APK](${android.browser}) · [SHA-256](${android.checksum}) | Install Service first, then Browser. Signed with the release key. |` : '| Android | — | Not yet published | Install Service first, then Browser when available. |', '',
+    androidRow, '',
     'Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.',
   ].join('\n');
 }

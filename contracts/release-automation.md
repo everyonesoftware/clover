@@ -16,11 +16,10 @@ Manifest schema: `{schemaVersion:1,platform:"android"|"windows",version:"0.1.N",
 
 ## Android owned outputs
 
-`dist/android/Clover-Service-0.1.N.apk`
-`dist/android/Clover-Browser-0.1.N.apk`
+`dist/android/Clover-0.1.N.apk`
 Parent generates `Clover-android-SHA256SUMS` and `clover-android-release.json`.
 
-Both product APKs must share the actual release signer. CI reads the existing `STORAGE_KEYSTORE_BASE64`, `STORAGE_KEYSTORE_PASSWORD`, `STORAGE_KEY_ALIAS`, and `STORAGE_KEY_PASSWORD` GitHub secrets and maps them to the corresponding `CLOVER_*` build variables. Never reuse Music's identity or substitute debug signing. Missing secrets on a release-producing job must give a clear error and fail closed. Do not generate or publish private signing keys unless separately authorized. Gradle property `cloverCommitCount` sets both product versionName/versionCode. First local developer build without history may retain 0.1.0/code1, but release builds require a positive explicit/derived committed count and complete signing configuration.
+The APK is the existing Clover Service application (`com.everyonesoftware.clover.service`), signed with its existing release key so it can upgrade in place. The deferred Browser may still be built and tested as a development APK, but must not be built as a signed release or staged for publication by CI. Existing releases with two APKs are immutable and remain readable as historical baselines; new Android publication requires the single-APK inventory. CI reads the existing `STORAGE_KEYSTORE_BASE64`, `STORAGE_KEYSTORE_PASSWORD`, `STORAGE_KEY_ALIAS`, and `STORAGE_KEY_PASSWORD` GitHub secrets and maps them to the corresponding `CLOVER_*` build variables. Never reuse Music's identity or substitute debug signing. Missing secrets on a release-producing job must give a clear error and fail closed. Do not generate or publish private signing keys unless separately authorized. Gradle property `cloverCommitCount` sets the release versionName/versionCode. First local developer build without history may retain 0.1.0/code1, but release builds require a positive explicit/derived committed count and complete signing configuration.
 
 Android Gradle builds the Kotlin repository and compiles the Service's descriptor/interface shim with the NDK. The Android job owns unit/lint/build and instrumented checks, including the shared repository conformance scenarios. Windows validates the corresponding C# repository against the same scenarios; neither job builds a Rust engine.
 

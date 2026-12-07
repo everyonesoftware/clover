@@ -1,6 +1,8 @@
 # Clover for Android — local vertical slice
 
-Two applications, one private repository:
+New Android releases distribute **Clover**, a single APK containing Clover Service.
+The Browser remains in the development and test workspace; it is not part of new
+public releases. Both apps use one Service-owned private repository:
 
 - `service` — `com.everyonesoftware.clover.service`; the native engine and service-private data live here, in a separate `:engine` process.
 - `browser` — `com.everyonesoftware.clover.browser`; Compose UI, document-picker import/export, no repository path or native engine.
@@ -36,7 +38,7 @@ Two applications, one private repository:
 
 Regression checks: `node --test tests/android-icons.test.mjs`. The existing
 `tests/android-release.test.mjs` imports them so ordinary CI's explicit Android
-release-test command also runs the icon guards; no CI/release workflow is changed.
+release-test command also runs the icon guards.
 
 ## Build
 
@@ -64,7 +66,7 @@ denied/build/outputs/apk/debug/denied-debug.apk
 denied/build/outputs/apk/androidTest/debug/denied-debug-androidTest.apk
 ```
 
-Install Service before Browser. Both product APKs must share their signing certificate. Gradle's debug certificate is development-only; production distribution needs a managed signing key. No production fixture data is seeded.
+When testing Browser, install the debug Service first. The two apps must share their signing certificate for Binder access. Gradle's debug certificate is development-only. No production fixture data is seeded.
 
 ## Release builds
 
@@ -75,32 +77,34 @@ without the property retain `0.1.0` / code `1`; no Git history is needed for the
 Release tasks require the explicit count and never fall back to the debug signing identity. Clover package IDs and signature
 permission remain unchanged.
 
-Provision a Clover-owned release key separately. CI uses secrets
-`CLOVER_KEYSTORE_BASE64`, `CLOVER_KEYSTORE_PASSWORD`, `CLOVER_KEY_ALIAS`, and
-`CLOVER_KEY_PASSWORD`. The workflow decodes the first secret into a private
-runner-temporary file and supplies its path as `CLOVER_KEYSTORE_PATH`; the other
-three values are environment variables with their secret names. Do not put key
-material or passwords in Gradle properties, command-line arguments, repository
-files or logs. Missing/partial values and a missing keystore fail closed. Clover
-has no configured production signing secrets; a disposable validation key is not
-a production identity and must never be published.
+CI uses Clover's existing release signing identity. The workflow maps the
+`STORAGE_*` repository secrets to `CLOVER_*` build variables, decodes the keystore
+into a private runner-temporary file, and supplies its path as `CLOVER_KEYSTORE_PATH`.
+See [release signing configuration](../../docs/RELEASING.md#signing-configuration-and-remaining-activation).
+Do not put key material or passwords in Gradle properties, command-line arguments,
+repository files or logs. Missing/partial values and a missing keystore fail closed.
+A disposable validation key is not a production identity and must never be published.
 
 From the repository root, after setting up the JDK/SDK/NDK and the signing
 environment:
 
 ```sh
-bash apps/android/gradlew -p apps/android :service:assembleRelease :browser:assembleRelease \
+bash apps/android/gradlew -p apps/android :service:assembleRelease \
   -PcloverCommitCount="$COMMIT_COUNT" -PcloverSourceCommit="$SOURCE_COMMIT" --no-daemon --console=plain --max-workers=2
 node scripts/package-android.mjs --version "$RELEASE_VERSION" --directory dist/android
 node scripts/release.mjs manifest --platform android --directory dist/android
 ```
 
-Packaging requires the SDK's real `apksigner` and `apkanalyzer`. It verifies both
-signatures, rejects Android debug certificates and differing signers, checks exact
-application IDs and embedded versions, requires the descriptor shim for both ABIs in
-Service, and rejects the retired native repository library in either APK. It validates the complete
-pair before copying `Clover-Service-0.1.N.apk` and `Clover-Browser-0.1.N.apk`;
-parent release tooling owns checksums and the manifest.
+Packaging requires the SDK's real `apksigner` and `apkanalyzer`. It verifies a
+single non-debug signer, the exact `com.everyonesoftware.clover.service` ID and
+embedded version, and the descriptor shim for both ABIs without the retired
+native repository library. It stages only `Clover-0.1.N.apk` into a new or empty
+directory; the release manifest command adds `Clover-android-SHA256SUMS` and
+`clover-android-release.json`. No Browser release build or fixture APK is needed.
+The existing package ID and production key allow an in-place upgrade from a
+release-signed Clover Service without clearing its repository. The launcher still
+says **Clover Service** to distinguish it from an older Clover Browser that may
+still be installed.
 
 `node --test tests/android-release.test.mjs` runs SDK-independent mocked-boundary
 checks. With an installed SDK/JDK, set `CLOVER_ANDROID_GRADLE_TESTS=1` to also run
@@ -176,6 +180,11 @@ In Windows Clover Service, open the temporary trusted connections listener for t
 For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installation, pass `-e expectedHost 'Fixture PC' -e trustedPhase save -e trustedLan 10.0.2.2:48889` to instrumentation with a matching synthetic coordinator listener, optionally adding `-e trustedTailscale <Tailscale-IPv4-endpoint>` on a configured VPN. Force-stop Service between invocations to verify persistence: run phase `fallback` with LAN unreachable and Tailscale still listening, `reject` with a wrong certificate or authenticated reply at the saved LAN endpoint, or `remove` to delete only the saved LAN route. These checks do not substitute for native Windows and physical Android on a real tailnet.
 
 ## Application updates
+
+The deferred Browser's updater still requires both APKs. It cannot install a
+new Service-only publication; download the new `Clover-0.1.N.apk` manually and
+install it over the existing release-signed Service. The flow below describes
+historical two-APK releases and retained Browser tests, not the current distribution.
 
 Settings shows the real installed Browser version in the compact **Current Version**
 heading. PackageManager's Browser and Service identities are independently checked

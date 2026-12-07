@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, symlinkSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, linkSync, symlinkSync } from 'node:fs';
 import { join, resolve, basename } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createHash } from 'node:crypto';
@@ -26,7 +26,7 @@ function commit(root, name = 'core/input', content = 'one') {
 function payloadDirectory(t, root, platform, version = '0.1.1') {
   const directory = mkdtempSync(join(scratch, `clover-${platform}-`));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
-  const names = platform === 'android' ? [`Clover-Service-${version}.apk`, `Clover-Browser-${version}.apk`] : [`CloverWindows-${version}-win-x64-Setup.exe`, `CloverWindows-${version}-win-x64-Setup.exe.sha256`, `CloverWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
+  const names = platform === 'android' ? [`Clover-${version}.apk`] : [`CloverWindows-${version}-win-x64-Setup.exe`, `CloverWindows-${version}-win-x64-Setup.exe.sha256`, `CloverWindows-${version}-win-x64-full.nupkg`, 'releases.win-x64.json', 'assets.win-x64.json', 'RELEASES-win-x64'];
   for (const name of names) writeFileSync(join(directory, name), `disposable test payload ${name}`);
   if (platform === 'windows') writeFileSync(join(directory, names[1]), `${hash(readFileSync(join(directory, names[0])))}  ${names[0]}\n`);
   return directory;
@@ -40,7 +40,10 @@ test('manifest validates exact inventory, hashes, source and Windows installer s
     const directory = payloadDirectory(t, root, platform);
     const manifest = createManifest({ root, platform, directory });
     assert.equal(manifest.sourceCommit, source.sha); assert.equal(manifest.signing, platform === 'android' ? 'release-key' : 'unsigned');
-    assert.equal(manifest.files.length, platform === 'android' ? 3 : 7);
+    if (platform === 'android') {
+      assert.deepEqual(manifest.files.map(f => f.name), ['Clover-0.1.1.apk', 'Clover-android-SHA256SUMS']);
+      assert.equal(readFileSync(join(directory, 'Clover-android-SHA256SUMS'), 'utf8'), `${manifest.files[0].sha256}  Clover-0.1.1.apk\n`);
+    } else assert.equal(manifest.files.length, 7);
     assert.deepEqual(validateDirectory({ root, platform, directory }).manifest, manifest);
     assert.deepEqual(createManifest({ root, platform, directory }), manifest);
     writeFileSync(join(directory, manifest.files[0].name), 'tampered');
@@ -54,9 +57,11 @@ test('manifest refuses unexpected files, symlinks, stale source and wrong sideca
   const directory = payloadDirectory(t, root, 'android');
   writeFileSync(join(directory, 'unexpected'), 'no');
   assert.throws(() => createManifest({ root, platform: 'android', directory }), /inventory|[Uu]nexpected/);
-  rmSync(join(directory, 'unexpected')); const apk = join(directory, 'Clover-Service-0.1.1.apk'); rmSync(apk); symlinkSync(join(directory, 'Clover-Browser-0.1.1.apk'), apk);
+  const apk = join(directory, 'Clover-0.1.1.apk');
+  rmSync(apk);
+  (process.platform === 'win32' ? linkSync : symlinkSync)(join(directory, 'unexpected'), apk);
   assert.throws(() => createManifest({ root, platform: 'android', directory }), /regular|link/);
-  rmSync(apk); writeFileSync(apk, 'restored'); createManifest({ root, platform: 'android', directory });
+  rmSync(apk); rmSync(join(directory, 'unexpected')); writeFileSync(apk, 'restored'); createManifest({ root, platform: 'android', directory });
   commit(root, 'core/changed', 'next');
   assert.throws(() => validateDirectory({ root, platform: 'android', directory }), /inventory|source|version/);
   const windows = payloadDirectory(t, root, 'windows', '0.1.2');
@@ -69,8 +74,18 @@ function publicationApi({ source, platform, manifest, assets = [], releases, obj
     json(path) { if (path.startsWith('git/ref/tags/')) return { object: object || { type: 'commit', sha: source.sha } }; throw new Error(`unexpected json ${path}`); },
     manifest() { return manifest; } };
 }
-function manifestAssets(manifest) {
-  return [...manifest.files, { name: `clover-${manifest.platform}-release.json`, bytes: Buffer.byteLength(JSON.stringify(manifest)), sha256: hash(JSON.stringify(manifest)) }].map((f, i) => ({ id: i + 1, name: f.name, size: f.bytes, state: 'uploaded', digest: `sha256:${f.sha256}` }));
+function manifestAssets(manifest, brand = 'Clover') {
+  return [...manifest.files, { name: `${brand.toLowerCase()}-${manifest.platform}-release.json`, bytes: Buffer.byteLength(JSON.stringify(manifest)), sha256: hash(JSON.stringify(manifest)) }].map((f, i) => ({ id: i + 1, name: f.name, size: f.bytes, state: 'uploaded', digest: `sha256:${f.sha256}` }));
+}
+
+function historicalAndroid(source, brand) {
+  const names = [`${brand}-Service-${source.version}.apk`, `${brand}-Browser-${source.version}.apk`, `${brand}-android-SHA256SUMS`];
+  const bytes = new Map(names.slice(0, 2).map(name => [name, Buffer.from(`historical fixture ${name}`)]));
+  bytes.set(names[2], Buffer.from(names.slice(0, 2).map(name => `${hash(bytes.get(name))}  ${name}\n`).join('')));
+  const manifest = { schemaVersion: 1, platform: 'android', version: source.version, count: source.count, tag: source.tag,
+    sourceCommit: source.sha, signing: 'release-key', files: names.map(name => ({ name, bytes: bytes.get(name).length, sha256: hash(bytes.get(name)) })) };
+  bytes.set(`${brand.toLowerCase()}-android-release.json`, Buffer.from(JSON.stringify(manifest)));
+  return { bytes, manifest };
 }
 
 test('selection compares per-platform verified publications, not previous push, and ignores docs', async t => {
@@ -107,6 +122,33 @@ test('baseline fails closed on present malformed or incomplete manifests, asset 
     assert.throws(() => publishedBaseline('android', { api: publicationApi(input) }), /manifest|metadata|inventory|source|digest|asset|tag/i);
   }
   assert.equal(publishedBaseline('android', { api: publicationApi({ source, manifest, assets: [] }) }), null);
+});
+
+test('Android baseline rejects present mixed or extra remote inventory', async () => {
+  const { publishedBaseline } = await import(moduleUrl);
+  const source = { count: 1, version: '0.1.1', tag: 'v0.1.1', sha: 'a'.repeat(40) };
+  for (const brand of ['Clover', 'Storage']) {
+    const { manifest } = historicalAndroid(source, brand);
+    const assets = manifestAssets(manifest, brand);
+    assert.equal(publishedBaseline('android', { api: publicationApi({ source, manifest, assets }) }), source.sha);
+    for (const name of ['Clover-0.1.1.apk', 'extra.apk', 'Clover-android-extra.txt']) {
+      const extra = { ...assets[0], id: 90, name };
+      assert.throws(() => publishedBaseline('android', { api: publicationApi({ source, manifest, assets: [...assets, extra] }) }), /inventory/, name);
+    }
+    const duplicateIds = assets.map(asset => ({ ...asset, id: assets[0].id }));
+    assert.throws(() => publishedBaseline('android', { api: publicationApi({ source, manifest, assets: duplicateIds }) }), /inventory|duplicate/);
+  }
+});
+
+test('Android manifest validation rejects mixed names, missing files, duplicates and non-array inventory', async () => {
+  const { validateManifest } = await import(moduleUrl);
+  const source = { count: 1, version: '0.1.1', tag: 'v0.1.1', sha: 'a'.repeat(40) };
+  const { manifest } = historicalAndroid(source, 'Clover');
+  const [service, browser, checksum] = manifest.files;
+  const apk = { ...service, name: 'Clover-0.1.1.apk' };
+  const invalid = [[apk, browser, checksum], [service, checksum], [apk, apk, checksum], [service, browser, apk, checksum],
+    [apk, { ...checksum, name: 'Storage-android-SHA256SUMS' }], { apk, checksum }];
+  for (const files of invalid) assert.throws(() => validateManifest({ ...manifest, files }, 'android', source), /inventory/);
 });
 
 test('selection skips source included by newer publication and rejects divergent history', async t => {
@@ -179,13 +221,14 @@ test('publisher creates one shared stable release, verifies bytes and is idempot
   const result = publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run });
   assert.deepEqual(result.published, ['android', 'windows']);
   const uploads = fake.writes.filter(w => w.upload).map(w => w.upload);
-  assert.equal(uploads.length, 12); assert.equal(uploads[3], 'clover-android-release.json'); assert.equal(uploads.at(-1), 'clover-windows-release.json');
+  assert.deepEqual(uploads.slice(0, 3), ['Clover-0.1.1.apk', 'Clover-android-SHA256SUMS', 'clover-android-release.json']);
+  assert.equal(uploads.length, 11); assert.equal(uploads.at(-1), 'clover-windows-release.json');
   const created = fake.writes.find(w => w.create).create;
   assert.equal(created.make_latest, 'false'); assert.equal(created.draft, false); assert.equal(created.prerelease, false);
   assert.match(created.body, /unsigned/i); assert.match(created.body, /local|pairing|replication/i);
   const writeCount = fake.writes.length;
   publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run });
-  assert.equal(fake.writes.length, writeCount); assert.ok(fake.downloads.length >= 24);
+  assert.equal(fake.writes.length, writeCount); assert.ok(fake.downloads.length >= 22);
 });
 
 test('publisher repairs only missing assets and never overwrites conflicts', async t => {
@@ -193,15 +236,15 @@ test('publisher repairs only missing assets and never overwrites conflicts', asy
   const root = fixture(t); commit(root); const source = deriveSource(root), fake = fakeGitHub(source, { existing: true });
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
   fake.seed('unrelated.txt', Buffer.from('preserved'));
-  fake.seed('Clover-Service-0.1.1.apk', readFileSync(join(androidDirectory, 'Clover-Service-0.1.1.apk')));
-  fake.failName = 'Clover-Browser-0.1.1.apk';
+  fake.seed('Clover-0.1.1.apk', readFileSync(join(androidDirectory, 'Clover-0.1.1.apk')));
+  fake.failName = 'Clover-android-SHA256SUMS';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run }), /failure/);
   assert.ok(!fake.assets.some(a => a.name === 'clover-android-release.json'));
   fake.failName = null;
   publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run });
   assert.equal(fake.release.name, 'Original title'); assert.equal(fake.release.body, 'Original notes'); assert.ok(!fake.writes.some(w => w.patch || w.create));
-  assert.ok(!fake.writes.some(w => w.upload === 'Clover-Service-0.1.1.apk'));
-  const conflict = fakeGitHub(source, { existing: true }); conflict.seed('Clover-Service-0.1.1.apk', Buffer.from('conflict'));
+  assert.ok(!fake.writes.some(w => w.upload === 'Clover-0.1.1.apk'));
+  const conflict = fakeGitHub(source, { existing: true }); conflict.seed('Clover-0.1.1.apk', Buffer.from('conflict'));
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: conflict.run }), /digest|hash|size|conflict/i);
   assert.equal(conflict.writes.length, 0);
 });
@@ -210,7 +253,7 @@ test('publisher rejects readback tampering, existing metadata mutation, wrong-so
   const { deriveSource, createManifest, publish } = await import(moduleUrl);
   const root = fixture(t); commit(root); const source = deriveSource(root);
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
-  const tampered = fakeGitHub(source); tampered.tamperName = 'Clover-Service-0.1.1.apk';
+  const tampered = fakeGitHub(source); tampered.tamperName = 'Clover-0.1.1.apk';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: tampered.run }), /hash|digest|size/i);
   assert.ok(!tampered.assets.some(a => a.name === 'clover-android-release.json'));
   const metadata = fakeGitHub(source, { existing: true }); metadata.seed('unrelated.txt', Buffer.from('preserve'));
@@ -251,7 +294,7 @@ test('publisher lets successful Windows complete after Android upload failure wi
   const root = fixture(t); commit(root); const source = deriveSource(root), fake = fakeGitHub(source);
   const androidDirectory = payloadDirectory(t, root, 'android'), windowsDirectory = payloadDirectory(t, root, 'windows');
   createManifest({ root, platform: 'android', directory: androidDirectory }); createManifest({ root, platform: 'windows', directory: windowsDirectory });
-  fake.failName = 'Clover-Service-0.1.1.apk';
+  fake.failName = 'Clover-0.1.1.apk';
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run }), /verified platforms: windows/);
   const api = githubClient('owner/repo', { run: fake.run });
   assert.equal(publishedBaseline('android', { api }), null); assert.equal(publishedBaseline('windows', { api }), source.sha);
@@ -264,6 +307,23 @@ test('publisher preflights every existing platform asset before any new upload',
   fake.seed('Clover-android-SHA256SUMS', Buffer.from('conflicting checksum'));
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run }), /digest|size|hash/);
   assert.equal(fake.writes.length, 0);
+});
+
+test('publisher refuses local historical artifacts and cannot mix new Android output into old tags', async t => {
+  const { deriveSource, createManifest, publish } = await import(moduleUrl);
+  const root = fixture(t); commit(root); const source = deriveSource(root);
+  const current = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: current });
+  for (const brand of ['Clover', 'Storage']) {
+    const { bytes } = historicalAndroid(source, brand);
+    const historical = mkdtempSync(join(scratch, 'historical-android-'));
+    t.after(() => rmSync(historical, { recursive: true, force: true }));
+    const fake = fakeGitHub(source, { existing: true });
+    for (const [name, data] of bytes) { writeFileSync(join(historical, name), data); fake.seed(name, data); }
+    assert.throws(() => createManifest({ root, platform: 'android', directory: historical }), /inventory/);
+    assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory: historical, run: fake.run }), /inventory/);
+    assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory: current, run: fake.run }), /inventory/);
+    assert.deepEqual(fake.writes, []);
+  }
 });
 
 test('publisher does not promote an older new release above a numerically newer stable release', async t => {
@@ -308,6 +368,33 @@ test('separate platform publication sources preserve unchanged Android identity 
   const result = select({ root, repository: 'owner/repo', api });
   assert.equal(result.android, false); assert.equal(result.windows, true);
   assert.equal(result.reasons.android.baseline, androidSource.sha); assert.equal(result.reasons.windows.baseline, windowsSource.sha);
+});
+
+test('auto selection builds only Android for Android packaging changes against verified historical baselines', async t => {
+  const { deriveSource, createManifest, select } = await import(moduleUrl);
+  const root = fixture(t); commit(root); const source = deriveSource(root);
+  const directory = payloadDirectory(t, root, 'windows');
+  const windows = createManifest({ root, platform: 'windows', directory });
+  const selectors = ['Storage', 'Clover'].map(brand => {
+    const { manifest } = historicalAndroid(source, brand);
+    const assets = [...manifestAssets(windows), ...manifestAssets(manifest, brand).map(a => ({ ...a, id: a.id + 100 }))];
+    const api = publicationApi({ source, assets });
+    api.manifest = asset => asset.name.endsWith('android-release.json') ? manifest : windows;
+    return () => select({ root, repository: 'owner/repo', api });
+  });
+  commit(root, 'docs/release-notes.md');
+  for (const selectPlatform of selectors) {
+    const result = selectPlatform();
+    assert.deepEqual([result.android, result.windows], [false, false]);
+    assert.equal(result.reasons.android.baseline, source.sha);
+    assert.equal(result.reasons.windows.baseline, source.sha);
+  }
+  commit(root, 'scripts/package-android.mjs');
+  for (const selectPlatform of selectors) {
+    const result = selectPlatform();
+    assert.deepEqual([result.android, result.windows], [true, false]);
+    assert.deepEqual([result.android_changed, result.windows_changed], [true, false]);
+  }
 });
 
 test('manifest schema rejects traversal, control characters, case collisions, duplicates and stale versions', async t => {
@@ -357,6 +444,6 @@ test('version uses full committed Git count and refuses unborn/shallow history',
   main(['version', '--github-output', output], { root, output: () => {} });
   assert.match(readFileSync(output, 'utf8'), /version=0.1.2\ntag=v0.1.2\nsha=/);
   const shallow = join(root, 'shallow');
-  const r = spawnSync('git', ['clone', '--depth=1', `file://${root}`, shallow], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr);
+  const r = spawnSync('git', ['clone', '--no-local', '--depth=1', root, shallow], { encoding: 'utf8' }); assert.equal(r.status, 0, r.stderr);
   assert.throws(() => deriveSource(shallow), /[Ff]ull|shallow/);
 });

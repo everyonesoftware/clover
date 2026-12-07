@@ -118,7 +118,7 @@ jobs:
             adb -s emulator-5554 shell wm size 412x915
             adb -s emulator-5554 shell wm density 160
             bash apps/android/validate-device.sh emulator-5554
-      - name: Build signed Android release installers
+      - name: Build signed Android release APK
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:
           COMMIT_COUNT: ${{ steps.version.outputs.count }}
@@ -141,7 +141,7 @@ jobs:
           export CLOVER_KEYSTORE_PATH="$RUNNER_TEMP/clover-release.jks"
           trap 'rm -f "$CLOVER_KEYSTORE_PATH"' EXIT
           printf '%s' "$CLOVER_KEYSTORE_BASE64" | base64 --decode > "$CLOVER_KEYSTORE_PATH"
-          bash apps/android/gradlew -p apps/android :service:assembleRelease :browser:assembleRelease "-PcloverCommitCount=$COMMIT_COUNT" "-PcloverSourceCommit=$SOURCE_COMMIT" --no-daemon --max-workers=2
+          bash apps/android/gradlew -p apps/android :service:assembleRelease "-PcloverCommitCount=$COMMIT_COUNT" "-PcloverSourceCommit=$SOURCE_COMMIT" --no-daemon --max-workers=2
           node scripts/package-android.mjs --version "$RELEASE_VERSION" --directory dist/android
           node scripts/release.mjs manifest --platform android --directory dist/android
       - name: Retain Android test and GUI diagnostics
