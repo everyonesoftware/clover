@@ -9,6 +9,12 @@ import { spawnSync } from 'node:child_process';
 const root = resolve(import.meta.dirname, '..');
 const scratch = process.env.TMPDIR || tmpdir();
 
+test('the published Android app declares Clover as its launcher label', () => {
+  const manifest = readFileSync(join(root, 'apps/android/service/src/main/AndroidManifest.xml'), 'utf8');
+  assert.match(manifest, /<application\b[^>]*\bandroid:label="Clover"/);
+  assert.doesNotMatch(manifest, /<activity\b[^>]*\bandroid:label=/, 'the launcher inherits the app label');
+});
+
 test('pairing permission setup handles API 29 help status without swallowing ADB errors', () => {
   const script = readFileSync(join(root, 'apps/android/validate-device.sh'), 'utf8');
   const block = script.match(/^adb .*pm revoke .*CAMERA\n[\s\S]*?(?=^run_test service-pairing )/m)?.[0];

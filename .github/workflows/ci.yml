@@ -280,7 +280,7 @@ jobs:
           if [[ "$ANDROID_SUCCESS" == true ]]; then args+=(--android-directory dist/android); fi
           if [[ "$WINDOWS_SUCCESS" == true ]]; then args+=(--windows-directory dist/windows); fi
           node scripts/release.mjs publish "${args[@]}"
-      - name: Refresh current platform downloads
+      - name: Refresh downloads in release notes
         if: always() && !cancelled()
         env:
           GH_TOKEN: ${{ github.token }}

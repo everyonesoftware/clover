@@ -6,7 +6,7 @@
  <uses-feature android:name="android.hardware.camera.autofocus" android:required="false" />
  <queries><package android:name="com.everyonesoftware.clover.browser" /></queries>
  <permission android:name="com.everyonesoftware.clover.BIND_CLOVER" android:protectionLevel="signature" />
- <application android:label="Clover Service" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:dataExtractionRules="@xml/data_extraction_rules" android:allowBackup="false" android:supportsRtl="true">
+ <application android:label="Clover" android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher" android:dataExtractionRules="@xml/data_extraction_rules" android:allowBackup="false" android:supportsRtl="true">
   <activity android:name=".pairing.ui.PairingActivity" android:exported="true" android:theme="@style/Theme.CloverService" android:windowSoftInputMode="adjustResize">
    <intent-filter>
     <action android:name="android.intent.action.MAIN" />

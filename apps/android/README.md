@@ -100,9 +100,8 @@ native repository library. It stages only `Clover-0.1.N.apk` into a new or empty
 directory; the release manifest command adds `Clover-android-SHA256SUMS` and
 `clover-android-release.json`. No Browser release build or fixture APK is needed.
 The existing package ID and production key allow an in-place upgrade from a
-release-signed Clover Service without clearing its repository. The launcher still
-says **Clover Service** to distinguish it from an older Clover Browser that may
-still be installed.
+release-signed Clover Service without clearing its repository. The launcher says
+**Clover**; an older Clover Browser may still be installed separately.
 
 `node --test tests/android-release.test.mjs` runs SDK-independent mocked-boundary
 checks. With an installed SDK/JDK, set `CLOVER_ANDROID_GRADLE_TESTS=1` to also run
@@ -149,7 +148,7 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 The **Clover** header uses the clover mark. Its gear opens the app’s **Settings**, which shows the installed version and offers **Refresh paired devices**.
 
-Pairing requires Android 10 or later. Launch **Clover Service** (not Clover Browser) on both devices.
+Pairing requires Android 10 or later. Open **Clover** (not Clover Browser) on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
 

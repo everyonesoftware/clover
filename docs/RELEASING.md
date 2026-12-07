@@ -13,7 +13,7 @@ Pushes to main run automatically. Pull requests validate/build but never publish
 
 A failed platform never advances its publication baseline. Another successful platform may still publish; the overall workflow remains failed because of the failed build. Unchanged platforms keep their original release assets, source SHA and version. They are not copied or relabeled into a newer release. A docs-only/no-op push creates no empty release.
 
-The final serialized job also refreshes the root README and newest stable release's **Current downloads** table from verified platform publications, including a repair pass on main-branch docs-only/no-op runs. New Android rows link one Clover APK and its checksums. Historical two-APK rows retain the original assets and URLs until a newer Android publication replaces them in the table. See [current download discovery](CURRENT-DOWNLOADS.md) for read-only previews, write authorization and concurrency limits.
+The final serialized job refreshes the newest stable release's **Current downloads** table from verified platform publications, including a repair pass on main-branch docs-only/no-op runs. It does not rewrite the root README's GitHub Latest link. New Android rows link one Clover APK and its checksums. Historical two-APK rows retain the original assets and URLs until a newer Android publication replaces them in the table. See [current download discovery](CURRENT-DOWNLOADS.md) for read-only previews, write authorization and concurrency limits.
 
 ## Signing configuration and remaining activation
 

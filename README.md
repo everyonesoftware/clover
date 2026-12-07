@@ -1,23 +1,10 @@
 # Clover
 
-<!-- current-downloads:start -->
-## Current downloads
-
-Choose your platform. Each platform keeps its newest verified manifest-backed publication; versions may differ.
-
-| Platform | Version | Download | Status |
-| --- | --- | --- | --- |
-| Windows x64 | 0.1.76 | [Installer (.exe)](https://github.com/everyonesoftware/clover/releases/download/v0.1.76/CloverWindows-0.1.76-win-x64-Setup.exe) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.76/CloverWindows-0.1.76-win-x64-Setup.exe.sha256) | Unsigned; Windows may show an unknown-publisher/SmartScreen warning. |
-| Android | 0.1.76 | [Clover APK](https://github.com/everyonesoftware/clover/releases/download/v0.1.76/Clover-0.1.76.apk) · [SHA-256](https://github.com/everyonesoftware/clover/releases/download/v0.1.76/Clover-android-SHA256SUMS) | Signed with the release key. |
-
-Verify SHA-256 checksums before installation. Unchanged platforms retain their original release, version and source identity. These downloads are not an in-app update feed.
-<!-- current-downloads:end -->
-
-The tables refresh automatically after publication. See [current download discovery](docs/CURRENT-DOWNLOADS.md) for preview commands and refresh behavior.
+[Latest release](https://github.com/everyonesoftware/clover/releases/latest)
 
 ### Moving from Storage to Clover
 
-Clover has new Windows installer and Android package IDs. Install Clover separately (on Android, install Clover Service before Clover Browser). It does not upgrade a Storage installation in place or automatically carry over its repository, settings, app grants, or device pairings. Keep the old installation until you have exported and verified the content you need; uninstalling the old Android Service removes its private data. The current-downloads table continues to link to the original, unmodified assets until each platform publishes a Clover build.
+Clover has new Windows installer and Android package IDs. Install Clover separately from Storage. It does not upgrade a Storage installation in place or automatically carry over its repository, settings, app grants, or device pairings. Keep the old installation until you have exported and verified the content you need; uninstalling the old Android Service removes its private data.
 
 A native Windows/Android storage platform in development. Applications address logical Items, immutable ItemVersions and Collections through a device service—not filesystem repositories or other devices.
 

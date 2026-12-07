@@ -6,7 +6,7 @@ Status: Dan approved service-local C# and Kotlin repository engines with shared 
 
 The supplied engineering brief is the product specification. The initial product has native Windows and Android Clover Browser clients, independent device services, and no required cloud service. A web client is not part of the requested initial demonstration.
 
-At the time of the proposal, the original checkout had an unborn `main` branch and no application files. The toolchain and published-artifact state have changed since then; see [toolchain evidence](toolchains.md) and the [current downloads](../README.md#current-downloads).
+At the time of the proposal, the original checkout had an unborn `main` branch and no application files. The toolchain and published-artifact state have changed since then; see [toolchain evidence](toolchains.md) and the [latest release](https://github.com/everyonesoftware/clover/releases/latest).
 
 Music's Windows implementation uses WinUI, `ExtendsContentIntoTitleBar`, `SetTitleBar`, and caption colors. Reuse its native title-bar approach, not a web wrapper.
 

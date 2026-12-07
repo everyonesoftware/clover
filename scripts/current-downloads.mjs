@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { publishedBaseline, resolveTag, githubClient } from './release.mjs';
 import { spawnSync } from 'node:child_process';
-import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { writeFileSync, mkdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
@@ -58,7 +58,7 @@ function otherPublishers(api, currentRunId) {
   }
   throw Error('Actions pagination limit reached; refusing truncated inventory.');
 }
-export function refreshDownloads({ repository, api, publish = false, localReadme, currentRunId = process.env.GITHUB_RUN_ID ?? '' }) {
+export function refreshDownloads({ repository, api, publish = false, currentRunId = process.env.GITHUB_RUN_ID ?? '' }) {
   validateRepository(repository);
   if (publish && otherPublishers(api, currentRunId)) return { deferred: true };
   const releases = stableInventory(api);
@@ -70,12 +70,6 @@ export function refreshDownloads({ repository, api, publish = false, localReadme
     if (resolveTag(api, value.tag_name) !== value.target_commitish) throw Error('Release target tag/source mismatch.');
   };
   if (newest) checkTarget(target);
-  const branch = api.json('').default_branch;
-  if (typeof branch !== 'string' || !branch || /[\r\n\0]/.test(branch)) throw Error('Invalid default branch.');
-  const readmePath = `contents/README.md?ref=${encodeURIComponent(branch)}`;
-  const original = api.json(readmePath);
-  const remoteReadme = decodeReadme(original);
-  const readme = replaceDownloads(publish ? remoteReadme : (localReadme ?? remoteReadme), table, { readme: true });
   const releaseNotes = target ? replaceDownloads(target.body ?? '', table) : null;
   if (publish) {
     if (otherPublishers(api, currentRunId)) return { deferred: true };
@@ -91,30 +85,16 @@ export function refreshDownloads({ repository, api, publish = false, localReadme
       checkTarget(verified);
       if (verified.body !== releaseNotes || verified.tag_name !== target.tag_name) throw Error('Release readback mismatch.');
     }
-    if (readme !== remoteReadme) api.write('contents/README.md', 'PUT', { message: 'docs: refresh current platform downloads', branch, sha: original.sha, content: Buffer.from(readme).toString('base64') });
-    if (decodeReadme(api.json(readmePath)) !== readme) throw Error('README readback mismatch.');
   }
-  return { inventory, table, readme, releaseNotes, tag: target?.tag_name ?? null, published: publish };
+  return { inventory, table, releaseNotes, tag: target?.tag_name ?? null, published: publish };
 }
-function decodeReadme(value) {
-  if (value?.encoding !== 'base64' || typeof value.content !== 'string' || !/^[a-f0-9]{40}$/.test(value.sha)) throw Error('Invalid README content.');
-  const canonical = value.content.replaceAll('\n', '').replaceAll('\r', '');
-  const bytes = Buffer.from(canonical, 'base64'), text = bytes.toString('utf8');
-  if (bytes.toString('base64') !== canonical || !Buffer.from(text, 'utf8').equals(bytes)) throw Error('Invalid README base64/UTF-8 content.');
-  return text;
-}
-export function replaceDownloads(text, table, { readme = false } = {}) {
+export function replaceDownloads(text, table) {
   const start = '<!-- current-downloads:start -->', end = '<!-- current-downloads:end -->';
   const starts = text.split(start).length - 1, ends = text.split(end).length - 1;
   const block = `${start}\n${table}\n${end}`;
   if (starts || ends) {
     if (starts !== 1 || ends !== 1 || text.indexOf(end) < text.indexOf(start)) throw Error('Malformed current-downloads markers.');
     return text.slice(0, text.indexOf(start)) + block + text.slice(text.indexOf(end) + end.length);
-  }
-  if (readme) {
-    const heading = /^# [^\n]+\n/.exec(text);
-    if (!heading) throw Error('README must start with a title.');
-    return heading[0] + '\n' + block + '\n\n' + text.slice(heading[0].length);
   }
   return block + (text ? '\n\n' + text : '\n');
 }
@@ -154,10 +134,9 @@ export function main(argv = process.argv.slice(2), { run = spawnSync, output = t
     const result = run('gh', ['api', `repos/${repository}/${path}`, '--method', method, '--input', '-'], { encoding: 'utf8', shell: false, timeout: 120_000, maxBuffer: 4 * 1024 * 1024, input: JSON.stringify(data) });
     if (result.error || result.status !== 0) throw Error(`GitHub write failed: ${result.error?.message || result.stderr || result.status}`);
   };
-  const result = refreshDownloads({ repository, api, publish: Boolean(options['--publish']), localReadme: options['--publish'] ? undefined : readFileSync(new URL('../README.md', import.meta.url), 'utf8') });
+  const result = refreshDownloads({ repository, api, publish: Boolean(options['--publish']) });
   if (!result.deferred && options['--output-directory']) {
     const directory = resolve(options['--output-directory']); mkdirSync(directory, { recursive: true });
-    writeFileSync(join(directory, 'README.md'), result.readme);
     writeFileSync(join(directory, 'release-notes.md'), result.releaseNotes ?? '');
     writeFileSync(join(directory, 'downloads.json'), JSON.stringify(result.inventory, null, 2) + '\n');
   }

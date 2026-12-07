@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 
 const moduleUrl = new URL('../scripts/current-downloads.mjs', import.meta.url);
@@ -124,53 +124,50 @@ test('managed block replacement preserves surrounding text, bootstraps and rejec
   const start = '<!-- current-downloads:start -->', end = '<!-- current-downloads:end -->';
   const input = `# Storage\n\nBefore\n${start}\nold\n${end}\nAfter\n`;
   assert.equal(replaceDownloads(input, 'new'), input.replace('\nold\n', '\nnew\n'));
-  const created = replaceDownloads('# Storage\n\nKeep\n', 'new', { readme: true });
-  assert.match(created, /^# Storage\n\n<!-- current-downloads:start -->/); assert.ok(created.endsWith('Keep\n'));
+  const created = replaceDownloads('Keep notes', 'new');
+  assert.equal(created, `${start}\nnew\n${end}\n\nKeep notes`);
   assert.equal(replaceDownloads(created, 'new'), created);
-  assert.ok(replaceDownloads('Keep notes', 'new').endsWith('Keep notes'));
   for (const malformed of [start, end, end + start, start + start + end]) assert.throws(() => replaceDownloads(malformed, 'new'), /markers/);
   assert.match(renderDownloads({}), /Not yet published/);
 });
 
 function refreshFixture() {
   const f = fixture(); f.add(9, ['android']); f.add(12, ['windows']);
-  f.readme = '# Storage\n\nRemote branch prose\n'; f.sha = 'd'.repeat(40); f.writes = []; f.runs = [];
+  f.writes = []; f.runs = [];
   f.reads = []; f.hook = () => {};
   const originalJson = f.api.json;
   f.api.json = path => {
     f.reads.push(path); f.hook(path);
     if (path.startsWith('actions/runs?')) return { workflow_runs: structuredClone(f.runs) };
-    if (path === '') return { default_branch: 'main' };
-    if (path === 'contents/README.md?ref=main') return { encoding: 'base64', sha: f.sha, content: Buffer.from(f.readme).toString('base64') };
     const match = /^releases\/(\d+)$/.exec(path);
     if (match) return structuredClone(f.releases.find(r => r.id === Number(match[1])));
     return originalJson(path);
   };
   f.api.write = (path, method, data) => {
     f.writes.push({ path, method, data });
-    if (path === 'contents/README.md') {
-      assert.equal(data.sha, f.sha); assert.equal(data.branch, 'main');
-      f.readme = Buffer.from(data.content, 'base64').toString(); f.sha = 'e'.repeat(40);
-    } else {
-      assert.equal(method, 'PATCH'); assert.deepEqual(Object.keys(data), ['body']);
-      f.releases.find(r => path === `releases/${r.id}`).body = data.body;
-    }
+    assert.equal(method, 'PATCH'); assert.deepEqual(Object.keys(data), ['body']);
+    f.releases.find(r => path === `releases/${r.id}`).body = data.body;
   };
   return f;
 }
 
-test('preview is read-only and publication updates only newest numeric notes and exact remote branch README idempotently', async () => {
+test('publishing the download table does not read or write the repository README', async () => {
   const { refreshDownloads } = await import(moduleUrl);
   const f = refreshFixture();
-  const preview = refreshDownloads({ repository, api: f.api, localReadme: '# Storage\n\nLocal prose\n' });
-  assert.ok(preview.readme.includes('Local prose')); assert.equal(preview.tag, 'v0.1.12'); assert.equal(f.writes.length, 0);
-  const result = refreshDownloads({ repository, api: f.api, publish: true, localReadme: '# Stale\n' });
-  assert.ok(result.readme.includes('Remote branch prose')); assert.ok(!result.readme.includes('Stale'));
+  refreshDownloads({ repository, api: f.api, publish: true });
+  assert.deepEqual(f.writes.map(({ path, method }) => [path, method]), [['releases/12', 'PATCH']]);
+  assert.ok(!f.reads.some(path => path.startsWith('contents/')));
+});
+
+test('preview is read-only and publication updates only the newest numeric release notes idempotently', async () => {
+  const { refreshDownloads } = await import(moduleUrl);
+  const f = refreshFixture();
+  const preview = refreshDownloads({ repository, api: f.api });
+  assert.ok(preview.releaseNotes.endsWith('Notes 12\n')); assert.equal(preview.tag, 'v0.1.12'); assert.equal(f.writes.length, 0);
+  refreshDownloads({ repository, api: f.api, publish: true });
   assert.equal(f.releases[0].body, 'Notes 9\n'); assert.ok(f.releases[1].body.endsWith('Notes 12\n'));
-  assert.deepEqual(f.writes.map(w => [w.path, w.method]), [['releases/12', 'PATCH'], ['contents/README.md', 'PUT']]);
   assert.ok(f.reads.filter(p => p === 'releases/12').length >= 3);
-  assert.equal(f.reads.at(-1), 'contents/README.md?ref=main');
-  refreshDownloads({ repository, api: f.api, publish: true }); assert.equal(f.writes.length, 2);
+  refreshDownloads({ repository, api: f.api, publish: true }); assert.equal(f.writes.length, 1);
 });
 
 test('defers all other active main runs but excludes only exact owning run ID, with bounded pagination', async () => {
@@ -178,7 +175,7 @@ test('defers all other active main runs but excludes only exact owning run ID, w
   const f = refreshFixture(); f.runs = [{ id: 42, status: 'in_progress' }, { id: 43, status: 'queued' }];
   assert.deepEqual(refreshDownloads({ repository, api: f.api, publish: true, currentRunId: '42' }), { deferred: true });
   assert.equal(f.writes.length, 0);
-  f.runs.pop(); refreshDownloads({ repository, api: f.api, publish: true, currentRunId: '42' }); assert.equal(f.writes.length, 2);
+  f.runs.pop(); refreshDownloads({ repository, api: f.api, publish: true, currentRunId: '42' }); assert.equal(f.writes.length, 1);
   const g = refreshFixture(); g.runs = [{ id: 42, status: 'in_progress' }];
   assert.deepEqual(refreshDownloads({ repository, api: g.api, publish: true, currentRunId: '042' }), { deferred: true });
   const json = g.api.json; let pages = 0;
@@ -200,7 +197,7 @@ test('rejects changed release targets before writing and validates stable source
   assert.equal(f.writes.length, 1);
 });
 
-test('CLI defaults to read-only preview and writes three preview artifacts with honest empty rows', async t => {
+test('CLI defaults to read-only preview and writes only release notes and inventory artifacts', async t => {
   const { main } = await import(moduleUrl);
   const directory = mkdtempSync(join(process.env.TMPDIR, 'storage-downloads-test-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -208,35 +205,27 @@ test('CLI defaults to read-only preview and writes three preview artifacts with 
   const run = (cmd, args, options) => {
     assert.equal(cmd, 'gh'); assert.equal(options.shell, false); calls.push(args);
     const path = args[1];
-    assert.notEqual(path, `repos/${repository}/`, 'repository metadata uses canonical root endpoint');
-    const response = path.includes('/releases?') ? [] : path.endsWith('/contents/README.md?ref=main') ? { encoding: 'base64', sha: 'a'.repeat(40), content: Buffer.from('# Storage\n\nRemote\n').toString('base64') } : { default_branch: 'main' };
-    return { status: 0, stdout: JSON.stringify(response) };
+    assert.ok(path.includes('/releases?'), path);
+    return { status: 0, stdout: '[]' };
   };
   const result = main(['--repository', repository, '--output-directory', directory], { run, output: () => {} });
   assert.equal(result.published, false); assert.ok(calls.every(args => !args.includes('--method')));
-  assert.match(readFileSync(join(directory, 'README.md'), 'utf8'), /Not yet published/);
+  assert.deepEqual(readdirSync(directory).sort(), ['downloads.json', 'release-notes.md']);
   assert.equal(readFileSync(join(directory, 'release-notes.md'), 'utf8'), '');
   assert.equal(JSON.parse(readFileSync(join(directory, 'downloads.json'))).android, null);
   for (const argv of [[], ['--repository', repository], ['--repository', '../bad', '--publish'], ['--repository', repository, '--publish', '--publish']]) assert.throws(() => main(argv, { run, output: () => {} }));
 });
 
-test('publication refuses observable note edits, README conflicts, blocked branches and corrupt readbacks honestly', async () => {
+test('publication rejects concurrent note edits and fails on denied writes or mismatched readback', async () => {
   const { refreshDownloads } = await import(moduleUrl);
   const changed = refreshFixture(); let noteReads = 0;
   changed.hook = path => { if (path === 'releases/12' && ++noteReads === 2) changed.releases[1].body += 'Human edit'; };
   assert.throws(() => refreshDownloads({ repository, api: changed.api, publish: true }), /changed/i); assert.equal(changed.writes.length, 0);
-  for (const message of ['409 blob SHA changed', '403 protected branch']) {
-    const f = refreshFixture(), write = f.api.write;
-    f.api.write = (path, method, data) => { if (path === 'contents/README.md') throw Error(message); write(path, method, data); };
-    assert.throws(() => refreshDownloads({ repository, api: f.api, publish: true }), new RegExp(message));
-    assert.equal(f.writes.length, 1, 'partial completion is not reported as success');
-    f.api.write = write; refreshDownloads({ repository, api: f.api, publish: true }); assert.equal(f.writes.length, 2, 'rerun repairs only README');
-  }
-  for (const target of ['release', 'readme']) {
-    const f = refreshFixture(), write = f.api.write;
-    f.api.write = (path, method, data) => { write(path, method, data); if (target === 'release') f.releases[1].body = 'tampered'; else if (path === 'contents/README.md') f.readme = '# tampered\n'; };
-    assert.throws(() => refreshDownloads({ repository, api: f.api, publish: true }), /readback/i);
-  }
+  const f = refreshFixture(), write = f.api.write;
+  f.api.write = () => { throw Error('403 release write denied'); };
+  assert.throws(() => refreshDownloads({ repository, api: f.api, publish: true }), /403 release write denied/);
+  f.api.write = (path, method, data) => { write(path, method, data); f.releases[1].body = 'tampered'; };
+  assert.throws(() => refreshDownloads({ repository, api: f.api, publish: true }), /readback/i);
   const denied = refreshFixture(); denied.api.json = () => { throw Error('403 Actions denied'); };
   assert.throws(() => refreshDownloads({ repository, api: denied.api, publish: true }), /403/); assert.equal(denied.writes.length, 0);
 });
@@ -247,15 +236,5 @@ test('asset download counters changing during note preflight do not block safe b
   f.releases[1].assets = [{ download_count: 1 }];
   f.hook = path => { if (path === 'releases/12' && ++reads === 2) f.releases[1].assets[0].download_count++; };
   refreshDownloads({ repository, api: f.api, publish: true });
-  assert.equal(f.writes.length, 2); assert.equal(f.releases[1].assets[0].download_count, 2);
-});
-
-test('malformed remote README bytes fail closed before any publication', async () => {
-  const { refreshDownloads } = await import(moduleUrl);
-  for (const content of [Buffer.from('# Storage\n').toString('base64') + '@@@', Buffer.concat([Buffer.from('# Storage\n'), Buffer.from([0xff, 0xfe])]).toString('base64')]) {
-    const f = refreshFixture(), json = f.api.json;
-    f.api.json = path => path.startsWith('contents/') ? { encoding: 'base64', sha: 'a'.repeat(40), content } : json(path);
-    assert.throws(() => refreshDownloads({ repository, api: f.api, publish: true }), /README|UTF|base64/i);
-    assert.equal(f.writes.length, 0);
-  }
+  assert.equal(f.writes.length, 1); assert.equal(f.releases[1].assets[0].download_count, 2);
 });

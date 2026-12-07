@@ -144,7 +144,7 @@ test('all third-party actions are immutable commit pins and version derives from
  assert.match(text, /release\.mjs version/);
 });
 
-test('docs-only repair reaches serialized refresh without publishing absent artifacts or spawning another job', () => {
+test('docs-only repair refreshes release notes without publishing absent artifacts or rewriting the README', () => {
  const text = workflow(), release = job(text, 'release');
  const guard = /^    if: (.+)$/m.exec(release)[1];
  const evaluate = ({ validate = 'success', android = 'skipped', windows = 'skipped', ref = 'refs/heads/main', event = 'push', cancelled = false } = {}) => {
@@ -158,8 +158,11 @@ test('docs-only repair reaches serialized refresh without publishing absent arti
  assert.equal(evaluate({ validate: 'failure' }), false); assert.equal(evaluate({ event: 'pull_request' }), false); assert.equal(evaluate({ cancelled: true }), false);
  assert.equal(evaluate({ ref: 'refs/heads/feature' }), false);
  assert.match(release, /name: Publish successful platform inventories[^\n]*\n\s+if: success\(\) && \(needs.android.result == 'success' \|\| needs.windows.result == 'success'\)/);
- assert.match(release, /name: Refresh current platform downloads\n\s+if: always\(\) && !cancelled\(\)/);
+ assert.match(release, /name: Refresh downloads in release notes\n\s+if: always\(\) && !cancelled\(\)/);
  assert.match(release, /GH_TOKEN: \$\{\{ github.token \}\}/);
  assert.ok(release.trimEnd().endsWith('node scripts/current-downloads.mjs --repository "$GITHUB_REPOSITORY" --publish'));
  assert.match(job(text, 'validate'), /node --test .*tests\/current-downloads.test.mjs/);
+ const readme = fs.readFileSync(new URL('../README.md', import.meta.url), 'utf8');
+ assert.match(readme, /^\[Latest release\]\(https:\/\/github\.com\/everyonesoftware\/clover\/releases\/latest\)$/m);
+ assert.doesNotMatch(readme, /<!-- current-downloads:/);
 });
