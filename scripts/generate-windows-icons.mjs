@@ -1,4 +1,4 @@
-// Render the approved Android folder/engine artwork into Windows assets, without image dependencies.
+// Render the Browser folder and historical Windows engine artwork without image dependencies.
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,7 +14,8 @@ for (let i = 0; i < args.length; i += 2) {
 const application = options.get('--application') ?? 'browser';
 if (!['browser', 'service'].includes(application)) throw Error('Application must be browser or service.');
 const output = resolve(options.get('--output-directory') ?? resolve(root, `apps/windows/Clover.${application === 'browser' ? 'Browser' : 'Service'}/Assets`));
-const vector = readFileSync(resolve(root, `apps/android/${application}/src/main/res/drawable/ic_clover.xml`), 'utf8');
+const source = application === 'browser' ? 'apps/android/browser/src/main/res/drawable/ic_clover.xml' : 'scripts/assets/legacy-engine-vector.xml';
+const vector = readFileSync(resolve(root, source), 'utf8');
 if (!/android:viewportWidth="48"/.test(vector) || !/android:viewportHeight="48"/.test(vector)) throw Error('Unsupported Clover icon viewport.');
 // This is a narrow renderer, not an XML/VectorDrawable engine. Reject any
 // semantics (groups, alpha, strokes, etc.) that inkAt cannot reproduce.

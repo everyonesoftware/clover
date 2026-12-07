@@ -27,6 +27,8 @@ LAN requires both devices on the same direct private or link-local IPv4 subnet. 
 
 ### Legacy Android QR
 
+This flow is for older Android builds that still have **Compatibility options**. For current Android builds, use the peer QR flow above. Existing pairings do not need to be recreated.
+
 1. In the Windows Clover Service tray menu, open **Devices → + → Compatibility options → Add Android phone**. Select the PC's IPv4 address on the same local network as the phone, then choose **Show pairing QR**.
 2. Open Clover Service on Android 10 or later and scan the QR. The QR is single-use and expires within three minutes. Don't share or save the image.
 3. Compare the six-digit codes on both devices. Confirm the match on the phone and choose **Approve device** on Windows. If scanning is unavailable, cancel the QR offer and start **Add device → Manual LAN** on Windows; then enter the host's IPv4 address and TCP port in Android Clover Service. QR uses LAN and TCP 48553 only; for Tailscale, choose manual Tailscale on both devices. Manual entry does not bypass reachability or firewall requirements.

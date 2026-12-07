@@ -11,18 +11,16 @@ public releases. Both apps use one Service-owned private repository:
 
 ## Product icon inventory
 
-- Browser's canonical `browser/src/main/res/drawable/ic_clover.xml` remains the
-  approved folder, unchanged. Service's corresponding canonical vector is the
-  approved two-bay engine. Both use the 48-unit viewport, teal `#006B64` background
-  and `#E8FFFC` foreground. The engine's fixed dots and slots are decorative,
-  **not** live health, availability, or connectivity indicators.
+- Browser retains its teal folder. The shipped Clover app uses the Windows
+  Service's three-leaf `Clover.svg` artwork in mint (`#B3E4B5`) on the Windows
+  tray background (`#222623`), including in the pairing screen.
 - Both application manifests use `@mipmap/ic_launcher` for `icon` and `roundIcon`.
-  API-26 adaptive resources use a full-bleed teal background and centered,
+  API-26 adaptive resources use a full-bleed background and centered,
   transparent 108-unit foreground. API-33 resources additionally reference a
-  single-color glyph with transparent detail cutouts for themed icons. The same
+  single-color glyph for themed icons. The same
   glyph geometry is preserved inside the central adaptive safe area. Browser has
   its existing launcher activity. The Clover Service launcher opens only the
-  device pairing screen and uses the engine icon.
+  device pairing screen and uses the clover icon.
 - Browser's root top bar and shared Items/search/Queries empty-state illustration
   use the untinted canonical folder. Detail/collection navigation retains Back.
   Settings intentionally has no product header/About panel. Its updater uses text
@@ -149,21 +147,15 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 ## Add a device
 
+The **Clover** header uses the clover mark. Its gear opens the app’s **Settings**, which shows the installed version and offers **Refresh paired devices**.
+
 Pairing requires Android 10 or later. Launch **Clover Service** (not Clover Browser) on both devices.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Either device can request pairing. This saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
 
 If nearby discovery is unavailable, choose **Show QR code** on one device and **Scan QR code** on the other, both from **Add device**. The code expires within two minutes and can be used only once. Clover tries scoped Wi-Fi/Ethernet first, then an eligible active Tailscale route if it cannot reach the first endpoint before authentication. Both devices still need to approve the same six digits. A failed or rejected QR attempt does not fall back to compatibility pairing.
 
-### Compatibility pairing
-
-For an older Windows Service or legacy manual/QR enrollment, choose **Compatibility options** on Android. On newer Windows Services, the legacy Windows actions are under **Devices → + → Compatibility options**.
-
-- **Scan QR code:** on Windows, choose **Devices → Add Android phone** and show the pairing QR code. Both devices must be on the same local network. The existing QR format and enrollment port (TCP 48553) are unchanged.
-- **Enter address manually:** on Windows, choose **Add device**. On Android, select the matching **Local network (LAN)** or **Tailscale** option. For LAN, enter the PC hostname or IPv4 address. For Tailscale, enter the PC’s Tailscale IPv4 address. Use the matching TCP port (default 48553), or paste a `host:port` or `clover://host:port` endpoint. If a port is given both ways, it must match. IPv6 and website URLs are not supported.
-- **Tailscale:** first connect both devices to Tailscale and allow the Windows host's TCP port in your tailnet. Use the Windows Tailscale IPv4 address. Android does not resolve MagicDNS or other names in Tailscale mode: a changing VPN path could otherwise cause Android to use default-network DNS. LAN hostname entry is unchanged. Android checks for an active VPN with a Tailscale-style IPv4 source and a route to the eligible peer on that tunnel, then binds the connection to that Android network and source. It does not retry on the LAN. Android does not expose the active VPN app's owner UID to Clover, so these checks validate the VPN path, not the identity of the VPN package. Another VPN configured with the same addresses and routes can meet that check; it cannot replace the Clover code comparison and approvals.
-
-Compare all six digits on both screens. Confirm the match on Android, then approve the device on Windows. This saves the paired coordinator and does not copy files or extend Browser permissions. See the [device pairing contract](../../contracts/device-pairing.md).
+**Add device** shows the phone’s eligible LAN IPv4 addresses and active Tailscale-style VPN IPv4 address separately from nearby discovery. A displayed address does not mean Clover opened a listener there. The nearby TCP port is shown only while a scoped LAN listener is open. For a new pairing, update older Windows Services to a version that supports nearby or peer QR pairing. Existing legacy pairings and saved connections still work.
 
 ### Saved connections to a PC paired through compatibility mode
 

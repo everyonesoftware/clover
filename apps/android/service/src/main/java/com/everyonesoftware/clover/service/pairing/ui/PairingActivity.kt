@@ -51,7 +51,7 @@ import com.everyonesoftware.clover.service.pairing.PairingPeer
 import com.everyonesoftware.clover.service.pairing.PairingPortError
 import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
-import com.everyonesoftware.clover.service.pairing.PairingOutcome
+import com.everyonesoftware.clover.service.pairing.LocalPairingAddresses
 import com.everyonesoftware.clover.service.pairing.PeerCandidate
 import com.everyonesoftware.clover.service.pairing.PeerLanSession
 import com.everyonesoftware.clover.service.pairing.PeerQr
@@ -69,28 +69,23 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PairingActivity : ComponentActivity() {
-    private enum class Page { DEVICES, NEARBY, COMPATIBILITY, MANUAL, SCAN, JOIN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
+    private enum class Page { DEVICES, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
 
     private lateinit var backend: PairingBackend
     private lateinit var content: LinearLayout
     private var page = Page.DEVICES
     private var generation = 0
     private var scanner: PairingQrScanner? = null
-    private var attempt: Attempt? = null
     private var nearbyAttempt: NearbyAttempt? = null
     private var resumed = false
     private var connectionAttempt: PairingCancellation? = null
     private var resumeNotice: Int? = null
     private var visibleNotice: Int? = null
-    private var peerCamera = false
-    private var peerCameraAlreadyJoined = false
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (isFinishing || isDestroyed) return@registerForActivityResult
-        if (peerCamera && page == Page.NEARBY && nearbyAttempt == null) {
-            if (granted) scan(peer = true) else devices(R.string.pairing_camera_denied)
-        } else if (!peerCamera && page == Page.COMPATIBILITY) {
-            if (granted) scan() else compatibility(false, R.string.pairing_camera_denied)
+        if (page == Page.NEARBY && nearbyAttempt == null) {
+            if (granted) scan() else devices(R.string.pairing_camera_denied)
         }
     }
 
@@ -105,10 +100,9 @@ class PairingActivity : ComponentActivity() {
             override fun handleOnBackPressed() {
                 when (page) {
                     Page.DEVICES -> finish()
+                    Page.SETTINGS -> devices(visibleNotice)
                     Page.NEARBY -> if (nearbyAttempt == null) devices() else stopNearby()
-                    Page.SCAN -> if (peerCamera) backFromPeerScan() else compatibility(false)
-                    Page.MANUAL -> compatibility(false)
-                    Page.JOIN -> cancelJoin()
+                    Page.SCAN -> backFromPeerScan()
                     Page.CONNECTION_WORK -> cancelConnection()
                     else -> devices()
                 }
@@ -122,7 +116,6 @@ class PairingActivity : ComponentActivity() {
         super.onSaveInstanceState(outState)
         // Preserve only the warning, never the invitation, decision code or connection.
         outState.putBoolean(UNCERTAIN,
-            attempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
             nearbyAttempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
             resumeNotice == R.string.pairing_uncertain || visibleNotice == R.string.pairing_uncertain)
     }
@@ -138,18 +131,13 @@ class PairingActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
-        nearbyAttempt?.let {
-            it.openCompatibility = false
-            stopNearby()
-        }
+        if (nearbyAttempt != null) stopNearby()
         if (page == Page.SCAN) {
             generation++
             stopScanner()
             resumeNotice = R.string.pairing_cancelled
         }
-        attempt?.let {
-            resumeNotice = cancelAttempt(it)
-        }
+
         connectionAttempt?.cancel()
         super.onPause()
     }
@@ -157,7 +145,6 @@ class PairingActivity : ComponentActivity() {
     override fun onDestroy() {
         stopScanner()
         nearbyAttempt?.let { stopNearby(render = false) }
-        attempt?.let(::cancelAttempt)
         connectionAttempt?.cancel()
         generation++
         super.onDestroy()
@@ -194,7 +181,7 @@ class PairingActivity : ComponentActivity() {
                 content.removeView(paired)
                 if (supported && devices?.peerStoreUnavailable == false) {
                     add.isEnabled = true
-                    add.setOnClickListener { addNearby(coordinator != null) }
+                    add.setOnClickListener { addNearby() }
                 }
                 if (devices?.peerStoreUnavailable == true) status(R.string.pairing_peer_list_failed)
                 when {
@@ -230,37 +217,32 @@ class PairingActivity : ComponentActivity() {
         }
     }
 
-    private fun addNearby(alreadyJoined: Boolean) {
+    private fun addNearby() {
         if (page != Page.DEVICES || nearbyAttempt != null || !resumed) return
         layout(Page.NEARBY, R.string.pairing_add_device)
-        val session = NearbyAttempt(alreadyJoined)
+        val session = NearbyAttempt()
         nearbyAttempt = session
         val request = generation
         fun current() = resumed && !isFinishing && !isDestroyed && page == Page.NEARBY &&
             request == generation && nearbyAttempt === session && !session.stopping
 
-        status(R.string.pairing_nearby_help)
         section(R.string.pairing_local_details)
-        val addresses = status(R.string.pairing_opening_lan)
-        text(getString(R.string.pairing_tcp_port, PeerLanSession.PORT))
+        val lanAddress = status(R.string.pairing_reading_addresses)
+        val tailscaleAddress = status(R.string.pairing_no_tailscale).apply { visibility = View.GONE }
+        val port = text(getString(R.string.pairing_tcp_port, PeerLanSession.PORT)).apply { visibility = View.GONE }
         section(R.string.pairing_nearby_devices)
         val progress = status(R.string.pairing_searching)
         val candidates = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         content.addView(candidates, LinearLayout.LayoutParams(-1, -2))
         var shown = emptyList<PeerCandidate>()
         val qrActions = listOf(
-            deviceAction(R.string.pairing_show_qr, R.drawable.ic_pairing_scan) { switchNearby(alreadyJoined, scan = false) },
-            deviceAction(R.string.pairing_scan, R.drawable.ic_pairing_scan) { switchNearby(alreadyJoined, scan = true) },
+            deviceAction(R.string.pairing_show_qr, R.drawable.ic_pairing_scan) { switchNearby(scan = false) },
+            deviceAction(R.string.pairing_scan, R.drawable.ic_pairing_scan) { switchNearby(scan = true) },
         )
-        val options = deviceAction(R.string.pairing_compatibility_options) {}
-        options.setOnClickListener {
-            if (current() && !session.interacting) stopNearby(openCompatibility = true)
-        }
         button(R.string.pairing_cancel) { if (nearbyAttempt == null) devices() else stopNearby() }
 
         fun lockChoices(message: Int) {
             session.interacting = true
-            options.isEnabled = false
             qrActions.forEach { it.isEnabled = false }
             for (index in 0 until candidates.childCount) candidates.getChildAt(index).isEnabled = false
             progress.setText(message)
@@ -269,14 +251,21 @@ class PairingActivity : ComponentActivity() {
         io.execute {
             val message = try {
                 session.cancellation.check()
+                val local = try { backend.localAddresses() }
+                    catch (_: Exception) { LocalPairingAddresses(emptyList(), null) }
+                runOnUiThread {
+                    if (!current()) return@runOnUiThread
+                    lanAddress.text = if (local.lan.isEmpty()) getString(R.string.pairing_no_lan_address)
+                        else getString(R.string.pairing_lan_addresses, local.lan.joinToString(", "))
+                    tailscaleAddress.text = if (local.tailscale == null) getString(R.string.pairing_no_tailscale)
+                        else getString(R.string.pairing_tailscale_address, local.tailscale)
+                    tailscaleAddress.visibility = View.VISIBLE
+                }
                 backend.addPeers({ bindings, discovered ->
-                    val local = bindings.distinct().joinToString(", ")
                     val peers = discovered.distinctBy { it.fingerprint }
                     runOnUiThread {
                         if (!current()) return@runOnUiThread
-                        val localLabel = if (local.isEmpty()) getString(R.string.pairing_no_lan)
-                            else getString(R.string.pairing_lan_addresses, local)
-                        if (addresses.text != localLabel) addresses.text = localLabel
+                        port.visibility = if (bindings.isEmpty()) View.GONE else View.VISIBLE
                         if (session.interacting) return@runOnUiThread
                         val searching = getString(if (peers.isEmpty()) R.string.pairing_searching else R.string.pairing_tap_peer)
                         if (progress.text != searching) progress.text = searching
@@ -329,14 +318,10 @@ class PairingActivity : ComponentActivity() {
                 when {
                     !resumed -> resumeNotice = message
                     session.nextQr != null && message in quietNearbyResults -> session.nextQr?.invoke()
-                    session.openCompatibility && (message == R.string.pairing_cancelled || message == R.string.pairing_nearby_failed) ->
-                        compatibility(session.alreadyJoined)
                     message == R.string.pairing_nearby_failed && !session.interacting && request == generation -> {
-                        addresses.setText(R.string.pairing_no_lan)
+                        port.visibility = View.GONE
                         candidates.removeAllViews()
                         progress.setText(message)
-                        // Compatibility remains reachable with no LAN listener (for example, on Tailscale).
-                        options.setOnClickListener { if (page == Page.NEARBY) compatibility(session.alreadyJoined) }
                     }
                     else -> devices(message)
                 }
@@ -344,13 +329,12 @@ class PairingActivity : ComponentActivity() {
         }
     }
 
-    private fun switchNearby(alreadyJoined: Boolean, scan: Boolean) {
+    private fun switchNearby(scan: Boolean) {
         fun startQr() {
             if (scan) {
-                peerCameraAlreadyJoined = alreadyJoined
                 layout(Page.NEARBY, R.string.pairing_scan)
-                requestScan(peer = true)
-            } else runPeerQr(alreadyJoined, null)
+                requestScan()
+            } else runPeerQr(null)
         }
         val session = nearbyAttempt
         if (session == null) startQr()
@@ -362,13 +346,13 @@ class PairingActivity : ComponentActivity() {
 
     private fun backFromPeerScan() {
         devices()
-        addNearby(peerCameraAlreadyJoined)
+        addNearby()
     }
 
-    private fun runPeerQr(alreadyJoined: Boolean, scanned: PeerQr?) {
+    private fun runPeerQr(scanned: PeerQr?) {
         if (!resumed || nearbyAttempt != null) { scanned?.close(); return }
         layout(Page.NEARBY, R.string.pairing_add_device)
-        val session = NearbyAttempt(alreadyJoined)
+        val session = NearbyAttempt()
         nearbyAttempt = session
         val request = generation
         fun current() = resumed && !isFinishing && !isDestroyed && generation == request && nearbyAttempt === session && !session.stopping
@@ -457,11 +441,10 @@ class PairingActivity : ComponentActivity() {
             }
     }
 
-    private fun stopNearby(openCompatibility: Boolean = false, render: Boolean = true) {
+    private fun stopNearby(render: Boolean = true) {
         val session = nearbyAttempt ?: return
         if (session.stopping) return
         session.stopping = true
-        session.openCompatibility = openCompatibility
         session.selected.set(null)
         session.cancellation.cancel()
         session.decision.complete(false)
@@ -479,18 +462,6 @@ class PairingActivity : ComponentActivity() {
         ViewCompat.setAccessibilityHeading(this, true)
     }
 
-    private fun compatibility(alreadyJoined: Boolean, notice: Int? = null) {
-        layout(Page.COMPATIBILITY, R.string.pairing_compatibility_title)
-        notice?.let(::status)
-        if (alreadyJoined) {
-            status(R.string.pairing_single_pc)
-        } else {
-            text(getString(R.string.pairing_compatibility_help))
-            deviceAction(R.string.pairing_scan, R.drawable.ic_pairing_scan, filled = true) { requestScan() }
-            deviceAction(R.string.pairing_manual) { manual() }
-        }
-        button(R.string.pairing_cancel) { devices() }
-    }
 
     private fun firstPairing() {
         val icon = glyph(R.drawable.ic_pairing_pc, badge = true, size = 56)
@@ -500,8 +471,17 @@ class PairingActivity : ComponentActivity() {
             setTypeface(null, Typeface.BOLD)
             ViewCompat.setAccessibilityHeading(this, true)
         }
-        text(getString(R.string.pairing_intro)).setTextColor(getColor(R.color.service_muted))
-        text(getString(R.string.pairing_no_sync), size = 13f).setTextColor(getColor(R.color.service_muted))
+    }
+
+    private fun settings() {
+        val notice = visibleNotice
+        layout(Page.SETTINGS, R.string.pairing_settings)
+        visibleNotice = notice
+        @Suppress("DEPRECATION") // PackageInfoFlags requires API 33.
+        val version = packageManager.getPackageInfo(packageName, 0).versionName
+        version?.let { text(getString(R.string.pairing_current_version, it)) }
+        deviceAction(R.string.pairing_refresh, R.drawable.ic_pairing_refresh) { devices() }
+        button(R.string.pairing_back) { devices(visibleNotice) }
     }
 
     private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?) {
@@ -701,68 +681,53 @@ class PairingActivity : ComponentActivity() {
         connectionAttempt?.cancel()
     }
 
-    private fun requestScan(peer: Boolean = false) {
-        peerCamera = peer
+    private fun requestScan() {
         if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
-            if (peer) devices(R.string.pairing_camera_unavailable) else compatibility(false, R.string.pairing_camera_unavailable)
+            devices(R.string.pairing_camera_unavailable)
         } else if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) {
-            scan(peer)
+            scan()
         } else {
             requestCamera.launch(Manifest.permission.CAMERA)
         }
     }
 
-    private fun scan(peer: Boolean = false) {
+    private fun scan() {
         layout(Page.SCAN, R.string.pairing_scan)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        text(getString(if (peer) R.string.pairing_peer_scan_instructions else R.string.pairing_scan_instructions))
+        text(getString(R.string.pairing_peer_scan_instructions))
         val preview = PreviewView(this)
         content.addView(preview, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(240)))
         val rejected = text("").apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
             visibility = View.GONE
         }
-        if (!peer) button(R.string.pairing_manual) { manual() }
-        button(R.string.pairing_cancel) { if (peer) backFromPeerScan() else compatibility(false) }
+        button(R.string.pairing_cancel, ::backFromPeerScan)
         val request = generation
         fun current() = !isFinishing && !isDestroyed && page == Page.SCAN && request == generation
         val camera = PairingQrScanner(this, preview, onOffer = { input ->
             if (current()) {
                 val now = System.currentTimeMillis() / 1000
-                if (peer) {
-                    val invitation = try { PeerQr.parse(input, now) } catch (_: IOException) { null }
-                    if (invitation != null) runPeerQr(peerCameraAlreadyJoined, invitation) else devices(R.string.pairing_peer_scan_failed)
-                } else {
-                    val target = try { PairingTarget.parseQr(input, now) } catch (_: IOException) { null }
-                    if (target != null) connect(target) else compatibility(false, R.string.pairing_failed_scan)
-                }
+                val invitation = try { PeerQr.parse(input, now) } catch (_: IOException) { null }
+                if (invitation != null) runPeerQr(invitation) else devices(R.string.pairing_peer_scan_failed)
             }
-        }, accepts = { if (peer) it.startsWith(PeerQr.PREFIX) && it.length <= PeerQr.MAX_LENGTH
-            else it.startsWith("storage-pair-v1:") && it.length <= 259 }, onInvalid = {
+        }, accepts = { it.startsWith(PeerQr.PREFIX) && it.length <= PeerQr.MAX_LENGTH }, onInvalid = {
             if (current()) {
                 rejected.setText(R.string.pairing_not_offer)
                 rejected.visibility = View.VISIBLE
             }
-        }, onFailure = { if (current()) {
-            if (peer) devices(R.string.pairing_camera_unavailable) else compatibility(false, R.string.pairing_camera_unavailable)
-        } })
+        }, onFailure = { if (current()) devices(R.string.pairing_camera_unavailable) })
         scanner = camera
         camera.start()
     }
 
-    private fun manual(coordinator: PairingPeer? = null, refreshing: Boolean = false) {
-        if (coordinator == null) layout(Page.MANUAL, R.string.pairing_manual_title)
-        else {
-            layout(Page.CONNECTION_FORM, if (refreshing) R.string.connection_refresh else R.string.connection_add)
-            text(getString(R.string.pairing_device, coordinator.name))
-        }
+    private fun manual(coordinator: PairingPeer, refreshing: Boolean = false) {
+        layout(Page.CONNECTION_FORM, if (refreshing) R.string.connection_refresh else R.string.connection_add)
+        text(getString(R.string.pairing_device, coordinator.name))
         fun instructionsFor(tailscale: Boolean) = when {
             refreshing && tailscale -> R.string.connection_refresh_tailscale_instructions
             refreshing -> R.string.connection_refresh_instructions
-            coordinator != null && tailscale -> R.string.connection_tailscale_instructions
-            coordinator != null -> R.string.connection_lan_instructions
-            tailscale -> R.string.pairing_tailscale_instructions
-            else -> R.string.pairing_manual_instructions
+            tailscale -> R.string.connection_tailscale_instructions
+            else -> R.string.connection_lan_instructions
         }
         val choices = RadioGroup(this)
         fun choice(label: Int) = RadioButton(this).apply {
@@ -818,7 +783,7 @@ class PairingActivity : ComponentActivity() {
                 portField.error = getString(R.string.connection_refresh_port)
                 return
             }
-            if (coordinator == null) connect(target) else if (refreshing) connectionWork(R.string.connection_refreshing) { cancel ->
+            if (refreshing) connectionWork(R.string.connection_refreshing) { cancel ->
                 refreshSummary(checkNotNull(backend.refresh)(coordinator, target, cancel))
             } else connectionWork(R.string.connection_testing) { cancel ->
                 getString(R.string.connection_saved, routeLabel(backend.add(coordinator, target, cancel)))
@@ -827,111 +792,8 @@ class PairingActivity : ComponentActivity() {
         portField.setOnEditorActionListener { _, id, _ ->
             if (id == EditorInfo.IME_ACTION_GO) { submit(); true } else false
         }
-        button(when {
-            coordinator == null -> R.string.pairing_connect
-            refreshing -> R.string.connection_refresh_start
-            else -> R.string.connection_save
-        }, ::submit)
-        button(R.string.pairing_cancel) { if (coordinator == null) compatibility(false) else devices() }
-    }
-
-    private fun connect(target: PairingTarget) {
-        val fromCamera = target.offer != null
-        if (attempt != null || (if (fromCamera) page != Page.SCAN else page != Page.MANUAL)) {
-            target.offer?.secret?.fill(0)
-            return
-        }
-        val session = Attempt()
-        attempt = session
-        layout(Page.JOIN, R.string.pairing_connecting)
-        button(R.string.pairing_cancel, ::cancelJoin)
-        io.execute {
-            var detail: String? = null
-            val message = try {
-                if (!session.decision.isDone) {
-                    val confirm: (PairingChallenge) -> Boolean = { challenge ->
-                        runOnUiThread {
-                            if (attempt === session && !session.decision.isDone) compare(session, challenge)
-                        }
-                        session.decision.get(90, TimeUnit.SECONDS)
-                    }
-                    val outcome = backend.joinWithOutcome?.invoke(target, confirm, session.cancellation)
-                        ?: PairingOutcome(backend.join(target, confirm, session.cancellation), null)
-                    detail = when {
-                        outcome.automaticNegotiated && !outcome.automaticCompleted -> getString(R.string.pairing_routes_incomplete)
-                        else -> outcome.automaticallySaved?.let { routes ->
-                            if (routes.isEmpty()) getString(R.string.pairing_routes_none)
-                            else getString(R.string.pairing_routes_saved, routes.joinToString("\n", transform = ::routeLabel))
-                        }
-                    }
-                }
-                R.string.pairing_success
-            } catch (_: PairingDeclined) {
-                R.string.pairing_declined
-            } catch (_: PairingUncertain) {
-                R.string.pairing_uncertain
-            } catch (_: Exception) {
-                when {
-                    fromCamera -> R.string.pairing_failed_scan
-                    target.mode == PairingMode.TAILSCALE -> R.string.pairing_failed_tailscale
-                    else -> R.string.pairing_failed_manual
-                }
-            } finally {
-                target.offer?.secret?.fill(0)
-            }
-            runOnUiThread {
-                if (attempt !== session || isDestroyed) return@runOnUiThread
-                attempt = null
-                devices(message, detail)
-            }
-        }
-    }
-
-    private fun compare(session: Attempt, challenge: PairingChallenge) {
-        layout(Page.JOIN, R.string.pairing_confirm)
-        text(getString(R.string.pairing_confirm_instructions, challenge.peerName))
-        val spacedCode = challenge.code.toList().joinToString(" ")
-        text(spacedCode, size = 36f).apply {
-            typeface = Typeface.MONOSPACE
-            textDirection = View.TEXT_DIRECTION_LTR
-            contentDescription = getString(R.string.pairing_accessible_code, spacedCode)
-        }
-        button(R.string.pairing_match) {
-            if (attempt === session && session.decision.complete(true)) {
-                session.approved = true
-                layout(Page.JOIN, R.string.pairing_waiting)
-                button(R.string.pairing_cancel, ::cancelJoin)
-            }
-        }
-        button(R.string.pairing_mismatch) {
-            if (attempt === session && session.decision.complete(false)) {
-                // Let the wire send its rejection before the socket is closed.
-                layout(Page.JOIN, R.string.pairing_waiting)
-                button(R.string.pairing_cancel, ::cancelJoin)
-            }
-        }
-        button(R.string.pairing_cancel, ::cancelJoin)
-    }
-
-    private fun cancelJoin() {
-        attempt?.let {
-            if (it.approved) {
-                it.cancellation.cancel()
-                // The worker knows whether JoinSaved and route publication completed; the button does not.
-                layout(Page.JOIN, R.string.pairing_finishing)
-            } else devices(cancelAttempt(it))
-        }
-    }
-
-    private fun cancelAttempt(session: Attempt): Int {
-        attempt = null
-        session.cancellation.cancel()
-        session.decision.complete(false)
-        return when {
-            session.cancellation.confirmedEnrollment -> R.string.pairing_success
-            session.approved -> R.string.pairing_uncertain
-            else -> R.string.pairing_cancelled
-        }
+        button(if (refreshing) R.string.connection_refresh_start else R.string.connection_save, ::submit)
+        button(R.string.pairing_cancel) { devices() }
     }
 
     private fun stopScanner() {
@@ -971,7 +833,7 @@ class PairingActivity : ComponentActivity() {
             bar.addView(mark, LinearLayout.LayoutParams(dp(28), dp(28)))
             bar.addView(label(getString(R.string.pairing_app_name), 16f, bold = true),
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(9) })
-            iconAction(bar, R.drawable.ic_pairing_refresh, getString(R.string.pairing_refresh)) { devices() }
+            iconAction(bar, R.drawable.ic_pairing_settings, getString(R.string.pairing_settings)) { settings() }
         } else {
             text(getString(R.string.pairing_app_name), size = 18f).setTypeface(null, Typeface.BOLD)
         }
@@ -1148,13 +1010,7 @@ class PairingActivity : ComponentActivity() {
 
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
 
-    private class Attempt {
-        val cancellation = PairingCancellation()
-        val decision = CompletableFuture<Boolean>()
-        var approved = false
-    }
-
-    private class NearbyAttempt(val alreadyJoined: Boolean) {
+    private class NearbyAttempt {
         val cancellation = PairingCancellation()
         val decision = CompletableFuture<Boolean>()
         val confirming = AtomicBoolean()
@@ -1163,7 +1019,6 @@ class PairingActivity : ComponentActivity() {
         var interacting = false
         var approved = false
         var stopping = false
-        var openCompatibility = false
         var nextQr: (() -> Unit)? = null
 
         fun dismissDialog() {
@@ -1179,9 +1034,9 @@ class PairingActivity : ComponentActivity() {
         internal val productionBackend: (Context) -> PairingBackend = { context ->
             val pairing = AndroidPairing(context)
             PairingBackend(pairing::list, pairing::routes, pairing::addConnection,
-                pairing::removeConnection, pairing::checkConnection, pairing::removePairing, pairing::joinWithOutcome,
+                pairing::removeConnection, pairing::checkConnection, pairing::removePairing,
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
-                listDevices = pairing::listDevices, join = pairing::join,
+                listDevices = pairing::listDevices, localAddresses = pairing::localPairingAddresses,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr)
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
@@ -1200,14 +1055,13 @@ internal class PairingBackend(
     val remove: (PairingPeer, SavedConnection) -> Unit = { _, _ -> error("No remove backend") },
     val check: (PairingPeer, PairingCancellation) -> SavedConnection = { _, _ -> error("No check backend") },
     val unpair: ((PairingPeer) -> Unit)? = null,
-    val joinWithOutcome: ((PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingOutcome)? = null,
     val reopen: ReopenListener? = null,
     val refresh: ((PairingPeer, PairingTarget, PairingCancellation) -> AutomaticRouteSetup.Exchange)? = null,
     val addPeers: AddPeers = { _, _, _, cancellation -> cancellation.await(CompletableFuture<Unit>()) },
     val listDevices: () -> PairingDevices = { PairingDevices(list()) },
+    val localAddresses: () -> LocalPairingAddresses = { LocalPairingAddresses(emptyList(), null) },
     val showPeerQr: ((String?) -> Unit, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
     val scanPeerQr: (PeerQr, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
-    val join: (PairingTarget, (PairingChallenge) -> Boolean, PairingCancellation) -> PairingPeer,
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

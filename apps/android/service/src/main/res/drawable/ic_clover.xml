@@ -1,6 +1,15 @@
 <vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="48dp" android:height="48dp" android:viewportWidth="48" android:viewportHeight="48">
- <path android:fillColor="#006B64" android:pathData="M8,4h32a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4H8a4,4 0,0 1,-4 -4V8a4,4 0,0 1,4 -4" />
- <path android:fillColor="#E8FFFC" android:pathData="M14,13h20a2,2 0,0 1,2 2v6a2,2 0,0 1,-2 2H14a2,2 0,0 1,-2 -2v-6a2,2 0,0 1,2 -2M14,26h20a2,2 0,0 1,2 2v6a2,2 0,0 1,-2 2H14a2,2 0,0 1,-2 -2v-6a2,2 0,0 1,2 -2" />
- <!-- Fixed decorative drive details, not live health or connectivity indicators. -->
- <path android:fillColor="#006B64" android:pathData="M16,17h8v2h-8zM16,30h8v2h-8zM32.5,18a1.5,1.5 0,1 0,-3 0a1.5,1.5 0,1 0,3 0M32.5,31a1.5,1.5 0,1 0,-3 0a1.5,1.5 0,1 0,3 0" />
+ <path android:fillColor="@color/clover_icon_background" android:pathData="M8,4h32a4,4 0,0 1,4 4v32a4,4 0,0 1,-4 4H8a4,4 0,0 1,-4 -4V8a4,4 0,0 1,4 -4" />
+ <group android:scaleX="0.6" android:scaleY="0.6" android:translateX="4.8" android:translateY="4.8">
+  <path android:strokeColor="#B3E4B5" android:strokeWidth="3.6" android:strokeLineCap="round" android:pathData="M32 33C31 42 33 51 27 57" />
+  <group android:translateX="32" android:translateY="33">
+   <path android:fillColor="#B3E4B5" android:pathData="M0 0C-3-5-14-9-14-17C-14-25-5-28 0-22C5-28 14-25 14-17C14-9 3-5 0 0Z" />
+   <group android:rotation="112">
+    <path android:fillColor="#B3E4B5" android:pathData="M0 0C-3-5-14-9-14-17C-14-25-5-28 0-22C5-28 14-25 14-17C14-9 3-5 0 0Z" />
+   </group>
+   <group android:rotation="-112">
+    <path android:fillColor="#B3E4B5" android:pathData="M0 0C-3-5-14-9-14-17C-14-25-5-28 0-22C5-28 14-25 14-17C14-9 3-5 0 0Z" />
+   </group>
+  </group>
+ </group>
 </vector>

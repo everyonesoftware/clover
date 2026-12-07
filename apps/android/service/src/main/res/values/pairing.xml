@@ -6,57 +6,53 @@
     <string name="pairing_show_qr_failed">This QR code is no longer available. Check your network and open a new code.</string>
     <string name="pairing_peer_scan_instructions">Scan the QR code shown in Clover’s Add Device screen on the other device.</string>
     <string name="pairing_peer_scan_failed">Couldn’t pair with this QR code. Check Wi-Fi or Tailscale and ask the other device to show a new code.</string>
-    <string name="pairing_app_name">Clover Service</string>
+    <string name="pairing_app_name">Clover</string>
     <string name="pairing_devices">Your devices</string>
     <string name="pairing_add_device">Add device</string>
-    <string name="pairing_single_pc">This phone can have one compatibility pairing at a time. Remove that pairing before adding another older PC.</string>
-    <string name="pairing_intro">Open Add device in Clover Service on both devices.</string>
-    <string name="pairing_no_sync">Pairing doesn’t sync or transfer files.</string>
+
+
     <string name="pairing_loading">Checking paired devices…</string>
     <string name="pairing_no_devices">No paired devices</string>
     <string name="pairing_list_failed">Couldn’t read the paired devices. Try refreshing the list before pairing again.</string>
     <string name="pairing_peer_list_failed">Couldn’t read nearby pairings. Existing compatibility connections are still available.</string>
     <string name="pairing_refresh">Refresh paired devices</string>
+    <string name="pairing_settings">Settings</string>
+    <string name="pairing_current_version">Current version: %1$s</string>
+    <string name="pairing_back">Back</string>
     <string name="pairing_device">%1$s · Paired Windows PC</string>
     <string name="pairing_paired_pc">Paired Windows PC</string>
     <string name="pairing_peer_device">Paired device</string>
     <string name="pairing_peer_routes">Verified routes from this device to %1$s</string>
     <string name="pairing_peer_routes_loading">Reading saved routes…</string>
-    <string name="pairing_nearby_help">Open Add device in Clover Service on both devices on the same local network. Either device can send a pairing request.</string>
-    <string name="pairing_local_details">This device’s pairing details</string>
-    <string name="pairing_opening_lan">Opening LAN listeners…</string>
-    <string name="pairing_no_lan">No LAN listener addresses available.</string>
-    <string name="pairing_lan_addresses">LAN addresses: %1$s</string>
-    <string name="pairing_tcp_port">TCP port: %1$d</string>
+    <string name="pairing_local_details">This device’s network addresses</string>
+    <string name="pairing_reading_addresses">Reading network addresses…</string>
+    <string name="pairing_no_lan_address">LAN IPv4: Not available</string>
+    <string name="pairing_lan_addresses">LAN IPv4: %1$s</string>
+    <string name="pairing_no_tailscale">Tailscale IPv4: Not available</string>
+    <string name="pairing_tailscale_address">Tailscale IPv4: %1$s</string>
+    <string name="pairing_tcp_port">Nearby LAN TCP port: %1$d</string>
     <string name="pairing_nearby_devices">Nearby devices</string>
     <string name="pairing_searching">Looking for nearby devices…</string>
     <string name="pairing_tap_peer">Tap a nearby device to send a pairing request.</string>
     <string name="pairing_candidate">%1$s · LAN · %2$s</string>
     <string name="pairing_request_sent">Waiting for a pairing response…</string>
-    <string name="pairing_nearby_failed">Couldn’t complete nearby pairing. Make sure Add device is open on both devices and check the local network.</string>
-    <string name="pairing_compatibility_options">Compatibility options</string>
-    <string name="pairing_compatibility_title">Compatibility pairing</string>
-    <string name="pairing_compatibility_help">Use these options only for a Windows PC using the older QR or manual pairing flow.</string>
+    <string name="pairing_nearby_failed">Nearby pairing is unavailable. Check Wi-Fi or try pairing with a QR code.</string>
     <string name="pairing_device_options">Options for %1$s</string>
     <string name="pairing_scan">Scan QR code</string>
     <string name="pairing_requires_android_10">Pairing requires Android 10 or later.</string>
-    <string name="pairing_manual">Enter address manually</string>
-    <string name="pairing_manual_title">Enter the PC’s address</string>
+
     <string name="pairing_lan">Local network (LAN)</string>
     <string name="pairing_tailscale">Tailscale</string>
-    <string name="pairing_manual_instructions">On the PC, open the legacy Add device offer for Local network. If the PC has Compatibility options, open those first. Use the address and port shown on the PC. Both devices must be on the same local network.</string>
-    <string name="pairing_tailscale_instructions">Connect both devices to Tailscale. On the PC, open the legacy Add device offer for Tailscale. If the PC has Compatibility options, open those first. Enter its Tailscale IPv4 address and the matching port.</string>
+
     <string name="pairing_address">PC hostname or IP address</string>
     <string name="pairing_address_error">Enter the Windows PC hostname or IP address.</string>
     <string name="pairing_tailscale_address_error">Enter the Windows PC’s Tailscale IPv4 address.</string>
     <string name="pairing_port">TCP port (default 48553)</string>
     <string name="pairing_port_error">Use port 1–65535. If the address also includes a port, the two ports must match.</string>
-    <string name="pairing_connect">Connect</string>
-    <string name="pairing_scan_instructions">On the PC, open Clover Service and choose Add Android phone. If the PC has Compatibility options, open those first. Point the camera at the QR code.</string>
+
     <string name="pairing_not_offer">That isn’t a Clover pairing QR code.</string>
-    <string name="pairing_camera_unavailable">The camera is unavailable. You can still enter the PC’s address manually.</string>
-    <string name="pairing_camera_denied">Camera access wasn’t granted. You can still enter the PC’s address manually.</string>
-    <string name="pairing_connecting">Connecting to the Windows PC…</string>
+    <string name="pairing_camera_unavailable">The camera is unavailable. You can show a QR code on this device instead.</string>
+    <string name="pairing_camera_denied">Camera access wasn’t granted. You can show a QR code on this device instead.</string>
     <string name="pairing_confirm">Do these codes match?</string>
     <string name="pairing_confirm_instructions">Check that this code matches the one shown by Clover Service on %1$s. Approve on both devices only if the codes match.</string>
     <string name="pairing_accessible_code">Confirmation code: %1$s</string>
@@ -66,9 +62,7 @@
     <string name="pairing_cancel">Cancel</string>
     <string name="pairing_cancelled">Pairing cancelled.</string>
     <string name="pairing_declined">Pairing was declined. No trust was added by this attempt.</string>
-    <string name="pairing_failed_manual">Couldn’t pair with the PC. Check the address, port, local network, and the Add device screen on the PC.</string>
-    <string name="pairing_failed_tailscale">Couldn’t pair over Tailscale. Check that Tailscale is connected and permits Clover Service to reach the PC’s address and port. If the name fails, try the PC’s Tailscale IPv4 address.</string>
-    <string name="pairing_failed_scan">Couldn’t pair with this QR code. Check the local network and request a new code on the PC.</string>
+
     <string name="pairing_uncertain">Pairing could not be confirmed. Check the device lists on both devices before trying again.</string>
     <string name="pairing_success">Device paired.</string>
     <string name="connection_list">Saved connections</string>
@@ -97,14 +91,13 @@
     <string name="connection_rejected">Couldn’t verify the paired PC and Clover network. No further routes were tried.</string>
     <string name="connection_failed">Couldn’t complete the connection operation. Refresh paired devices to review saved connections.</string>
     <string name="pairing_finishing">Finishing pairing…</string>
-    <string name="pairing_routes_none">This phone didn’t save an automatic connection. You can add one manually.</string>
-    <string name="pairing_routes_saved">Connections verified and saved on this phone:\n%1$s</string>
+
     <string name="pairing_remove">Remove pairing</string>
     <string name="pairing_remove_named">Remove pairing with %1$s?</string>
     <string name="pairing_remove_description">Remove this PC’s trust and saved connections from this phone? This won’t change the PC or remove files.</string>
     <string name="pairing_remove_peer_description">Remove this device’s trust from this phone? This won’t change the other device or remove files.</string>
 
-    <string name="pairing_routes_incomplete">Automatic connection setup did not finish. The PC is still paired.</string>
+
     <string name="connection_listen">Open LAN listener</string>
     <string name="connection_listen_tailscale">Open Tailscale listener</string>
     <string name="connection_tools">Connection tools</string>

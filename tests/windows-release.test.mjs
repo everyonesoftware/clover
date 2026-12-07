@@ -118,16 +118,17 @@ test('icon renderer refuses unsupported transforms, alpha, strokes and unknown r
  mkdirSync(join(directory,'scripts'),{recursive:true});
  writeFileSync(join(directory,'scripts/generate-windows-icons.mjs'),read('scripts/generate-windows-icons.mjs'));
  for(const application of ['browser','service']){
-  const resource=join(directory,`apps/android/${application}/src/main/res/drawable`);
+  const source=application==='browser' ? 'apps/android/browser/src/main/res/drawable/ic_clover.xml' : 'scripts/assets/legacy-engine-vector.xml';
+  const resource=join(directory,source.slice(0,source.lastIndexOf('/')));
   mkdirSync(resource,{recursive:true});
-  const vector=read(`apps/android/${application}/src/main/res/drawable/ic_clover.xml`);
+  const vector=read(source);
   for(const modified of [
    vector.replace('<path','<group android:translateX="2"><path').replace('</vector>','</group></vector>'),
    vector.replace('<path','<path android:fillAlpha="0.5"'),
    vector.replace('<path','<path android:strokeWidth="2" android:strokeColor="#FFFFFF"'),
    vector.replace('<vector ','<vector android:alpha="0.5" '),
   ]){
-   writeFileSync(join(resource,'ic_clover.xml'),modified);
+   writeFileSync(join(directory,source),modified);
    const result=spawnSync(process.execPath,[join(directory,'scripts/generate-windows-icons.mjs'),'--application',application,'--output-directory',join(directory,'out')],{encoding:'utf8',timeout:30000});
    assert.notEqual(result.status,0,'Unsupported rendering semantics must fail closed');
    assert.match(result.stderr,/Unsupported Clover icon/);
