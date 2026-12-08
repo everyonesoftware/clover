@@ -39,6 +39,8 @@ internal static class PeerSessionTransportTests
         Need(lateWorker.Task.IsCompletedSuccessfully && report.Contains("LAN UDP responder: SocketException (10013") &&
             report.Contains("LAN: 1 eligible binding(s), 1 listening") && report.Contains("UDP discovery socket: Open") &&
             report.Contains("Methods with replies seen: Broadcast") && !report.Contains(error.Message) &&
+            report.Contains("Managed stack (no file paths):") && report.Contains(nameof(DiscoveryDiagnosticsAsync)) &&
+            !report.Contains("PeerSessionTransportTests.cs") &&
             !report.Contains("127.0.0.") && !report.Contains("Private") && !report.Contains(new string('A', 64)),
             "The named LAN worker and safe pre-teardown state must survive a discovery fault before pairing selection");
         Console.WriteLine("PASS discovery worker diagnostics retained pre-teardown state without peer identifiers");
@@ -59,7 +61,8 @@ internal static class PeerSessionTransportTests
         canceled.Cancel();
         try { await cancelRun; throw new Exception("Missing cancellation"); }
         catch (OperationCanceledException) when (canceled.IsCancellationRequested) { }
-        Need(quiet.Report().Contains("First session failure: None recorded"), "Ordinary cancellation must not record a shutdown fault");
+        Need(quiet.Report().Contains("First session failure: None recorded") && !quiet.Report().Contains("Managed stack"),
+            "Ordinary cancellation must not record a shutdown fault or stack");
         Console.WriteLine("PASS cancellation does not copy shutdown noise as a worker failure");
 
         using var ingressStop = new CancellationTokenSource(TimeSpan.FromSeconds(5));

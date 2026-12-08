@@ -89,41 +89,62 @@ internal static class PairingDiscovery
 
     internal static async Task AdvertiseAsync(string name, CancellationToken ct, PairingEndpoint? endpoint = null,
         IReadOnlyList<PairingLanScope>? peerScopes = null, string? fingerprint = null, Action? ready = null,
-        Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null, Func<PairingLanScope, IPAddress, bool>? lanLive = null)
+        Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null, Func<PairingLanScope, IPAddress, bool>? lanLive = null,
+        Action<string, Exception>? reportFault = null)
     {
         ct.ThrowIfCancellationRequested();
-        var scopes = peerScopes ?? (endpoint is null ? PairingLanScope.Current() : new[] { endpoint.Scope });
-        using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
-        if (OperatingSystem.IsWindows()) socket.ExclusiveAddressUse = true;
-        if (tailQuery is not null) socket.SendTimeout = 200; // Bound the synchronous Winsock ancillary send.
-        socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
-        socket.Bind(new IPEndPoint(IPAddress.Any, UdpPort));
-        ready?.Invoke();
-        await AdvertiseAsync(name, scopes, socket, ct, fingerprint, tailQuery, lanLive).ConfigureAwait(false);
+        string? stage = "read discovery scopes";
+        try
+        {
+            var scopes = peerScopes ?? (endpoint is null ? PairingLanScope.Current() : new[] { endpoint.Scope });
+            stage = "create discovery socket";
+            using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            stage = "configure discovery socket";
+            if (OperatingSystem.IsWindows()) socket.ExclusiveAddressUse = true;
+            if (tailQuery is not null) socket.SendTimeout = 200; // Bound the synchronous Winsock ancillary send.
+            socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+            stage = "bind discovery socket";
+            socket.Bind(new IPEndPoint(IPAddress.Any, UdpPort));
+            stage = "signal discovery readiness";
+            ready?.Invoke();
+            stage = null; // The receive loop reports its own stage.
+            await AdvertiseAsync(name, scopes, socket, ct, fingerprint, tailQuery, lanLive, reportFault).ConfigureAwait(false);
+        }
+        catch (Exception error) when (stage is not null && reportFault is not null &&
+            !ct.IsCancellationRequested && error is not OperationCanceledException)
+        {
+            ReportResponderFault(reportFault, stage, error);
+            throw;
+        }
     }
 
     internal static async Task AdvertiseAsync(string name, IReadOnlyList<PairingLanScope> scopes, Socket socket,
         CancellationToken ct, string? fingerprint = null, Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null,
-        Func<PairingLanScope, IPAddress, bool>? lanLive = null)
+        Func<PairingLanScope, IPAddress, bool>? lanLive = null, Action<string, Exception>? reportFault = null)
     {
-        string label = PairingLanProtocol.DisplayName(name);
-        var packet = new byte[(fingerprint is null ? PairingLanProtocol.PacketSize : PairingLanProtocol.PeerPacketSize) + 1];
-        var localAddresses = scopes.Select(s => s.Address).ToHashSet();
         var replies = new Dictionary<PairingLanScope, Socket>();
+        string stage = "prepare discovery receive loop";
         try
         {
+            string label = PairingLanProtocol.DisplayName(name);
+            var packet = new byte[(fingerprint is null ? PairingLanProtocol.PacketSize : PairingLanProtocol.PeerPacketSize) + 1];
+            var localAddresses = scopes.Select(s => s.Address).ToHashSet();
             while (true)
             {
                 ct.ThrowIfCancellationRequested();
+                stage = "receive datagram";
                 var received = await ReceiveAsync(socket, packet, ct).ConfigureAwait(false);
+                stage = "inspect packet metadata and query";
                 if (received is not { } query || query.RemoteEndPoint is not IPEndPoint peer || peer.Port == 0 ||
                     localAddresses.Contains(peer.Address)) continue;
                 if (tailQuery is not null && fingerprint is not null &&
                     PairingLanProtocol.TryReadPeerQuery(packet.AsSpan(0, query.ReceivedBytes), out var tailNonce, tailnet: true))
                 {
+                    stage = "Tailscale scope check";
                     if (tailQuery(query.PacketInformation.Address, query.PacketInformation.Interface, peer.Address) is { } tail)
                     {
                         ct.ThrowIfCancellationRequested();
+                        stage = "Tailscale reply";
                         try { PairingTailscaleUdp.Reply(socket, tail.Scope, peer, PairingLanProtocol.PeerReply(tailNonce, label, fingerprint, tailnet: true)); }
                         catch (SocketException) when (!ct.IsCancellationRequested) { /* No unscoped reply. */ }
                     }
@@ -140,19 +161,25 @@ internal static class PairingDiscovery
                 // private subnet on a different interface does not qualify this packet.
                 foreach (var scope in scopes)
                 {
+                    stage = "match LAN ingress";
                     if (query.PacketInformation.Interface != scope.InterfaceIndex || !scope.ContainsHost(peer.Address) ||
                         !(scope.Address.Equals(query.PacketInformation.Address) ||
-                          Equals(scope.Broadcast, query.PacketInformation.Address)) || lanLive?.Invoke(scope, peer.Address) == false) continue;
+                          Equals(scope.Broadcast, query.PacketInformation.Address))) continue;
+                    stage = scope.Address.Equals(query.PacketInformation.Address) ? "LAN unicast scope check" : "LAN broadcast scope check";
+                    if (lanLive?.Invoke(scope, peer.Address) == false) continue;
                     try
                     {
+                        stage = "open scoped LAN reply socket";
                         if (!replies.TryGetValue(scope, out var replySocket))
                         {
                             replySocket = OpenUdp(scope, broadcast: false);
                             replies.Add(scope, replySocket);
                         }
+                        stage = "encode LAN reply";
                         byte[] response = fingerprint is null ? PairingLanProtocol.Reply(nonce, label)
                             : capability ? PairingLanProtocol.CapabilityReply(nonce, label, fingerprint, acceptsIncomingPairing: true)
                             : PairingLanProtocol.PeerReply(nonce, label, fingerprint);
+                        stage = "send LAN reply";
                         await replySocket.SendToAsync(response, SocketFlags.None, peer, ct)
                             .ConfigureAwait(false);
                     }
@@ -161,10 +188,21 @@ internal static class PairingDiscovery
                 }
             }
         }
+        catch (Exception error) when (reportFault is not null && !ct.IsCancellationRequested && error is not OperationCanceledException)
+        {
+            ReportResponderFault(reportFault, stage, error);
+            throw;
+        }
         finally
         {
             foreach (var reply in replies.Values) reply.Dispose();
         }
+    }
+
+    private static void ReportResponderFault(Action<string, Exception> report, string stage, Exception error)
+    {
+        try { report($"LAN UDP responder / {stage}", error); }
+        catch (Exception) { /* A diagnostic must not replace the original socket failure. */ }
     }
 
     internal static Task<IReadOnlyList<NearbyDevice>> FindAsync(CancellationToken ct) =>

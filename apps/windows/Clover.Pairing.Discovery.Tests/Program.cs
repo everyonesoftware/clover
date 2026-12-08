@@ -14,6 +14,8 @@ using Clover.Service.Pairing;
     ("Tailscale search only probes eligible nodes and retires route-loss bindings", TailscaleTests.SearchScope),
     ("real UDP solicitation and source-address response", TestUdp),
     ("real peer UDP discovery returns the selected address and fingerprint", () => TestUdpCore(new string('A', 64))),
+    ("real LAN solicitation attributes a responder failure to its live scope check", TestResponderFaultStage),
+    ("an occupied UDP discovery socket is attributed to the responder bind", TestResponderBindFaultStage),
     ("UDP scan ignores foreign rounds and malformed packets and deduplicates replies", TestIgnoredReplies),
     ("manual UDP accepts only the exact target and matching nonce, including an ephemeral reply port", TestManualUdp),
     ("manual UDP entry rejects noncanonical literals and invalid ports", TestManualProbeInput),
@@ -268,6 +270,50 @@ static async Task TestUdpCore(string? fingerprint)
         await stop.CancelAsync();
         await Throws<OperationCanceledException>(() => advertising);
     }
+}
+
+static async Task TestResponderBindFaultStage()
+{
+    using var occupied = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    if (OperatingSystem.IsWindows()) occupied.ExclusiveAddressUse = true;
+    occupied.Bind(new IPEndPoint(IPAddress.Any, PairingDiscovery.UdpPort));
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    (string Stage, Exception Error)? first = null;
+    bool ready = false;
+    try
+    {
+        await PairingDiscovery.AdvertiseAsync("Fixture", stop.Token, peerScopes: [], ready: () => ready = true,
+            reportFault: (stage, error) => { first ??= (stage, error); throw new IOException("fixture reporter failed"); });
+        throw new Exception("Expected the occupied UDP port to reject the responder bind");
+    }
+    catch (SocketException error)
+    {
+        Check(!ready && first is { Stage: "LAN UDP responder / bind discovery socket" } && ReferenceEquals(first.Value.Error, error),
+            "The original bind failure must be attributed before the responder signals readiness");
+    }
+}
+
+static async Task TestResponderFaultStage()
+{
+    var senderScope = LoopbackScope("127.0.0.1");
+    var responder = LoopbackScope("127.0.0.2");
+    using var inbound = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    inbound.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+    inbound.Bind(new IPEndPoint(IPAddress.Any, 0));
+    using var sender = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    sender.Bind(new IPEndPoint(senderScope.Address, 0));
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    var fault = new InvalidOperationException("fixture scope failure");
+    (string Stage, Exception Error)? first = null;
+    var advertising = PairingDiscovery.AdvertiseAsync("Fixture", [responder], inbound, stop.Token,
+        fingerprint: new string('A', 64), lanLive: (_, _) => throw fault,
+        reportFault: (stage, error) => { first ??= (stage, error); throw new IOException("fixture reporter failed"); });
+    var query = PairingLanProtocol.CapabilityQuery(Guid.NewGuid());
+    await sender.SendToAsync(query, SocketFlags.None, new IPEndPoint(responder.Address, ((IPEndPoint)inbound.LocalEndPoint!).Port), stop.Token);
+    try { await advertising; throw new Exception("Expected responder fault"); }
+    catch (InvalidOperationException error) when (ReferenceEquals(error, fault)) { }
+    Check(first is { Stage: "LAN UDP responder / LAN unicast scope check" } && ReferenceEquals(first.Value.Error, fault),
+        "A valid incoming LAN packet must attribute the first responder failure to the live scope check without wrapping the exception");
 }
 
 static async Task TestIgnoredReplies()

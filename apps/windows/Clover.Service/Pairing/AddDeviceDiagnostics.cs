@@ -1,10 +1,12 @@
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Net.Sockets;
 using System.Reflection;
+using System.Runtime.InteropServices;
 
 namespace Clover.Service.Pairing;
 
-// The copy path stores only counts, fixed state labels and exception classification.
+// The copy path stores counts, fixed labels, exception classification and managed method names.
 // It never formats a peer, endpoint, displayed detail string or exception message.
 internal sealed class AddDeviceDiagnostics
 {
@@ -17,6 +19,7 @@ internal sealed class AddDeviceDiagnostics
     private bool udpOpen, stopped;
     private PeerDiscoveryMethod methods;
     private string? failure;
+    private string? failureStack;
 
     internal void SetLanBindings(int eligible, int listening)
     {
@@ -57,7 +60,29 @@ internal sealed class AddDeviceDiagnostics
             };
             failure = $"{worker}: {error.GetType().Name} ({code})";
             stopped = true;
+            try { failureStack = DescribeStack(error); }
+            catch (Exception) { failureStack = "  Not available"; } // A diagnostic must not interrupt session teardown.
         }
+    }
+
+    private static string DescribeStack(Exception error)
+    {
+        var lines = new List<string>();
+        Exception? cause = error;
+        for (int depth = 0; cause is not null && depth < 3; depth++, cause = cause.InnerException)
+        {
+            if (depth != 0) lines.Add($"Caused by: {cause.GetType().Name} (0x{cause.HResult:X8})");
+            var trace = new StackTrace(cause, fNeedFileInfo: false);
+            for (int i = 0; i < Math.Min(trace.FrameCount, 24); i++)
+            {
+                var frame = trace.GetFrame(i)!;
+                var method = frame.GetMethod();
+                if (method is null) continue;
+                int offset = frame.GetILOffset();
+                lines.Add($"  at {method.DeclaringType?.FullName}.{method.Name}" + (offset < 0 ? "" : $" (IL 0x{offset:X})"));
+            }
+        }
+        return lines.Count == 0 ? "  Not available" : string.Join(Environment.NewLine, lines);
     }
 
     internal string Report()
@@ -73,12 +98,14 @@ internal sealed class AddDeviceDiagnostics
                 "Clover Add Device diagnostics",
                 $"Clover build: {CloverBuild}",
                 $"Windows build: {Environment.OSVersion.Version}",
+                $"Runtime: {RuntimeInformation.FrameworkDescription}, {RuntimeInformation.ProcessArchitecture}",
                 $"State: {(stopped ? "Before session stopped" : "Current session")}",
                 $"LAN: {lan}",
                 $"UDP discovery socket: {(udpOpen ? "Open (1)" : "Not reported open (0)")}",
                 $"Tailscale: {tail}",
                 $"Methods with replies seen: {(methods == PeerDiscoveryMethod.None ? "None yet" : methods)}",
-                $"First session failure: {failure ?? "None recorded"}");
+                $"First session failure: {failure ?? "None recorded"}" + (failureStack is null ? "" :
+                    $"{Environment.NewLine}Managed stack (no file paths):{Environment.NewLine}{failureStack}"));
         }
     }
 }
