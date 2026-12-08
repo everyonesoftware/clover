@@ -23,8 +23,19 @@ internal static class DevicesXamlContract
         if (!view.Contains("title.InactiveForegroundColor = title.ButtonInactiveForegroundColor = inactiveText;", StringComparison.Ordinal) ||
             !view.Contains("title.ResetToDefault();", StringComparison.Ordinal))
             throw new Exception("Devices captions must distinguish inactive windows and defer to Windows in high contrast.");
-        foreach (Match binding in Regex.Matches(view, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
-            RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
+        var local = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "PairingWindow.LocalDevice.cs"));
+        foreach (var source in new[] { view, local })
+            foreach (Match binding in Regex.Matches(source, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
+                RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
+        var heading = root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "DevicesHeading");
+        RequireType("PairActions", "Grid");
+        if ((string?)heading.Attribute("Text") != "Devices" ||
+            (string?)heading.Parent?.Element(ui + "Grid.ColumnDefinitions")?.Elements().Last().Attribute("Width") != "Auto")
+            throw new Exception("Devices needs its own heading with a trailing slot for Add Device.");
+        RequireType("LocalDeviceDetails", "StackPanel");
+        RequireType("LocalStorageUsed", "ProgressBar");
+        RequireType("LocalSensors", "Expander");
+        RequireType("LocalSystem", "Expander");
         if (names.ContainsKey("DevicesCommands"))
             throw new Exception("The retired Devices footer must not reserve a row for pairing commands.");
         RequireType("WorkflowBack", "ContentControl");

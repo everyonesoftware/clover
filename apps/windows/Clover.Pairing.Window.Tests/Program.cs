@@ -2,7 +2,28 @@ using System.Collections.Concurrent;
 using System.Net;
 using Clover.Service.Pairing;
 
+LocalSystemVolumeTests.Run();
+
 // Execute the real controller and posted callbacks through a portable semantic view.
+foreach (string outcome in new[] { "Peer", "Empty", "Failed read" })
+{
+    var manager = new PairingManager { Devices = outcome == "Peer" ? [new("Studio PC", false)] : [], FailRead = outcome == "Failed read" };
+    using var queue = new BlockingCollection<Action>();
+    var view = new TestPairingView();
+    using var window = new PairingWindowController(manager, view, queue.Add, () => true);
+    window.Open();
+    if (!view.HasText("This Device") || view.Peers.SelectedIndex != 0 || !view.DeviceRows.SequenceEqual(["This Device"]))
+        throw new Exception("Opening Devices must immediately select and show This Device, before paired rows load.");
+    if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing device list callback.");
+    loaded();
+    var rows = outcome == "Peer" ? new[] { "This Device", "Studio PC" } : ["This Device"];
+    if (!view.HasText("This Device") || view.Peers.SelectedIndex != 0 || !view.DeviceRows.SequenceEqual(rows) ||
+        view.HasText("More device actions") || view.HasText("No paired devices yet."))
+        throw new Exception($"Local details must remain selected ahead of paired actions and rows ({outcome}).");
+    if (view.HasText("Couldn't read the paired devices") != (outcome == "Failed read"))
+        throw new Exception("The local inventory must not hide a paired-list read failure.");
+}
+Console.WriteLine("This Device is immediately selected before paired rows, remains local, and preserves read errors.");
 PeerEnrollmentWindowTests.Run();
 
 foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
@@ -25,7 +46,7 @@ foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     Dispatch();
     view.Click("Refresh routes");
     view.Click("Manual LAN");
@@ -64,16 +85,16 @@ const string Warning = "Pairing could not be confirmed. Check the paired-device 
     window.Open();
     if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing device inventory");
     loaded();
-    if (!view.HasText("No device selected.") || view.HasText("Trusted listener") ||
+    if (!view.HasText("This Device") || view.HasText("Trusted listener") ||
         !view.HasText("Add Device"))
-        throw new Exception("Devices should start with an empty detail panel and only the host pairing action.");
-    view.Select(TestPairingView.PeersName, 1);
+        throw new Exception("Devices should start with an local detail panel and only the host pairing action.");
+    view.Select(TestPairingView.PeersName, 2);
     if (!view.HasText($"Routes from {Environment.MachineName} to Travel PC") ||
         view.HasText("Routes from " + Environment.MachineName + " to Studio PC"))
         throw new Exception("Only the selected device should own the route panel.");
     view.Click("Close device details");
-    if (!view.HasText("No device selected.") || !view.Focused(TestPairingView.PeersName))
-        throw new Exception("Closing details should clear selection and return focus to the list.");
+    if (!view.HasText("This Device") || !view.Focused(TestPairingView.PeersName))
+        throw new Exception("Closing details should select This Device and return focus to the list.");
 }
 foreach (string outcome in new[] { "Cancel", "Close", "Dispose", "Delete", "Stale menu" })
 {
@@ -90,7 +111,7 @@ foreach (string outcome in new[] { "Cancel", "Close", "Dispose", "Delete", "Stal
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 1);
+    view.Select(TestPairingView.PeersName, 2);
     Dispatch();
     if (!view.HasText("More device actions") || view.HasText("Delete device"))
         throw new Exception("Delete must be behind the selected device's ellipsis.");
@@ -98,7 +119,7 @@ foreach (string outcome in new[] { "Cancel", "Close", "Dispose", "Delete", "Stal
     if (outcome == "Stale menu")
     {
         var stale = view.Capture("Delete device");
-        view.Select(TestPairingView.PeersName, 0);
+        view.Select(TestPairingView.PeersName, 1);
         Dispatch();
         stale();
         if (view.Pending is not null || manager.RemovedDevices.Count != 0)
@@ -122,7 +143,7 @@ foreach (string outcome in new[] { "Cancel", "Close", "Dispose", "Delete", "Stal
             Dispatch();
             confirm.Decision.SetResult(true);
             Dispatch();
-            if (!view.HasText("No device selected.")) throw new Exception("Late approval changed the new window.");
+            if (!view.HasText("This Device")) throw new Exception("Late approval changed the new window.");
             break;
         case "Dispose":
             window.Dispose();
@@ -137,8 +158,8 @@ foreach (string outcome in new[] { "Cancel", "Close", "Dispose", "Delete", "Stal
             Dispatch(); // Worker result.
             Dispatch(); // Read back the list.
             if (!manager.RemovedDevices.SequenceEqual([selected]) || !manager.Devices.SequenceEqual([other]) ||
-                !view.HasText("No device selected.") || !view.Focused(TestPairingView.PeersName) || view.HasText("was removed from this PC"))
-                throw new Exception("Delete must remove only the selected identity, clear details and restore list focus without a success banner.");
+                !view.HasText("This Device") || !view.Focused(TestPairingView.PeersName) || view.HasText("was removed from this PC"))
+                throw new Exception("Delete must remove only the selected identity, restore local details and list focus without a success banner.");
             continue;
     }
     if (manager.RemovedDevices.Count != 0 || !manager.Devices.SequenceEqual([other, selected]))
@@ -160,11 +181,11 @@ foreach (bool wrongIdentity in new[] { false, true })
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     if (!wrongIdentity) view.Click("Close device details");
     Dispatch();
     if (wrongIdentity ? !view.Disabled("Add connection") || !view.HasText("Couldn't read routes")
-        : !view.HasText("No device selected.") || view.HasText("Test connections"))
+        : !view.HasText("This Device") || view.HasText("Test connections"))
         throw new Exception("Route loading must reject the wrong identity and retire results when details close.");
 }
 Console.WriteLine("Route identity and stale detail readback guards passed.");
@@ -183,12 +204,12 @@ Console.WriteLine("Route identity and stale detail readback guards passed.");
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     Dispatch();
     if (!view.Disabled("Add connection") || !view.Disabled("Test connections") ||
         !view.HasText("pair again") || view.Disabled("Open trusted listener"))
         throw new Exception("An older hosted peer must explain why adding is unavailable but still allow listening.");
-    view.Select(TestPairingView.PeersName, 1);
+    view.Select(TestPairingView.PeersName, 2);
     Dispatch();
     if (view.Disabled("Add connection") || view.Disabled("Test connections") || view.HasText("pair again"))
         throw new Exception("The current same-name peer must retain its saved-route controls.");
@@ -208,7 +229,7 @@ Console.WriteLine("Legacy hosted add guidance and current peer route controls pa
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     if (!view.HasText("Test connections")) throw new Exception("A hosted QR peer's verified routes must be shown in its details.");
     Dispatch();
     if (view.Disabled("Test connections")) throw new Exception("Saved hosted route is not testable.");
@@ -229,7 +250,7 @@ foreach (bool host in new[] { true, false })
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     Dispatch(); // Read the selected device's routes before starting an action.
     if (host)
     {
@@ -303,7 +324,7 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     Dispatch(); // Read the selected device's routes before opening the listener picker.
     view.Click("Open trusted listener");
     view.Click("LAN and Tailscale");
@@ -357,7 +378,7 @@ foreach (bool host in new[] { false, true })
     }
     window.Open();
     Dispatch();
-    view.Select(TestPairingView.PeersName, 0);
+    view.Select(TestPairingView.PeersName, 1);
     Dispatch();
     view.Click(host ? "Open trusted listener" : "Add connection");
     if (!view.HasText("Tailscale") || manager.UpdatePeers is not null)

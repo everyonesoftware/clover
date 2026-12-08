@@ -6,6 +6,7 @@
     <color name="service_accent">#A8DFC5</color>
     <color name="service_divider">#40505B</color>
     <color name="service_tile">#344653</color>
+    <color name="service_detail_card">#293943</color>
     <color name="service_action_border">#4F726A</color>
 
     <style name="Theme.CloverService" parent="android:style/Theme.Material.NoActionBar">

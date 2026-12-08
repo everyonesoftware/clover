@@ -10,6 +10,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
 import android.text.InputType
@@ -17,11 +18,13 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityNodeInfo
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageView
+import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.PopupMenu
 import android.widget.RadioButton
@@ -72,7 +75,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PairingActivity : ComponentActivity() {
-    private enum class Page { DEVICES, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
+    private enum class Page { DEVICES, THIS_DEVICE, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
 
     private lateinit var backend: PairingBackend
     private lateinit var content: LinearLayout
@@ -85,6 +88,10 @@ class PairingActivity : ComponentActivity() {
     private var connectionAttempt: PairingCancellation? = null
     private var resumeNotice: Int? = null
     private var visibleNotice: Int? = null
+    private lateinit var devicesFrame: LinearLayout
+    private lateinit var devicesScroll: ScrollView
+    private var localView: ThisDeviceView? = null
+    private var closeLocal: (() -> Unit)? = null
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (isFinishing || isDestroyed) return@registerForActivityResult
@@ -103,7 +110,8 @@ class PairingActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when (page) {
-                    Page.DEVICES -> finish()
+                    Page.DEVICES -> closeLocal?.invoke() ?: finish()
+                    Page.THIS_DEVICE -> closeLocal?.invoke()
                     Page.SETTINGS -> devices(visibleNotice)
                     Page.NEARBY -> if (nearbyAttempt == null) devices() else stopNearby()
                     Page.SCAN -> backFromPeerScan()
@@ -113,15 +121,17 @@ class PairingActivity : ComponentActivity() {
             }
         })
         // This exported launcher never consumes intent data, extras or restored secrets.
-        devices(if (savedInstanceState?.getBoolean(UNCERTAIN) == true) R.string.pairing_uncertain else null)
+        devices(if (savedInstanceState?.getBoolean(UNCERTAIN) == true) R.string.pairing_uncertain else null,
+            showLocal = savedInstanceState?.getBoolean(LOCAL_OPEN) == true)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        // Preserve only the warning, never the invitation, decision code or connection.
+        // Preserve the warning and the local page, never an invitation, code or connection.
         outState.putBoolean(UNCERTAIN,
             nearbyAttempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
             resumeNotice == R.string.pairing_uncertain || visibleNotice == R.string.pairing_uncertain)
+        outState.putBoolean(LOCAL_OPEN, localView != null)
     }
 
     override fun onResume() {
@@ -155,16 +165,33 @@ class PairingActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun devices(notice: Int? = null, detail: String? = null) {
+    private fun devices(notice: Int? = null, detail: String? = null, restoreLocalFocus: Boolean = false,
+        showLocal: Boolean = false) {
         layout(Page.DEVICES, R.string.pairing_devices)
         val header = row()
         header.addView(label(getString(R.string.pairing_devices), 27f, bold = true).apply {
             ViewCompat.setAccessibilityHeading(this, true)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        val add = deviceAction(R.string.connection_add_short, R.drawable.ic_pairing_plus, header = header) {}.apply {
-            contentDescription = getString(R.string.pairing_add_device)
+        val add = iconAction(header, R.drawable.ic_pairing_plus, getString(R.string.pairing_add_device)) { addNearby() }.apply {
             isEnabled = false
         }
+        val local = compactRow(R.drawable.ic_device_phone, getString(R.string.this_device),
+            LocalDeviceSpecs.model ?: getString(R.string.this_device_unknown), action = true).apply {
+            minimumHeight = dp(58)
+            setPaddingRelative(dp(5), dp(6), dp(10), dp(6))
+            addView(glyph(R.drawable.ic_pairing_chevron, badge = false, size = 18).apply { rotation = -90f })
+            contentDescription = getString(R.string.this_device)
+            isFocusable = true
+            val selection = StateListDrawable().apply {
+                addState(intArrayOf(android.R.attr.state_selected), shape(12, getColor(R.color.service_detail_card)).apply {
+                    setStroke(dp(1), getColor(R.color.service_action_border))
+                })
+                addState(intArrayOf(), shape(12))
+            }
+            background = RippleDrawable(ColorStateList.valueOf(0x339ECFB6), selection, shape(12, Color.WHITE))
+            setOnClickListener { showThisDevice(this, notice, detail) }
+        }
+        if (restoreLocalFocus) local.requestFocus()
         visibleNotice = notice
         notice?.let { status(it) }
         detail?.let { text(it).accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
@@ -184,20 +211,17 @@ class PairingActivity : ComponentActivity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed || page != Page.DEVICES || request != generation) return@runOnUiThread
                 content.removeView(paired)
-                if (supported && devices?.peerStoreUnavailable == false) {
-                    add.isEnabled = true
-                    add.setOnClickListener { addNearby() }
-                }
+                add.isEnabled = supported && devices?.peerStoreUnavailable == false
                 if (devices?.peerStoreUnavailable == true) status(R.string.pairing_peer_list_failed)
                 when {
                     peers == null -> status(R.string.pairing_list_failed)
-                    peers.isEmpty() && devices?.peerStoreUnavailable != true -> firstPairing()
-                    else -> {
+                    peers.isNotEmpty() -> {
                         val peerRoutes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
                         var selection = 0
                         for (peer in peers) {
                             val canRemove = supported && backend.unpair != null && (peer == coordinator || peer.networkId == emptyNetwork)
                             val selectPeer: (() -> Unit)? = if (supported && peer.networkId == emptyNetwork) ({
+                                closeLocal?.invoke()
                                 val selected = ++selection
                                 showPeerRoutes(peerRoutes, peer, null, loading = true)
                                 io.execute {
@@ -218,6 +242,48 @@ class PairingActivity : ComponentActivity() {
                         if (supported && coordinator != null) showConnections(coordinator, routes)
                     }
                 }
+            }
+        }
+        if (showLocal) local.performClick()
+    }
+
+    @Suppress("DEPRECATION") // The window display on API 26–29.
+    private fun showThisDevice(row: LinearLayout, notice: Int?, detail: String?) {
+        if (localView != null) return
+        val width = resources.configuration.screenWidthDp
+        val wide = width >= 760
+        val moveFocus = row.hasFocus()
+        if (!wide) {
+            layout(Page.THIS_DEVICE, R.string.this_device)
+            content.setPadding(0, 0, 0, 0)
+            visibleNotice = notice
+            closeLocal = { devices(notice, detail, restoreLocalFocus = !content.isInTouchMode) }
+        }
+        val view = ThisDeviceView(this, columns = wide && width >= 900) { closeLocal?.invoke() }
+        localView = view
+        if (wide) {
+            val divider = View(this).apply { setBackgroundColor(getColor(R.color.service_divider)) }
+            val pane = ScrollView(this).apply { addView(view) }
+            devicesScroll.layoutParams = LinearLayout.LayoutParams(dp(290), -1)
+            devicesFrame.addView(divider, LinearLayout.LayoutParams(dp(1), -1))
+            devicesFrame.addView(pane, LinearLayout.LayoutParams(0, -1, 1f))
+            row.isSelected = true
+            closeLocal = {
+                closeLocal = null
+                localView = null
+                devicesFrame.removeView(pane)
+                devicesFrame.removeView(divider)
+                devicesScroll.layoutParams = LinearLayout.LayoutParams(-1, -1)
+                row.isSelected = false
+                if (!row.isInTouchMode) row.requestFocus()
+            }
+        } else content.addView(view, LinearLayout.LayoutParams(-1, -2))
+        if (moveFocus) view.backButton.requestFocus()
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.mode else windowManager.defaultDisplay.mode
+        localIo.execute {
+            val snapshot = LocalDeviceSpecs.read(applicationContext, mode)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && localView === view) view.show(snapshot)
             }
         }
     }
@@ -446,15 +512,6 @@ class PairingActivity : ComponentActivity() {
     }
 
 
-    private fun firstPairing() {
-        val icon = glyph(R.drawable.ic_pairing_pc, badge = true, size = 56)
-        content.addView(icon)
-        text(getString(R.string.pairing_no_devices), size = 21f).apply {
-            setPadding(0, dp(12), 0, dp(5))
-            setTypeface(null, Typeface.BOLD)
-            ViewCompat.setAccessibilityHeading(this, true)
-        }
-    }
 
     private fun settings() {
         val notice = visibleNotice
@@ -788,6 +845,8 @@ class PairingActivity : ComponentActivity() {
         addDeviceView?.close()
         addDeviceView = null
         stopScanner()
+        localView = null
+        closeLocal = null
         page = next
         visibleNotice = null
         generation++
@@ -800,13 +859,19 @@ class PairingActivity : ComponentActivity() {
             isFillViewport = true
             addView(content)
         }
-        ViewCompat.setOnApplyWindowInsetsListener(scroll) { view, insets ->
+        val root = if (next == Page.DEVICES) LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            addView(scroll, LinearLayout.LayoutParams(-1, -1))
+            devicesFrame = this
+            devicesScroll = scroll
+        } else scroll
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
             val safe = insets.getInsets(WindowInsetsCompat.Type.systemBars() or
                 WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime())
             view.setPadding(safe.left, safe.top, safe.right, safe.bottom)
             insets
         }
-        setContentView(scroll)
+        setContentView(root)
         if (next != Page.SCAN) window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
         content.requestFocus()
         if (next == Page.DEVICES) {
@@ -819,16 +884,21 @@ class PairingActivity : ComponentActivity() {
             bar.addView(label(getString(R.string.pairing_app_name), 16f, bold = true),
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(9) })
             iconAction(bar, R.drawable.ic_pairing_settings, getString(R.string.pairing_settings)) { settings() }
-        } else if (!addDevice) {
+        } else if (!addDevice && next != Page.THIS_DEVICE) {
             text(getString(R.string.pairing_app_name), size = 18f).setTypeface(null, Typeface.BOLD)
         }
-        if (next != Page.DEVICES && !addDevice) {
+        if (next != Page.DEVICES && next != Page.THIS_DEVICE && !addDevice) {
             text(getString(title), size = 27f).apply { ViewCompat.setAccessibilityHeading(this, true) }
         }
-        ViewCompat.setAccessibilityPaneTitle(content, getString(title))
+        if (next != Page.THIS_DEVICE) ViewCompat.setAccessibilityPaneTitle(content, getString(title))
     }
 
-    private fun row() = LinearLayout(this).apply {
+    private fun row(action: Boolean = false) = (if (action) object : LinearLayout(this) {
+        override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
+            super.onInitializeAccessibilityNodeInfo(info)
+            info.className = Button::class.java.name
+        }
+    } else LinearLayout(this)).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
         content.addView(this, LinearLayout.LayoutParams(-1, -2))
@@ -853,8 +923,9 @@ class PairingActivity : ComponentActivity() {
         }
     }
 
-    private fun compactRow(icon: Int, title: String, subtitle: String, endpoint: Boolean = false): LinearLayout {
-        val row = row().apply { setPadding(0, dp(6), 0, dp(6)) }
+    private fun compactRow(icon: Int, title: String, subtitle: String, endpoint: Boolean = false,
+        action: Boolean = false): LinearLayout {
+        val row = row(action).apply { setPadding(0, dp(6), 0, dp(6)) }
         row.addView(glyph(icon, badge = true, size = if (endpoint) 34 else 42))
         val labels = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -918,8 +989,8 @@ class PairingActivity : ComponentActivity() {
         button.setCompoundDrawablesRelative(start, null, end, null)
     }
 
-    private fun iconAction(parent: LinearLayout, res: Int, label: String, action: (View) -> Unit) {
-        val view = android.widget.ImageButton(this).apply {
+    private fun iconAction(parent: LinearLayout, res: Int, label: String, action: (View) -> Unit): ImageButton {
+        val view = ImageButton(this).apply {
             setImageResource(res)
             setColorFilter(getColor(R.color.service_muted))
             contentDescription = label
@@ -930,6 +1001,7 @@ class PairingActivity : ComponentActivity() {
             setOnClickListener(action)
         }
         parent.addView(view, LinearLayout.LayoutParams(dp(48), dp(48)))
+        return view
     }
 
     private fun deviceAction(res: Int, icon: Int = 0, filled: Boolean = false, disclosure: Boolean = false,
@@ -1015,7 +1087,9 @@ class PairingActivity : ComponentActivity() {
 
     internal companion object {
         private const val UNCERTAIN = "pairingUnconfirmed"
+        private const val LOCAL_OPEN = "localDeviceOpen"
         private val io = Executors.newSingleThreadExecutor()
+        private val localIo = Executors.newSingleThreadExecutor()
         private val lanEndedResults = setOf(R.string.pairing_nearby_failed, R.string.pairing_lan_expired)
         private val quietNearbyResults = lanEndedResults + R.string.pairing_cancelled
         internal val productionBackend: (Context) -> PairingBackend = { context ->

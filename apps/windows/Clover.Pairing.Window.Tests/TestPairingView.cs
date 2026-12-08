@@ -5,7 +5,10 @@ using ZXing.Common;
 internal sealed class TestPairingView : IPairingView
 {
     public Task<string?> PickQrImageAsync(CancellationToken ct) => Task.FromResult<string?>(null);
-    internal const string PeersName = "Paired devices", Adapters = "This PC’s adapter and IPv4 address";
+    internal const string PeersName = "Devices", Adapters = "This PC’s adapter and IPv4 address";
+    public void AddLocalDeviceRow() => Peers.Add("This Device");
+    public void ShowLocalDevice() => Label("This Device", PairingArea.Detail, PairingTextStyle.Heading);
+    internal IReadOnlyList<string> DeviceRows => ((TestList)Peers).Labels;
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];
     private readonly Dictionary<PairingArea, Func<string>> addDetails = [];
@@ -173,6 +176,7 @@ internal sealed class TestPairingView : IPairingView
     private sealed class TestList(TestPairingView owner, string name, PairingArea area) : TestControl(owner, name, area), IPairingList
     {
         private readonly List<string> labels = [];
+        internal IReadOnlyList<string> Labels => labels;
         private int selected = -1;
         public int SelectedIndex
         {

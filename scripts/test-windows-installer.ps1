@@ -458,8 +458,13 @@ namespace CloverSmoke {
     do {
         foreach ($candidate in @(Get-Elements $service.Id 'Clover')) {
             if ($candidate.Current.IsOffscreen) { continue }
-            $devices=$candidate.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Paired devices'))
-            if ($devices -and -not $devices.Current.IsOffscreen) { $summary.devicesVerified=$true; break }
+            $devices=$candidate.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.AndCondition]::new(
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Devices'),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::List)))
+            $local=if($devices){$devices.FindFirst([Windows.Automation.TreeScope]::Descendants,
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'This Device'))}
+            if ($local -and -not $local.Current.IsOffscreen -and
+                $local.GetCurrentPropertyValue([Windows.Automation.SelectionItemPattern]::IsSelectedProperty) -eq $true) { $summary.devicesVerified=$true; break }
         }
         if (-not $summary.devicesVerified) { Start-Sleep -Milliseconds 200 }
     } until ($summary.devicesVerified -or [DateTime]::UtcNow -ge $deadline)

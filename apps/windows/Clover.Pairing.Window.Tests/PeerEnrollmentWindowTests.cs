@@ -181,7 +181,7 @@ internal static class PeerEnrollmentWindowTests
             manager.PeerCompletion.SetResult();
             test.Dispatch();
             test.Dispatch();
-            Require(view.HasText("No device selected.") && !view.HasText("Device paired."),
+            Require(view.HasText("This Device") && !view.HasText("Device paired."),
                 "A successful exchange returns to Devices without a routine success banner.");
         }
 
@@ -290,7 +290,7 @@ internal static class PeerEnrollmentWindowTests
         {
             test.Manager.Routes.Add(new(PairingMode.Lan, "192.168.1.25", 48555));
             test.Manager.Routes.Add(new(PairingMode.Tailscale, "100.70.1.25", 48555));
-            test.View.Select(TestPairingView.PeersName, 0);
+            test.View.Select(TestPairingView.PeersName, 1);
             Require(test.View.HasText("Reading routes"), "Coordinator-free detail must load saved routes.");
             test.Dispatch();
             Require(test.View.HasText("192.168.1.25:48555") && test.View.HasText("100.70.1.25:48555") &&

@@ -10,6 +10,8 @@
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <None Include="../Clover.Service/Pairing/Devices.xaml" Link="Devices.xaml" CopyToOutputDirectory="IfDifferent" />
     <None Include="../Clover.Service/Pairing/PairingWindow.Appearance.cs" Link="PairingWindow.Appearance.cs" CopyToOutputDirectory="IfDifferent" />
+    <None Include="../Clover.Service/Pairing/PairingWindow.LocalDevice.cs" Link="PairingWindow.LocalDevice.cs" CopyToOutputDirectory="IfDifferent" />
+    <Compile Include="../Clover.Service/Pairing/LocalSystemVolume.cs" Link="LocalSystemVolume.cs" />
     <Compile Include="../Clover.Service/Pairing/PairingWindow.Controller.cs;../Clover.Service/Pairing/PairingWindow.View.cs;../Clover.Service/Pairing/PairingWindow.Devices.cs;../Clover.Service/Pairing/PairingWindow.Connections.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Clover.Service/Pairing/PairingWindow.AddPeers.cs" Link="PairingWindow.AddPeers.cs" />
     <Compile Include="../Clover.Service/Pairing/AddDeviceDiagnostics.cs" Link="AddDeviceDiagnostics.cs" />

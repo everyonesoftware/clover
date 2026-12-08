@@ -7,12 +7,12 @@
     <string name="pairing_peer_scan_instructions">Scan the QR code shown in Clover’s Add Device screen on the other device.</string>
     <string name="pairing_peer_scan_failed">Couldn’t pair with this QR code. Check Wi-Fi or Tailscale and ask the other device to show a new code.</string>
     <string name="pairing_app_name">Clover</string>
-    <string name="pairing_devices">Your devices</string>
+    <string name="pairing_devices">Devices</string>
     <string name="pairing_add_device">Add device</string>
 
 
     <string name="pairing_loading">Checking paired devices…</string>
-    <string name="pairing_no_devices">No paired devices</string>
+
     <string name="pairing_list_failed">Couldn’t read the paired devices. Try refreshing the list before pairing again.</string>
     <string name="pairing_peer_list_failed">Couldn’t read nearby pairings. Previously saved connections are still available.</string>
     <string name="pairing_refresh">Refresh paired devices</string>

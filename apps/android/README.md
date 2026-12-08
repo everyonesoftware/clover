@@ -148,6 +148,13 @@ Saved Queries and replication are not implemented. Settings checks the public Gi
 
 The **Clover** header uses the clover mark. Its gear opens the app’s **Settings**, which shows the installed version and offers **Refresh paired devices**.
 
+**This Device** is the first row in **Devices**. It is a local inspector, not a
+paired device. Open it to read Android’s current internal storage, processor,
+memory, local link addresses, Wi-Fi capabilities and connection, sensors, and
+system details. The snapshot refreshes when reopened. Unsupported or inaccessible
+readings are not inferred from the illustration or device model. The inspector
+does not send or save these readings and does not ask for additional permissions.
+
 Pairing requires Android 10 or later. Open **Clover** (not Clover Browser) on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. If neither device can receive requests over LAN, try a QR invitation on an available transport. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.

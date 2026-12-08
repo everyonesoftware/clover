@@ -35,6 +35,10 @@ internal sealed partial class PairingWindow
             using var reader = new StreamReader(resource);
             var layout = root = (Grid)XamlReader.Load(reader.ReadToEnd());
             peers = new ViewList(C<ListView>("PeerList"), deviceRows: true);
+            C<Grid>("LocalQuickSpecs").SizeChanged += (_, args) =>
+            {
+                if (ReferenceEquals(root, layout)) ArrangeLocalDevice(args.NewSize.Width);
+            };
             layout.Loaded += OnLoaded;
             return layout;
         }
@@ -133,7 +137,7 @@ internal sealed partial class PairingWindow
             ClearDetails();
             ShowQr(null);
             peers?.ResetPeerList();
-            var actions = C<StackPanel>("PairActions").Children;
+            var actions = C<Grid>("PairActions").Children;
             while (actions.Count > 1) actions.RemoveAt(actions.Count - 1);
             foreach (string name in new[] { "DeviceStatus", "WorkflowBody", "WorkflowCommands" })
                 C<StackPanel>(name).Children.Clear();
@@ -141,6 +145,8 @@ internal sealed partial class PairingWindow
 
         public void ClearDetails()
         {
+            ClearLocalDevice();
+            C<ScrollViewer>("DetailScroll").ChangeView(null, 0, null, disableAnimation: true);
             var retiring = menu;
             menu = null;
             menuOpen = false;
@@ -154,8 +160,11 @@ internal sealed partial class PairingWindow
         public IPairingControl PairAction(Action action)
         {
             var button = IconButton("Add Device", "\uE710");
+            button.Style = ServiceStyle("ServicePrimaryButton");
+            button.ClearValue(Control.BorderThicknessProperty);
             button.Click += (_, _) => action();
-            C<StackPanel>("PairActions").Children.Add(button);
+            Grid.SetColumn(button, 1);
+            C<Grid>("PairActions").Children.Add(button);
             return new ViewControl(button);
         }
 
@@ -451,13 +460,22 @@ internal sealed partial class PairingWindow
             public void Add(string label)
             {
                 if (!deviceRows) { list.Items.Add(label); return; }
+                AddDeviceRow(label, "\uE770");
+            }
+            internal void AddDeviceRow(string label, string glyph, string? subtitle = null)
+            {
                 var row = new Grid { ColumnSpacing = 8 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                row.Children.Add(Icon("\uE770"));
-                var name = new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
-                Grid.SetColumn(name, 1);
-                row.Children.Add(name);
+                var icon = Icon(glyph);
+                icon.VerticalAlignment = VerticalAlignment.Center;
+                row.Children.Add(icon);
+                var text = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Padding = new Thickness(0, 6, 0, 6) };
+                text.Children.Add(new TextBlock { Text = label, TextTrimming = TextTrimming.CharacterEllipsis });
+                if (subtitle is not null)
+                    text.Children.Add(new TextBlock { Text = subtitle, TextTrimming = TextTrimming.CharacterEllipsis, FontSize = 12, Opacity = 0.85 });
+                Grid.SetColumn(text, 1);
+                row.Children.Add(text);
                 var item = new ListViewItem { Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch };
                 AutomationProperties.SetName(item, label);
                 list.Items.Add(item);

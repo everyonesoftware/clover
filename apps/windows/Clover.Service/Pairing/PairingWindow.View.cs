@@ -8,6 +8,8 @@ internal interface IPairingView
     void ShowDevices();
     void ShowWorkflow(string title, string help);
     void ClearDetails();
+    void AddLocalDeviceRow();
+    void ShowLocalDevice();
     void Clear();
     void ShowQr(BitMatrix? modules);
     Task<string?> PickQrImageAsync(CancellationToken ct);

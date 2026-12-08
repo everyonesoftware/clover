@@ -2,6 +2,8 @@ namespace Clover.Service.Pairing;
 
 internal sealed partial class PairingWindowController
 {
+    private const int LocalDeviceIndex = 0;
+    private const int FirstPeerIndex = 1;
     private DevicesPage? devicesPage;
 
     private sealed class DevicesPage(int generation, IPairingText status, IPairingList list)
@@ -22,18 +24,21 @@ internal sealed partial class PairingWindowController
         connectionPeer = null;
         if (pairingUncertain) notice = UncertainNotice;
         var list = view.Peers;
-        list.Enabled = false;
+        list.Enabled = attempt is null;
         var status = view.Label(notice ?? "Loading paired devices…", PairingArea.DeviceStatus);
         var page = devicesPage = new DevicesPage(generation, status, list);
 
         list.SelectionChanged += () =>
         {
             if (!Current(page.Generation) || page.Confirming || attempt is not null) return;
-            int index = list.SelectedIndex;
+            int index = list.SelectedIndex - FirstPeerIndex;
             var peer = index >= 0 && index < page.Peers.Count ? page.Peers[index] : null;
             if (!ReferenceEquals(page.Selected, peer)) RenderDevice(page, peer);
         };
+        view.AddLocalDeviceRow();
+        list.SelectedIndex = LocalDeviceIndex;
         RenderDevice(page, null);
+        if (list.Enabled) list.Focus();
         if (attempt is not null) status.Text = "Finishing the previous operation…";
         _ = LoadDevicesAsync(page, notice, select);
     }
@@ -53,17 +58,13 @@ internal sealed partial class PairingWindowController
                 page.Peers = devices;
                 foreach (var device in devices) page.List.Add(device.Name);
                 if (attempt is not null) return;
-                bool hasPeers = devices.Count > 0;
-                page.List.Enabled = hasPeers;
-                var pair = view.PairAction(OnCurrentPage(() => ShowAddPeers()));
+                view.PairAction(OnCurrentPage(() => ShowAddPeers()));
                 const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
                 page.Status.Text = peerStoreUnavailable ? (notice is null ? peerStoreNotice : $"{notice}\r\n{peerStoreNotice}")
-                    : notice ?? (!hasPeers ? "No paired devices yet." : "");
+                    : notice ?? "";
                 if (select is not null)
                     for (int index = 0; index < devices.Count; index++)
-                        if (SameDevice(devices[index], select)) { page.List.SelectedIndex = index; break; }
-                if (hasPeers) page.List.Focus();
-                else pair.Focus();
+                        if (SameDevice(devices[index], select)) { page.List.SelectedIndex = index + FirstPeerIndex; break; }
             });
         }
         catch
@@ -94,7 +95,7 @@ internal sealed partial class PairingWindowController
         view.ClearDetails();
         if (peer is null)
         {
-            view.Label("No device selected.", PairingArea.Detail);
+            view.ShowLocalDevice();
             return;
         }
 
@@ -110,7 +111,7 @@ internal sealed partial class PairingWindowController
         view.CloseDetails(() =>
         {
             if (!CurrentDetail(page, peer, version) || page.Confirming) return;
-            page.List.SelectedIndex = -1;
+            page.List.SelectedIndex = LocalDeviceIndex;
             page.List.Focus();
         });
         if (IsCoordinatorFree(peer))

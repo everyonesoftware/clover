@@ -15,11 +15,16 @@ import android.graphics.Color
 import android.graphics.Path
 import android.graphics.PathMeasure
 import android.graphics.drawable.BitmapDrawable
+import android.net.NetworkCapabilities
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
+import android.os.Build
+import android.os.StatFs
+import android.text.format.Formatter
 import android.system.Os
 import android.system.OsConstants.*
 import android.system.StructPollfd
+import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -67,9 +72,11 @@ import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
 import com.everyonesoftware.clover.service.pairing.SavedConnection
 import com.everyonesoftware.clover.service.pairing.emptyNetwork
 import com.everyonesoftware.clover.service.pairing.ui.AddDeviceView
+import com.everyonesoftware.clover.service.pairing.ui.LocalDeviceSpecs
 import com.everyonesoftware.clover.service.pairing.ui.PairingActivity
 import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
 import com.everyonesoftware.clover.service.pairing.ui.PairingQrDecoder
+import com.everyonesoftware.clover.service.pairing.ui.ThisDeviceView
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.MultiFormatWriter
 import com.google.zxing.BinaryBitmap
@@ -106,6 +113,96 @@ class PairingActivityTest {
     private val challenge = PairingChallenge(peer.name, "042719")
 
     @After fun restoreBackend() { PairingActivity.backendFactory = PairingActivity.productionBackend }
+
+    @Test fun thisDeviceOpensLocalSpecsAndReturnsKeyboardFocusToTheDeviceList() {
+        fixture(PairingBackend({ listOf(peer) }))
+        launch().use { scenario ->
+            scenario.awaitText(peer.name)
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                val row = root.descendants().singleOrNull { it.isClickable && it.contentDescription == "This Device" }
+                assertNotNull("Devices should offer This Device before paired peers", row)
+                assertTrue(root.descendants().toList().indexOf(row) <
+                    root.descendants().toList().indexOf(root.views<TextView>().single { it.text == peer.name }))
+                assertTrue(row!!.requestFocus())
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+            scenario.awaitText("Internal storage")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                val memory = android.app.ActivityManager.MemoryInfo().also {
+                    activity.getSystemService(android.app.ActivityManager::class.java).getMemoryInfo(it)
+                }
+                val total = StatFs(activity.filesDir.absolutePath).totalBytes
+                assertTrue(root.hasText(Build.MODEL))
+                assertTrue(root.hasText("Processor & memory"))
+                assertTrue(root.hasText(Formatter.formatFileSize(activity, memory.totalMem)))
+                assertTrue(root.views<TextView>().any { it.text.contains(Formatter.formatFileSize(activity, total)) })
+                assertTrue(root.hasText("Wi-Fi capability"))
+                assertTrue(root.hasText("Wi-Fi connection"))
+                assertFalse(root.hasText("Sample device readings"))
+                assertEquals("Back to devices", root.findFocus().contentDescription)
+                assertFalse(root.views<TextView>().single { it.text == "Display resolution" }.isShown)
+            }
+            scenario.click("More system specs")
+            scenario.onActivity { assertTrue(it.window.decorView.views<TextView>().single { view ->
+                view.text == "Display resolution"
+            }.isShown) }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+            scenario.awaitText(peer.name)
+            scenario.onActivity { activity ->
+                assertEquals("This Device", activity.window.decorView.findFocus().contentDescription)
+            }
+            scenario.tap("This Device")
+            scenario.awaitText("Internal storage")
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            scenario.awaitText(peer.name)
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("Internal storage")) }
+        }
+    }
+
+    @Test fun thisDeviceDistinguishesUnavailableNetworkReadingsFromDisconnection() {
+        val context = instrumentation.targetContext
+        val baseline = LocalDeviceSpecs.read(context, null)
+        val wifi = LocalDeviceSpecs.LinkCapabilities(NetworkCapabilities.TRANSPORT_WIFI, "5 GHz")
+        val other = LocalDeviceSpecs.LinkCapabilities(null, null)
+        val knownAddress = InetAddress.getByName("192.0.2.5")
+
+        instrumentation.runOnMainSync {
+            val view = ThisDeviceView(context, columns = false) {}
+            fun show(vararg readings: Pair<LocalDeviceSpecs.LinkCapabilities?, List<InetAddress>?>) {
+                val links = LocalDeviceSpecs.readLinks(readings.asList(), { it.first }, { it.second })
+                view.show(baseline.copy(links = links))
+            }
+            fun field(name: String, expected: String) {
+                val text = view.views<TextView>().map { it.text.toString() }.toList()
+                val index = text.indexOf(name)
+                assertTrue("Missing field: $name", index >= 0)
+                assertEquals(name, expected, text.getOrNull(index + 1))
+            }
+
+            show(null to null)
+            for (name in listOf("Wi-Fi connection", "Wi-Fi IPv4", "Wi-Fi IPv6", "Connected band", "VPN")) {
+                field(name, "Unavailable")
+            }
+
+            show(null to null, wifi to null, wifi to listOf(knownAddress))
+            field("Wi-Fi connection", "Connected")
+            field("Wi-Fi IPv4", "192.0.2.5")
+            field("Connected band", "5 GHz")
+            field("VPN", "Unavailable")
+
+            show(other to null)
+            field("Wi-Fi connection", "Not connected")
+            field("VPN", "Not connected")
+
+            show()
+            field("Wi-Fi connection", "Not connected")
+            view.show(baseline.copy(links = null))
+            field("Wi-Fi connection", "Unavailable")
+        }
+    }
 
     @Test fun localNetworkSearchDrawsOneMovingBorderSegmentOrASteadyOutline() {
         fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(
@@ -215,7 +312,7 @@ class PairingActivityTest {
                 } finally {
                     pixel.recycle()
                 }
-                val title = root.views<TextView>().single { it.text.toString() == "Your devices" }
+                val title = root.views<TextView>().single { it.text.toString() == "Devices" }
                 assertEquals(Color.parseColor("#EAF3F8"), title.currentTextColor)
                 val add = root.views<Button>().single { it.contentDescription == "Add connection" }
                 assertFalse(root.hasText("Test"))
@@ -261,14 +358,14 @@ class PairingActivityTest {
             scenario.awaitText("Couldn’t read nearby pairings. Previously saved connections are still available.")
             scenario.onActivity { activity ->
                 val buttons = activity.window.decorView.views<Button>()
-                assertFalse(buttons.single { it.contentDescription == "Add device" }.isEnabled)
+                assertFalse(activity.window.decorView.views<ImageButton>().single { it.contentDescription == "Add device" }.isEnabled)
                 assertTrue(buttons.single { it.contentDescription == "Add connection" }.isEnabled)
             }
         }
     }
 
     @Test fun launcherOffersOnlyNearbyAndPeerQrPairing(): Unit = launch().use { scenario ->
-        scenario.awaitText("No paired devices")
+        scenario.awaitUnpairedDevices()
         scenario.click("Settings")
         scenario.awaitText("Settings")
         val context = instrumentation.targetContext
@@ -276,7 +373,7 @@ class PairingActivityTest {
         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
         scenario.awaitText("Current version: $version")
         scenario.click("Back")
-        scenario.awaitText("No paired devices")
+        scenario.awaitUnpairedDevices()
         scenario.onActivity { activity ->
             val root = activity.window.decorView
             assertTrue(root.hasText("Clover"))
@@ -299,11 +396,13 @@ class PairingActivityTest {
             assertFalse(root.descendants().any { it.contentDescription == "Refresh paired devices" })
             assertFalse(root.hasText("Scan QR code"))
             assertFalse(root.hasText("Enter address manually"))
-            val add = root.button("Add")
-            val heading = root.views<TextView>().single { it.text.toString() == "Your devices" }
+            val add = root.views<ImageButton>().single { it.contentDescription == "Add device" }
+            val heading = root.views<TextView>().single { it.text.toString() == "Devices" }
             assertSame(heading.parent, add.parent)
-            assertEquals("Add device", add.contentDescription)
-            assertNotNull(add.compoundDrawablesRelative[0])
+            assertNotNull(add.drawable)
+            val target = (48 * activity.resources.displayMetrics.density + .5f).toInt()
+            assertTrue(add.width >= target && add.height >= target)
+            assertEquals((add.parent as View).width, add.right)
         }
         scenario.click("Add device")
         scenario.onActivity { activity ->
@@ -314,7 +413,7 @@ class PairingActivityTest {
             root.assertAddDeviceActions()
         }
         scenario.click("Back to devices")
-        scenario.awaitText("Your devices")
+        scenario.awaitText("Devices")
     }
 
     @Test fun manualDiscoveryRejectsNamesAndPreservesUnavailableTarget() = launch().use { scenario ->
@@ -345,7 +444,7 @@ class PairingActivityTest {
             assertTrue(root.button("Find device").isFocused)
         }
         scenario.click("Back to devices")
-        scenario.awaitText("Your devices")
+        scenario.awaitText("Devices")
     }
 
     @Test fun addDeviceDisplaysScannablePeerQrInSecureWindow() {
@@ -375,7 +474,7 @@ class PairingActivityTest {
             }
             scenario.click("Cancel")
             assertTrue(closed.await(3, TimeUnit.SECONDS))
-            scenario.awaitText("Your devices")
+            scenario.awaitText("Devices")
         }
     }
 
@@ -399,7 +498,7 @@ class PairingActivityTest {
             assertTrue(popupTextContains("mDNS advertisement: Not supported"))
             clickPopup("OK")
             scenario.click("Back to devices")
-            scenario.awaitText("Your devices")
+            scenario.awaitText("Devices")
         }
         assertEquals(before, pairing.listDevices())
     }
@@ -547,7 +646,7 @@ class PairingActivityTest {
             assertEquals(true, decisions.poll(10, TimeUnit.SECONDS))
             scenario.click("Back to devices")
             scenario.awaitText("Pairing could not be confirmed. Check the device lists on both devices before trying again.")
-            scenario.onActivity { assertTrue(it.window.decorView.hasText("Your devices")) }
+            scenario.onActivity { assertTrue(it.window.decorView.hasText("Devices")) }
         }
     }
 
@@ -570,7 +669,7 @@ class PairingActivityTest {
             assertTrue(listening.await(10, TimeUnit.SECONDS))
             scenario.recreate()
             assertTrue(cancelled.await(10, TimeUnit.SECONDS))
-            scenario.awaitText("No paired devices")
+            scenario.awaitUnpairedDevices()
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 assertFalse(root.hasText("Nearby LAN TCP port: 48553"))
@@ -782,7 +881,7 @@ class PairingActivityTest {
             clickPopup("Remove pairing")
             waitFor { popupNode("Remove pairing with Fixture PC?") != null }
             clickPopup("Remove pairing")
-            scenario.awaitText("No paired devices")
+            scenario.awaitUnpairedDevices()
             assertTrue(peers.get().isEmpty())
         }
     }
@@ -1121,7 +1220,7 @@ class PairingActivityTest {
             }
             scenario.click("Back to devices")
             assertTrue(closed.await(3, TimeUnit.SECONDS))
-            scenario.awaitText("Your devices")
+            scenario.awaitText("Devices")
         }
     }
 
@@ -1180,7 +1279,7 @@ class PairingActivityTest {
             clickPopup("Codes don’t match")
             assertEquals(false, decisions.poll(10, TimeUnit.SECONDS))
             scenario.awaitText("Pairing was declined. No trust was added by this attempt.")
-            scenario.awaitText("No paired devices")
+            scenario.awaitUnpairedDevices()
         }
     }
 
@@ -1200,7 +1299,7 @@ class PairingActivityTest {
             scenario.awaitText("Pairing could not be confirmed. Check the device lists on both devices before trying again.")
             scenario.click("Settings")
             scenario.click("Refresh paired devices")
-            scenario.awaitText("No paired devices")
+            scenario.awaitUnpairedDevices()
             assertEquals(Unit, requests.poll(10, TimeUnit.SECONDS))
             assertNull(requests.poll())
         }
@@ -1308,6 +1407,16 @@ class PairingActivityTest {
         var found = false
         onActivity { found = it.window.decorView.hasText(text) }
         found
+    }
+
+    private fun ActivityScenario<Activity>.awaitUnpairedDevices() = waitFor {
+        var ready = false
+        onActivity { activity ->
+            val root = activity.window.decorView
+            ready = root.hasText("This Device") && !root.hasText("No paired devices") && !root.hasText(peer.name) &&
+                root.views<ImageButton>().any { it.contentDescription == "Add device" && it.isEnabled }
+        }
+        ready
     }
 
     private fun waitFor(condition: () -> Boolean) {

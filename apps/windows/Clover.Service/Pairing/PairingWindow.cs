@@ -69,8 +69,8 @@ internal sealed partial class PairingWindow : IDisposable
             int x = origin.X + work.X, y = origin.Y + work.Y;
             next.AppWindow.Move(new PointInt32(x, y));
             double scale = Math.Max(96u, GetDpiForWindow(handle)) / 96.0;
-            int width = Math.Min(work.Width, (int)Math.Round(630 * scale));
-            int height = Math.Min(work.Height, (int)Math.Round(550 * scale));
+            int width = Math.Min(work.Width, (int)Math.Round(890 * scale));
+            int height = Math.Min(work.Height, (int)Math.Round(690 * scale));
             next.AppWindow.MoveAndResize(new RectInt32(x + (work.Width - width) / 2,
                 y + (work.Height - height) / 2, width, height));
             controller.Open();
