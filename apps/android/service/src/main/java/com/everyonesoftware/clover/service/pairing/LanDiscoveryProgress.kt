@@ -22,6 +22,7 @@ internal data class LanDiscoverySnapshot(
     val broadcasting: Boolean = scanning,
     val initiatorOnly: Boolean = false,
     val startupFailures: Set<LanStartupFailure> = emptySet(),
+    val noBindingsOpened: Boolean = false,
 )
 
 /** Records only completed socket operations and validated incoming datagrams. */

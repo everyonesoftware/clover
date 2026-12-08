@@ -15,8 +15,9 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.os.Build
+import android.system.OsConstants.EACCES
+import android.system.OsConstants.EPERM
 import android.text.InputType
 import android.text.format.DateFormat
 import android.view.Gravity
@@ -37,6 +38,7 @@ import com.everyonesoftware.clover.service.R
 import com.everyonesoftware.clover.service.pairing.LanAdapter
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryIssue
 import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
+import com.everyonesoftware.clover.service.pairing.LanStartupStage
 import com.everyonesoftware.clover.service.pairing.ManualLanPortError
 import com.everyonesoftware.clover.service.pairing.ManualLanStatus
 import com.everyonesoftware.clover.service.pairing.ManualLanTarget
@@ -44,6 +46,7 @@ import com.everyonesoftware.clover.service.pairing.PeerCandidate
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
 import com.everyonesoftware.clover.service.pairing.MdnsBrowseState
 import com.everyonesoftware.clover.service.pairing.PeerLanSession
+import com.everyonesoftware.clover.service.pairing.activeNetworkUsesVpn
 import com.everyonesoftware.clover.service.pairing.diagnostics
 import java.util.Date
 
@@ -319,12 +322,7 @@ internal class AddDeviceView(
 
     private fun copyDiagnostics() {
         val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
-        val activeVpn = runCatching {
-            val connectivity = context.getSystemService(ConnectivityManager::class.java)
-            connectivity?.activeNetwork?.let {
-                connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-            }
-        }.getOrNull()
+        val activeVpn = context.getSystemService(ConnectivityManager::class.java).activeNetworkUsesVpn()
         val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
         val report = snapshot.diagnostics(version, Build.VERSION.SDK_INT, activeVpn, ended)
         clipboard.setPrimaryClip(ClipData.newPlainText(string(R.string.pairing_search_details), report))
@@ -380,7 +378,10 @@ internal class AddDeviceView(
                 LanDiscoveryIssue.LISTENER -> R.string.pairing_lan_listener_error
             })
         }
-        return (interfaces.ifEmpty { listOf(string(R.string.pairing_lan_no_interface)) } + listener +
+        val vpnHint = if (value.noBindingsOpened && value.startupFailures.any {
+            it.stage == LanStartupStage.SCANNER_NETWORK_BIND && it.vpnActive == true && (it.errno == EPERM || it.errno == EACCES)
+        }) listOf(string(R.string.pairing_lan_vpn_hint)) else emptyList()
+        return (vpnHint + interfaces.ifEmpty { listOf(string(R.string.pairing_lan_no_interface)) } + listener +
             string(R.string.pairing_lan_udp, PeerLanSession.DISCOVERY_PORT, string(searchState)) +
             string(R.string.pairing_lan_readings, last, value.requestsSent, value.repliesReceived, value.requestsReceived, value.repliesSent) +
             string(R.string.pairing_lan_mdns, mdns, value.mdnsProbesSent, value.mdnsReplies) + issues)

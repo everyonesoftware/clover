@@ -40,6 +40,9 @@ import com.everyonesoftware.clover.service.pairing.LanAdapter
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryInterface
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryIssue
 import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
+import com.everyonesoftware.clover.service.pairing.LanStartupFailure
+import com.everyonesoftware.clover.service.pairing.LanStartupStage
+import com.everyonesoftware.clover.service.pairing.MdnsBrowseState
 import com.everyonesoftware.clover.service.pairing.ManualLanRequest
 import com.everyonesoftware.clover.service.pairing.ManualLanStatus
 import com.everyonesoftware.clover.service.pairing.ManualLanTarget
@@ -1044,6 +1047,50 @@ class PairingActivityTest {
             assertFalse(fresh.contains("OPEN"))
             assertFalse(fresh.contains("TCP_SCOPE"))
             assertFalse(fresh.contains("UDP_RECEIVER"))
+        }
+    }
+
+    @Test fun localNetworkDetailsExplainVpnOnlyForDeniedLanBind() {
+        val bindDenied = LanStartupFailure(LanStartupStage.SCANNER_NETWORK_BIND, "SocketException", EPERM, vpnActive = true)
+        val failure = LanDiscoverySnapshot(
+            interfaces = listOf(LanDiscoveryInterface("wlan0", "192.168.20.9", LanAdapter.WIFI)),
+            issues = setOf(LanDiscoveryIssue.OPEN), startupFailures = setOf(bindDenied), noBindingsOpened = true)
+        val partialStartup = failure.copy(noBindingsOpened = false,
+            interfaces = failure.interfaces + LanDiscoveryInterface("eth0", "192.168.21.9", LanAdapter.ETHERNET),
+            mdns = setOf(MdnsBrowseState.STARTING))
+        fixture(PairingBackend({ emptyList() }))
+        launch().use { scenario ->
+            lateinit var screen: AddDeviceView
+            scenario.onActivity { activity ->
+                val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                screen = AddDeviceView(activity, content, {}, {}, {}, {}, {})
+                activity.setContentView(content)
+                screen.update(failure, emptyList())
+            }
+            scenario.click("Local Network search details")
+            waitFor { popupTextContains("Couldn’t open scoped LAN sockets") }
+            assertTrue("The denied LAN bind should explain why the VPN might block discovery",
+                popupTextContains("may be blocking Local Network discovery"))
+            assertTrue(popupTextContains("try scanning a QR code"))
+            for (reading in listOf(
+                failure.copy(startupFailures = setOf(bindDenied.copy(vpnActive = false))),
+                failure.copy(startupFailures = setOf(bindDenied.copy(vpnActive = null))),
+                failure.copy(startupFailures = setOf(bindDenied.copy(stage = LanStartupStage.SCANNER_SCOPE))),
+                failure.copy(startupFailures = setOf(bindDenied.copy(errno = EADDRINUSE))),
+                partialStartup,
+                partialStartup.copy(scanning = true, broadcasting = true, requestsSent = 1),
+            )) {
+                scenario.onActivity { screen.update(reading, emptyList()) }
+                assertFalse(popupTextContains("may be blocking Local Network discovery"))
+            }
+            scenario.onActivity { screen.update(failure, emptyList()) }
+            clickPopup("Copy diagnostics")
+            scenario.onActivity { activity ->
+                val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                val report = requireNotNull(clipboard.primaryClip).getItemAt(0).text.toString()
+                assertTrue(report.contains("VPN active at failure: yes"))
+                assertFalse(report.contains("192.168.20.9"))
+            }
         }
     }
 

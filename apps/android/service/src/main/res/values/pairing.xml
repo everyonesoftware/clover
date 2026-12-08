@@ -81,6 +81,7 @@
     <string name="pairing_lan_readings_unavailable">No discovery readings are available.</string>
     <string name="pairing_lan_prepare_error">Couldn’t initialize the local pairing session.</string>
     <string name="pairing_lan_open_error">Couldn’t open scoped LAN sockets on one or more interfaces.</string>
+    <string name="pairing_lan_vpn_hint">Your VPN may be blocking Local Network discovery. Check its local network settings or briefly disconnect it if allowed, then reopen Add Device. To keep your VPN connected, try scanning a QR code from the other device.</string>
     <string name="pairing_lan_scan_error">Couldn’t send or receive broadcast discovery on one or more interfaces.</string>
     <string name="pairing_lan_reply_error">Couldn’t receive discovery requests or send replies on one or more interfaces.</string>
     <string name="pairing_lan_listener_error">A pairing listener stopped accepting connections.</string>

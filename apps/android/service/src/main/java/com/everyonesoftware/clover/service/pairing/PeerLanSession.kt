@@ -143,7 +143,8 @@ internal object PeerLanSession {
             if (Build.VERSION.SDK_INT < 34) progress.mdnsState("", MdnsBrowseState.UNSUPPORTED, SystemClock.elapsedRealtime())
             for (endpoint in eligible.take(MAX_BINDINGS)) {
                 try {
-                    val binding = Binding(endpoint, allowFilteredIngress = eligible.size == 1, progress = progress)
+                    val binding = Binding(endpoint, allowFilteredIngress = eligible.size == 1, progress = progress,
+                        activeVpn = { connectivity.activeNetworkUsesVpn() })
                     opened += binding
                     progress.opened(endpoint.reading(), broadcasts = endpoint.prefix < 31,
                         acceptsIncomingPairing = binding.acceptsIncomingPairing)
@@ -153,6 +154,7 @@ internal object PeerLanSession {
                 catch (_: LinkageError) { progress.issue(LanDiscoveryIssue.OPEN) }
             }
             var previousProgress = progress.snapshot(SystemClock.elapsedRealtime(), interfaces)
+                .copy(noBindingsOpened = opened.isEmpty())
             update(previousProgress, emptyList())
             if (opened.isEmpty()) throw IOException("No LAN pairing address could be opened. Connect to Wi-Fi or Ethernet and check local network access.")
             val local = endpoints(connectivity).map { it.address }.toSet()
@@ -505,7 +507,7 @@ internal object PeerLanSession {
 
     @RequiresApi(29)
     private class Binding(val endpoint: Endpoint, private val allowFilteredIngress: Boolean,
-        private val progress: LanDiscoveryProgress) : AutoCloseable {
+        private val progress: LanDiscoveryProgress, private val activeVpn: () -> Boolean?) : AutoCloseable {
         private val gate = Any()
         private val index = opening(INTERFACE_LOOKUP) {
             Os.if_nametoindex(endpoint.device).also {
@@ -547,7 +549,8 @@ internal object PeerLanSession {
                 // Android can wrap errno information in a SocketException or IOException.
                 val errno = scope?.errno ?: generateSequence(error) { it.cause }.take(8)
                     .filterIsInstance<ErrnoException>().firstOrNull()?.errno
-                progress.startupFailed(LanStartupFailure(stage, error.javaClass.simpleName, errno, scope?.filterErrno))
+                val vpnActive = if (stage == SCANNER_NETWORK_BIND) activeVpn() else null
+                progress.startupFailed(LanStartupFailure(stage, error.javaClass.simpleName, errno, scope?.filterErrno, vpnActive))
             }
             throw error
         }
