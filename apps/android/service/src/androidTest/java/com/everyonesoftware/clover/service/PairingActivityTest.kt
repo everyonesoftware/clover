@@ -2,7 +2,9 @@ package com.everyonesoftware.clover.service
 
 import android.Manifest
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.animation.ValueAnimator
 import android.app.Activity
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.ContextWrapper
 import android.content.Intent
@@ -10,6 +12,8 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
 import android.os.ParcelFileDescriptor
@@ -24,6 +28,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
+import android.widget.LinearLayout
 
 import android.widget.TextView
 import androidx.core.view.WindowCompat
@@ -54,9 +59,11 @@ import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingTrust
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
 import com.everyonesoftware.clover.service.pairing.PeerCandidate
+import com.everyonesoftware.clover.service.pairing.PeerLanSession
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
 import com.everyonesoftware.clover.service.pairing.SavedConnection
 import com.everyonesoftware.clover.service.pairing.emptyNetwork
+import com.everyonesoftware.clover.service.pairing.ui.AddDeviceView
 import com.everyonesoftware.clover.service.pairing.ui.PairingActivity
 import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
 import com.everyonesoftware.clover.service.pairing.ui.PairingQrDecoder
@@ -96,6 +103,101 @@ class PairingActivityTest {
     private val challenge = PairingChallenge(peer.name, "042719")
 
     @After fun restoreBackend() { PairingActivity.backendFactory = PairingActivity.productionBackend }
+
+    @Test fun localNetworkSearchDrawsOneMovingBorderSegmentOrASteadyOutline() {
+        fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(
+            instrumentation.uiAutomation.executeShellCommand(command)
+        ).bufferedReader().use { it.readText().trim() }
+
+        val setting = "global animator_duration_scale"
+        val originalScale = shell("settings get $setting")
+        fun setAnimations(enabled: Boolean) {
+            shell("settings put $setting ${if (enabled) 1 else 0}")
+            waitFor { ValueAnimator.areAnimatorsEnabled() == enabled }
+        }
+
+        fixture(PairingBackend({ emptyList() }))
+        try {
+            launch().use { scenario ->
+                setAnimations(true)
+                lateinit var screen: AddDeviceView
+                lateinit var glyph: ImageView
+                scenario.onActivity { activity ->
+                    val content = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+                    screen = AddDeviceView(activity, content, {}, {}, {}, {}, {})
+                    activity.setContentView(content)
+                    val title = content.views<TextView>().single { it.text == activity.getString(R.string.pairing_local_network) }
+                    glyph = ((title.parent.parent) as ViewGroup).getChildAt(0) as ImageView
+                }
+                waitFor {
+                    var laidOut = false
+                    scenario.onActivity { laidOut = glyph.width > 0 }
+                    laidOut
+                }
+                fun capture(): Bitmap {
+                    lateinit var frame: Bitmap
+                    scenario.onActivity {
+                        frame = Bitmap.createBitmap(glyph.width, glyph.height, Bitmap.Config.ARGB_8888)
+                        glyph.draw(Canvas(frame))
+                    }
+                    return frame
+                }
+                val idle = capture()
+                val density = instrumentation.targetContext.resources.displayMetrics.density
+                val contour = PathMeasure(Path().apply {
+                    addRoundRect(density, density, idle.width - density, idle.height - density,
+                        6 * density, 6 * density, Path.Direction.CW)
+                }, false)
+                val accent = 0xFFA9E0C9.toInt()
+                val position = FloatArray(2)
+                fun strengths(frame: Bitmap) = List(100) { index ->
+                    contour.getPosTan(index * contour.length / 100, position, null)
+                    val x = position[0].toInt()
+                    val y = position[1].toInt()
+                    val base = Color.green(idle.getPixel(x, y))
+                    // Read the native border pixels against the idle tile, allowing for antialiasing.
+                    (Color.green(frame.getPixel(x, y)) - base).toFloat() / (Color.green(accent) - base)
+                }
+                fun centerMatchesIdle(frame: Bitmap) {
+                    for (y in frame.height / 4 until 3 * frame.height / 4) {
+                        for (x in frame.width / 4 until 3 * frame.width / 4) {
+                            assertEquals("The search glyph must not move or change color", idle.getPixel(x, y), frame.getPixel(x, y))
+                        }
+                    }
+                }
+
+                val searching = LanDiscoverySnapshot(scanning = true, requestsSent = 1)
+                scenario.onActivity { screen.update(searching, emptyList()) }
+                val moving = capture()
+                val samples = strengths(moving)
+                val bright = samples.map { it >= .72f }
+                assertTrue("Expected a solid bright segment near 24% of the rounded border: ${bright.count { it }} samples",
+                    bright.count { it } in 20..29)
+                assertEquals("Expected one connected bright segment", 1,
+                    bright.indices.count { bright[it] && !bright[(it + bright.lastIndex) % bright.size] })
+                assertTrue("Expected a dim accent track around the rest of the border",
+                    samples.count { it >= .08f && it <= .27f } >= 65)
+                centerMatchesIdle(moving)
+                waitFor {
+                    val frame = capture()
+                    centerMatchesIdle(frame)
+                    strengths(frame).map { it >= .72f } != bright
+                }
+
+                setAnimations(false)
+                scenario.onActivity { screen.update(searching, emptyList()) }
+                val steady = capture()
+                assertTrue("Reduced motion should draw a full bright outline", strengths(steady).all { it >= .72f })
+                centerMatchesIdle(steady)
+                assertTrue("The reduced-motion outline should not move", capture().sameAs(steady))
+                scenario.onActivity { screen.lock(R.string.pairing_request_sent) }
+                assertTrue("Leaving active search should remove the entire outline", capture().sameAs(idle))
+            }
+        } finally {
+            if (originalScale == "null") shell("settings delete $setting")
+            else shell("settings put $setting $originalScale")
+        }
+    }
 
     @Test fun devicesUsesTheCloverServicePalette() {
         fixture(PairingBackend({ listOf(peer) }))
@@ -879,22 +981,69 @@ class PairingActivityTest {
     }
 
     @Test fun localAddressesRemainVisibleWhenNearbyListenerCannotOpen() {
-        val address = LanDiscoveryInterface("wlan0", "192.168.20.9", LanAdapter.WIFI)
+        val context = instrumentation.targetContext
+        // The ordinary UI suite is network-independent. The opt-in emulator run
+        // occupies the real UDP destination without changing any production scope.
+        val native = InstrumentationRegistry.getArguments().getString("exerciseNativeDiagnosticFailure") == "true"
+        val address = if (native) PeerLanSession.eligibleInterfaces(context).single()
+            else LanDiscoveryInterface("wlan0", "192.168.20.9", LanAdapter.WIFI)
+        val attempts = java.util.concurrent.atomic.AtomicInteger()
         fixture(PairingBackend({ emptyList() },
-            addPeers = { update, _, _, _, _ ->
-                update(LanDiscoverySnapshot(interfaces = listOf(address), issues = setOf(LanDiscoveryIssue.OPEN)), emptyList())
-                throw IOException("No LAN binding")
+            addPeers = { update, select, manual, confirm, cancellation ->
+                if (attempts.getAndIncrement() != 0) {
+                    update(LanDiscoverySnapshot(scanning = true, requestsSent = 42), emptyList())
+                    cancellation.await(java.util.concurrent.CompletableFuture<Unit>())
+                } else if (native) {
+                    DatagramSocket(PeerLanSession.DISCOVERY_PORT).use {
+                        AndroidPairing(context).addPeers(update, select, manual, confirm, cancellation)
+                    }
+                } else {
+                    update(LanDiscoverySnapshot(interfaces = listOf(address), issues = setOf(LanDiscoveryIssue.OPEN)), emptyList())
+                    throw IOException("No LAN binding")
+                }
             }))
         launch().use { scenario ->
             scenario.click("Add device")
             scenario.awaitText(instrumentation.targetContext.getString(R.string.pairing_lan_start_failed))
             scenario.onActivity { it.window.decorView.assertAddDeviceActions() }
             scenario.click("Local Network search details")
-            waitFor { popupTextContains("Wi-Fi (wlan0) · 192.168.20.9") }
+            waitFor { popupTextContains("Wi-Fi (${address.name}) · ${address.address}") }
             assertTrue(popupTextContains("Pairing listener: Not open"))
             assertTrue(popupTextContains("Requests sent: 0"))
             assertFalse(popupTextContains("TCP 48553"))
-            clickPopup("OK")
+            fun copyReport(): String {
+                assertNotNull("Search details does not offer Copy diagnostics", popupNode("Copy diagnostics"))
+                clickPopup("Copy diagnostics")
+                lateinit var text: String
+                scenario.onActivity { activity ->
+                    val clipboard = activity.getSystemService(ClipboardManager::class.java)
+                    text = requireNotNull(clipboard.primaryClip).getItemAt(0).text.toString()
+                }
+                return text
+            }
+            val report = copyReport()
+            assertTrue(report.contains("Clover ${context.packageManager.getPackageInfo(context.packageName, 0).versionName}"))
+            assertTrue(report.contains("Android API ${android.os.Build.VERSION.SDK_INT}"))
+            assertTrue(report.contains("Eligible bindings: 1"))
+            assertTrue(report.contains("Listening bindings: 0"))
+            assertTrue(report.contains("Requests sent: 0"))
+            assertTrue(report.contains("OPEN"))
+            if (native) {
+                assertTrue(report, report.contains("UDP_RECEIVER_BIND: BindException") ||
+                    report.contains("UDP_RECEIVER_SCOPE: IngressScopeFailure (errno="))
+                if (android.os.Build.VERSION.SDK_INT == 29) assertTrue(report, report.contains("TCP_SCOPE: IngressScopeFailure (errno="))
+            }
+            for (privateValue in listOf(address.name, address.address, "No LAN binding")) assertFalse(report.contains(privateValue))
+
+            scenario.click("Back to devices")
+            scenario.click("Add device")
+            scenario.click("Local Network search details")
+            waitFor { popupTextContains("Requests sent: 42") }
+            val fresh = copyReport()
+            assertTrue(fresh.contains("Requests sent: 42"))
+            assertFalse(fresh.contains("OPEN"))
+            assertFalse(fresh.contains("TCP_SCOPE"))
+            assertFalse(fresh.contains("UDP_RECEIVER"))
         }
     }
 

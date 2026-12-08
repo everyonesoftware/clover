@@ -60,6 +60,8 @@
     <string name="pairing_method_mdns">mDNS</string>
     <string name="pairing_method_unknown">Not reported</string>
     <string name="pairing_search_details">Local Network search details</string>
+    <string name="pairing_copy_diagnostics">Copy diagnostics</string>
+    <string name="pairing_diagnostics_copied">Diagnostics copied</string>
     <string name="pairing_adapter_wifi">Wi-Fi</string>
     <string name="pairing_adapter_ethernet">Ethernet</string>
     <string name="pairing_lan_interface">%1$s (%2$s) · %3$s</string>

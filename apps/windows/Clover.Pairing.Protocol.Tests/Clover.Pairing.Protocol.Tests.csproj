@@ -14,6 +14,7 @@
     <Compile Include="../Clover.Service/Pairing/WindowsPairingIngress.cs" Link="WindowsPairingIngress.cs" />
     <Compile Include="../Clover.Service/Pairing/PairingProtocol.cs" Link="PairingProtocol.cs" />
     <Compile Include="../Clover.Service/Pairing/PeerPairingSession.cs" Link="PeerPairingSession.cs" />
+    <Compile Include="../Clover.Service/Pairing/AddDeviceDiagnostics.cs" Link="AddDeviceDiagnostics.cs" />
     <Compile Include="../Clover.Service/Pairing/AutomaticRouteSetup.cs" Link="AutomaticRouteSetup.cs" />
     <Compile Include="../Clover.Service/Pairing/PairingRouteOutcome.cs" Link="PairingRouteOutcome.cs" />
     <Compile Include="../Clover.Service/Pairing/TrustedConnectionProtocol.cs" Link="TrustedConnectionProtocol.cs" />

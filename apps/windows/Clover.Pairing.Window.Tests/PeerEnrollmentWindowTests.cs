@@ -216,6 +216,32 @@ internal static class PeerEnrollmentWindowTests
                 !test.View.Disabled("Show QR code"), "A startup failure must not claim an open listener or disable QR fallback.");
         }
 
+        using (var test = new Session([]))
+        {
+            test.Start();
+            test.Manager.UpdatePeers!([IPAddress.Parse("192.168.1.50")], []);
+            test.Dispatch();
+            test.Manager.PeerCompletion.SetException(new InvalidOperationException("private peer 192.168.1.51 / PIN 675832"));
+            test.Dispatch();
+            var report = test.View.CopyDiagnostics(PairingArea.LocalNetwork);
+            Require(report is not null, "Local Network search details must offer Copy diagnostics after a discovery failure.");
+            Require(report!.Contains("InvalidOperationException") && report.Contains("Windows build:") &&
+                report.Contains("Clover build:") && !report.Contains("192.168.") && !report.Contains("675832") &&
+                !report.Contains("private peer") && !test.View.HasText("Firewall") &&
+                test.View.HasText("Copy diagnostics in Local Network details"),
+                "An unexpected discovery failure must be actionable without copying raw values or blaming the firewall.");
+            Require(report == test.View.CopyDiagnostics(PairingArea.Tailscale), "Both search details copy the same report.");
+            Require(test.View.Details(PairingArea.LocalNetwork).Contains("Pairing listener: Not open"),
+                "Visible search details should still show the listener is closed after teardown.");
+            test.View.Click("Back to devices");
+            test.Dispatch();
+            test.Manager.PeerCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            test.View.Click("Add Device");
+            var fresh = test.View.CopyDiagnostics(PairingArea.LocalNetwork);
+            Require(fresh is not null && fresh.Contains("First session failure: None recorded") && !fresh.Contains("InvalidOperationException"),
+                "A fresh Add Device session must not copy a retired session's fault.");
+        }
+
         foreach (string action in new[] { "Approve", "Dismiss", "Cancel exchange", "Close and reopen" })
         {
             using var test = new Session([]);
@@ -294,6 +320,8 @@ internal static class PeerEnrollmentWindowTests
             var manager = test.Manager;
             var selection = manager.SelectPeer!(manager.PeerToken);
             test.Dispatch();
+            Require(test.View.CopyDiagnostics(PairingArea.LocalNetwork)?.Contains("First session failure: None recorded") == true,
+                "An active search should not report a worker failure.");
             test.View.Click("Back to devices");
             test.Dispatch();
             Require(manager.PeerToken.IsCancellationRequested && !test.View.HasText("Add Device"),

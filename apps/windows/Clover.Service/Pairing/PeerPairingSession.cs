@@ -30,7 +30,8 @@ internal static partial class PeerPairingSession
         Func<string, IReadOnlyList<PairingLanScope>, string, Action, CancellationToken, Task>? advertise = null,
         Func<IReadOnlyList<PairingLanScope>, CancellationToken, Task<IReadOnlyList<NearbyDevice>>>? scan = null,
         ScopedPeerRouteExchange? setupRoutes = null, Action<ManualPeerProbe>? manualReady = null,
-        PairingTailscaleSearch? tailSearch = null, Action<TailscaleSearchUpdate>? tailUpdate = null)
+        PairingTailscaleSearch? tailSearch = null, Action<TailscaleSearchUpdate>? tailUpdate = null,
+        AddDeviceDiagnostics? diagnostics = null)
     {
         var listeners = new List<(PairingEndpoint Endpoint, TcpListener Listener)>();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -52,14 +53,23 @@ internal static partial class PeerPairingSession
         PeerCandidate? manualPeer = null;
         Dictionary<(string Fingerprint, IPAddress Address, PairingEndpoint? Binding), bool?> capabilities = new();
         var udpReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        void UdpReady()
+        {
+            diagnostics?.MarkUdpOpen();
+            udpReady.TrySetResult();
+        }
         try
         {
+            diagnostics?.SetLanBindings(endpoints.Count, 0);
             foreach (var endpoint in endpoints.Take(16))
             {
                 try
                 {
                     if (current(endpoint).Any(e => PairingNetwork.SameEndpoint(endpoint, e)))
+                    {
                         listeners.Add((endpoint, PairingDiscovery.ListenManual(endpoint, port)));
+                        diagnostics?.SetLanBindings(endpoints.Count, listeners.Count);
+                    }
                 }
                 catch (Exception error) when (error is SocketException or PairingEndpointException) { }
             }
@@ -70,30 +80,34 @@ internal static partial class PeerPairingSession
             if (listeners.Count != 0) manualReady?.Invoke(StartProbe);
             update(addresses, []);
             Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = tailSearch is null ? null : tailSearch.QueryBinding;
-            workers.Add(GuardAsync(() => advertise is null
-                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: () => udpReady.TrySetResult(), tailQuery: tailQuery,
+            workers.Add(GuardAsync("LAN UDP responder", () => advertise is null
+                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: UdpReady, tailQuery: tailQuery,
                     lanLive: (scope, peer) => listeners.Any(bound => bound.Endpoint.Scope == scope &&
                         bound.Listener.Server.IsBound && PairingLanMdns.Allows(bound.Endpoint, peer, current)))
-                : advertise(name, scopes, localPin, () => udpReady.TrySetResult(), token)));
-            if (listeners.Count != 0) workers.Add(GuardAsync(ScanAsync));
+                : advertise(name, scopes, localPin, UdpReady, token)));
+            if (listeners.Count != 0) workers.Add(GuardAsync("LAN UDP broadcast scan", ScanAsync));
             if (tailSearch is not null)
-                workers.Add(GuardAsync(() => tailSearch.RunAsync(udpReady.Task,
-                    (endpoint, listener, ct) => GuardAsync(async () =>
+                workers.Add(GuardAsync("Tailscale search", () => tailSearch.RunAsync(udpReady.Task,
+                    (endpoint, listener, ct) => GuardAsync("Tailscale TCP listener", async () =>
                     {
                         try { await ReceiveAsync(endpoint, listener, ct).ConfigureAwait(false); }
                         catch (Exception error) when (ct.IsCancellationRequested && error is not PairingUncertainException) { }
                     }),
-                    snapshot => tailUpdate?.Invoke(snapshot with { Peers = snapshot.Peers?.Where(peer =>
-                        peer.Fingerprint != localPin && !known.Contains(peer.Fingerprint)).ToArray() }), token, port)));
+                    snapshot =>
+                    {
+                        var peers = snapshot.Peers?.Where(peer => peer.Fingerprint != localPin && !known.Contains(peer.Fingerprint)).ToArray();
+                        diagnostics?.ObserveTail(snapshot.Binding is not null, snapshot.Targets, peers?.Length ?? 0);
+                        tailUpdate?.Invoke(snapshot with { Peers = peers });
+                    }, token, port, reportFault: diagnostics is null ? null : diagnostics.Stop)));
             if (OperatingSystem.IsWindows() && port == PairingDiscovery.TcpPort && scan is null && advertise is null)
             {
-                workers.Add(GuardAsync(ScanMdnsAsync));
+                workers.Add(GuardAsync("LAN mDNS scan", ScanMdnsAsync));
                 foreach (var (endpoint, _) in listeners.Where(bound => bound.Endpoint.Scope.InterfaceIndex > 0))
-                    workers.Add(GuardAsync(() => AdvertiseMdnsAsync(endpoint)));
+                    workers.Add(GuardAsync("LAN mDNS advertisement", () => AdvertiseMdnsAsync(endpoint)));
             }
             foreach (var (endpoint, listener) in listeners)
-                workers.Add(GuardAsync(() => ReceiveAsync(endpoint, listener, token)));
-            workers.Add(GuardAsync(RequestAsync));
+                workers.Add(GuardAsync("LAN TCP listener", () => ReceiveAsync(endpoint, listener, token)));
+            workers.Add(GuardAsync("Pairing request", RequestAsync));
             await completion.Task.WaitAsync(ct).ConfigureAwait(false);
 
             Task<PeerCandidate?> StartProbe(IPAddress target, int udpPort, CancellationToken caller)
@@ -218,7 +232,11 @@ internal static partial class PeerPairingSession
                     .ToLookup(ProofKey, peer => peer.AcceptsIncomingPairing);
                 capabilities = live.Distinct().ToDictionary(key => key,
                     key => explicitReadings[key].FirstOrDefault() ?? capabilities.GetValueOrDefault(key));
-                update(addresses, PairingLanMdns.Merge(broadcastPeers.Select(WithCapability).ToArray(), mdnsPeers.Select(WithCapability).ToArray()));
+                var merged = PairingLanMdns.Merge(broadcastPeers.Select(WithCapability).ToArray(), mdnsPeers.Select(WithCapability).ToArray());
+                if (diagnostics is not null) diagnostics.ObserveLan(merged.Count,
+                    merged.Aggregate(manualPeer is null ? PeerDiscoveryMethod.None : PeerDiscoveryMethod.Manual,
+                        (methods, peer) => methods | peer.Methods));
+                update(addresses, merged);
             }
 
             async Task ReceiveAsync(PairingEndpoint endpoint, TcpListener listener, CancellationToken listenerToken)
@@ -444,6 +462,11 @@ internal static partial class PeerPairingSession
             canceled = true;
         }
         catch (Exception) when (Volatile.Read(ref acknowledged) != 0) { /* Optional work cannot change trust. */ }
+        catch (Exception error)
+        {
+            if (!ct.IsCancellationRequested) diagnostics?.Stop("Discovery setup", error);
+            throw;
+        }
         finally
         {
             ObserveSessionStopping();
@@ -467,16 +490,24 @@ internal static partial class PeerPairingSession
 
         void Acknowledge() => Volatile.Write(ref acknowledged, 1);
 
-        async Task GuardAsync(Func<Task> run)
+        async Task GuardAsync(string worker, Func<Task> run)
         {
             try { await run().ConfigureAwait(false); }
             catch (PairingUncertainException error)
             {
                 Interlocked.CompareExchange(ref uncertainty, ExceptionDispatchInfo.Capture(error), null);
-                if (!token.IsCancellationRequested) completion.TrySetException(error);
+                if (!token.IsCancellationRequested)
+                {
+                    diagnostics?.Stop(worker, error);
+                    completion.TrySetException(error);
+                }
             }
             catch (Exception) when (token.IsCancellationRequested) { }
-            catch (Exception error) { completion.TrySetException(error); }
+            catch (Exception error)
+            {
+                if (error is not OperationCanceledException) diagnostics?.Stop(worker, error);
+                completion.TrySetException(error);
+            }
         }
     }
 

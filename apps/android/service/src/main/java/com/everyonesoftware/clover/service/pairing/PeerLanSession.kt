@@ -15,6 +15,7 @@ import android.system.StructPollfd
 import android.util.Log
 import androidx.annotation.RequiresApi
 import com.everyonesoftware.clover.service.DescriptorIo
+import com.everyonesoftware.clover.service.pairing.LanStartupStage.*
 import java.io.FileDescriptor
 import java.io.IOException
 import java.net.DatagramPacket
@@ -142,7 +143,7 @@ internal object PeerLanSession {
             if (Build.VERSION.SDK_INT < 34) progress.mdnsState("", MdnsBrowseState.UNSUPPORTED, SystemClock.elapsedRealtime())
             for (endpoint in eligible.take(MAX_BINDINGS)) {
                 try {
-                    val binding = Binding(endpoint, allowFilteredIngress = eligible.size == 1)
+                    val binding = Binding(endpoint, allowFilteredIngress = eligible.size == 1, progress = progress)
                     opened += binding
                     progress.opened(endpoint.reading(), broadcasts = endpoint.prefix < 31,
                         acceptsIncomingPairing = binding.acceptsIncomingPairing)
@@ -500,50 +501,76 @@ internal object PeerLanSession {
         DatagramPacket(buffer, buffer.size).also { socket.receive(it) }
     } catch (_: SocketTimeoutException) { null }
 
+    private class IngressScopeFailure(val errno: Int, val filterErrno: Int? = null) : IOException("Could not scope LAN sockets.")
+
     @RequiresApi(29)
-    private class Binding(val endpoint: Endpoint, private val allowFilteredIngress: Boolean) : AutoCloseable {
+    private class Binding(val endpoint: Endpoint, private val allowFilteredIngress: Boolean,
+        private val progress: LanDiscoveryProgress) : AutoCloseable {
         private val gate = Any()
-        private val index = Os.if_nametoindex(endpoint.device)
+        private val index = opening(INTERFACE_LOOKUP) {
+            Os.if_nametoindex(endpoint.device).also {
+                if (it <= 0) throw IOException("LAN pairing interface is no longer available.")
+            }
+        }
         @Volatile private var tcp: FileDescriptor? = null
-        val discovery = DatagramSocket(null)
-        val scanner = DatagramSocket(null)
+        val discovery = opening(UDP_RECEIVER_SOCKET) { DatagramSocket(null) }
+        val scanner = try { opening(SCANNER_SOCKET) { DatagramSocket(null) } }
+        catch (error: Throwable) { discovery.close(); throw error }
         private val resources = LanBindingResources(::closeTcp, discovery, scanner)
         @Volatile private var usesUdpFilter = false
         val isOpen get() = resources.isOpen
         val acceptsIncomingPairing get() = isOpen && tcp != null
         init {
             try {
-                if (index <= 0) throw IOException("LAN pairing interface is no longer available.")
                 tcp = openTcp()
-                discovery.reuseAddress = true
-                discovery.soTimeout = 200
-                ParcelFileDescriptor.fromDatagramSocket(discovery).use {
-                    scopeUdpIngress(it.fd)
+                opening(UDP_RECEIVER_OPTIONS) {
+                    discovery.reuseAddress = true
+                    discovery.soTimeout = 200
                 }
-                discovery.bind(InetSocketAddress(DISCOVERY_PORT))
-                scanner.broadcast = true
-                scanner.soTimeout = 180
-                bindDatagram(scanner)
+                opening(UDP_RECEIVER_SCOPE) {
+                    ParcelFileDescriptor.fromDatagramSocket(discovery).use { scopeUdpIngress(it.fd) }
+                }
+                opening(UDP_RECEIVER_BIND) { discovery.bind(InetSocketAddress(DISCOVERY_PORT)) }
+                opening(SCANNER_OPTIONS) {
+                    scanner.broadcast = true
+                    scanner.soTimeout = 180
+                }
+                bindDatagram(scanner, startup = true)
             } catch (error: Throwable) { close(); throw error }
+        }
+
+        private inline fun <T> opening(stage: LanStartupStage, startup: Boolean = true, action: () -> T): T = try {
+            action()
+        } catch (error: Throwable) {
+            if (startup && (error is IOException || error is ErrnoException || error is SecurityException || error is LinkageError)) {
+                val scope = error as? IngressScopeFailure
+                // Android can wrap errno information in a SocketException or IOException.
+                val errno = scope?.errno ?: generateSequence(error) { it.cause }.take(8)
+                    .filterIsInstance<ErrnoException>().firstOrNull()?.errno
+                progress.startupFailed(LanStartupFailure(stage, error.javaClass.simpleName, errno, scope?.filterErrno))
+            }
+            throw error
         }
 
         private fun openTcp(): FileDescriptor? {
             var fd: FileDescriptor? = null
             try {
-                val socket = Os.socket(AF_INET, SOCK_STREAM or SOCK_NONBLOCK or SOCK_CLOEXEC, IPPROTO_TCP)
+                val socket = opening(TCP_SOCKET) { Os.socket(AF_INET, SOCK_STREAM or SOCK_NONBLOCK or SOCK_CLOEXEC, IPPROTO_TCP) }
                 fd = socket
-                ParcelFileDescriptor.dup(socket).use {
-                    val status = DescriptorIo.bindIngressInterface(it.fd, endpoint.device)
-                    if (status != 0) throw IOException("TCP interface bind errno=$status")
+                opening(TCP_SCOPE) {
+                    ParcelFileDescriptor.dup(socket).use {
+                        val status = DescriptorIo.bindIngressInterface(it.fd, endpoint.device)
+                        if (status != 0) throw IngressScopeFailure(status)
+                    }
                 }
-                Os.setsockoptInt(socket, SOL_SOCKET, SO_REUSEADDR, 1)
-                Os.bind(socket, endpoint.address, PORT)
-                Os.listen(socket, 4)
+                opening(TCP_OPTIONS) { Os.setsockoptInt(socket, SOL_SOCKET, SO_REUSEADDR, 1) }
+                opening(TCP_BIND) { Os.bind(socket, endpoint.address, PORT) }
+                opening(TCP_LISTEN) { Os.listen(socket, 4) }
                 fd = null // ownership passes to tcp only after listen succeeds
                 return socket
             } catch (error: Exception) {
                 if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
-                Log.w("CloverLan", "Scoped TCP pairing listener unavailable", error)
+                Log.w("CloverLan", "Scoped TCP pairing listener unavailable")
                 return null
             } finally { fd?.let { runCatching { Os.close(it) } } }
         }
@@ -568,12 +595,12 @@ internal object PeerLanSession {
             } finally { resources.release(socket) }
         }
 
-        private fun bindDatagram(socket: DatagramSocket) {
-            endpoint.network.bindSocket(socket)
-            ParcelFileDescriptor.fromDatagramSocket(socket).use {
-                scopeUdpIngress(it.fd)
+        private fun bindDatagram(socket: DatagramSocket, startup: Boolean = false) {
+            opening(SCANNER_NETWORK_BIND, startup) { endpoint.network.bindSocket(socket) }
+            opening(SCANNER_SCOPE, startup) {
+                ParcelFileDescriptor.fromDatagramSocket(socket).use { scopeUdpIngress(it.fd) }
             }
-            socket.bind(InetSocketAddress(endpoint.address, 0))
+            opening(SCANNER_LOCAL_BIND, startup) { socket.bind(InetSocketAddress(endpoint.address, 0)) }
         }
 
         // Multiple wildcard UDP sockets need kernel device binding for demultiplexing;
@@ -585,7 +612,7 @@ internal object PeerLanSession {
             val filterStatus = if (fallback) DescriptorIo.filterUdpIngressInterface(fd, index) else null
             if (filterStatus == 0) { usesUdpFilter = true; return }
             Log.w("CloverLan", "UDP interface bind errno=$status; filter errno=${filterStatus ?: "not attempted"}")
-            throw IOException("Could not scope LAN sockets.")
+            throw IngressScopeFailure(status, filterStatus)
         }
 
         fun accept(admit: (InetAddress) -> Boolean): Socket? = synchronized(gate) {

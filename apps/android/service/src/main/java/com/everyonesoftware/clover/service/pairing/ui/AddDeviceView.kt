@@ -2,16 +2,21 @@ package com.everyonesoftware.clover.service.pairing.ui
 
 import android.animation.ValueAnimator
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Paint
-import android.graphics.SweepGradient
+import android.graphics.Path
+import android.graphics.PathMeasure
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.os.Build
 import android.text.InputType
 import android.text.format.DateFormat
 import android.view.Gravity
@@ -26,6 +31,7 @@ import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import com.everyonesoftware.clover.service.R
 import com.everyonesoftware.clover.service.pairing.LanAdapter
@@ -38,6 +44,7 @@ import com.everyonesoftware.clover.service.pairing.PeerCandidate
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
 import com.everyonesoftware.clover.service.pairing.MdnsBrowseState
 import com.everyonesoftware.clover.service.pairing.PeerLanSession
+import com.everyonesoftware.clover.service.pairing.diagnostics
 import java.util.Date
 
 /** Presentation only. The foreground pairing worker owns discovery, selection and trust. */
@@ -303,9 +310,25 @@ internal class AddDeviceView(
         val message = searchReadings()
         lastReadings = message
         searchDialog = AlertDialog.Builder(context).setTitle(R.string.pairing_search_details)
-            .setMessage(message).setPositiveButton(android.R.string.ok, null).show().apply {
+            .setMessage(message)
+            .setNeutralButton(R.string.pairing_copy_diagnostics) { _, _ -> copyDiagnostics() }
+            .setPositiveButton(android.R.string.ok, null).show().apply {
                 setOnDismissListener { if (searchDialog === this) searchDialog = null }
             }
+    }
+
+    private fun copyDiagnostics() {
+        val version = context.packageManager.getPackageInfo(context.packageName, 0).versionName
+        val activeVpn = runCatching {
+            val connectivity = context.getSystemService(ConnectivityManager::class.java)
+            connectivity?.activeNetwork?.let {
+                connectivity.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
+            }
+        }.getOrNull()
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return
+        val report = snapshot.diagnostics(version, Build.VERSION.SDK_INT, activeVpn, ended)
+        clipboard.setPrimaryClip(ClipData.newPlainText(string(R.string.pairing_search_details), report))
+        if (Build.VERSION.SDK_INT < 33) Toast.makeText(context, R.string.pairing_diagnostics_copied, Toast.LENGTH_SHORT).show()
     }
 
     private fun updateSearchInfo() {
@@ -461,12 +484,20 @@ internal class AddDeviceView(
 
     private class SearchGlyph(context: Context) : ImageView(context) {
         private val density = resources.displayMetrics.density
-        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE; strokeWidth = 2 * density; color = accent }
-        private val matrix = Matrix()
-        private var sweep: SweepGradient? = null
+        private val highlightPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            style = Paint.Style.STROKE
+            strokeWidth = 2 * density
+            strokeCap = Paint.Cap.ROUND
+            color = accent
+        }
+        private val trackPaint = Paint(highlightPaint).apply { strokeWidth = density; alpha = 61 } // 24% opacity
+        private val border = Path()
+        private val measure = PathMeasure()
+        private val segment = Path()
+        private var perimeter = 0f
         private var active = false
         private var iconRes = 0
-        private var angle = 0f
+        private var phase = 0f
         private var animator: ValueAnimator? = null
 
         init {
@@ -484,39 +515,72 @@ internal class AddDeviceView(
                 setColorFilter(if (res == R.drawable.ic_add_device_warning) warning else accent)
             }
             this.active = active
-            val moves = active && isAttachedToWindow && ValueAnimator.areAnimatorsEnabled()
-            if (!moves) {
-                animator?.cancel()
-                animator = null
-            } else if (animator == null) {
-                animator = ValueAnimator.ofFloat(0f, 360f).apply {
-                    duration = 2_400
-                    interpolator = LinearInterpolator()
-                    repeatCount = ValueAnimator.INFINITE
-                    addUpdateListener { angle = it.animatedValue as Float; invalidate() }
-                    start()
-                }
-            }
+            updateAnimation()
             invalidate()
         }
 
+        private fun updateAnimation(visible: Boolean = isShown && windowVisibility == View.VISIBLE) {
+            if (!active || !visible || !isAttachedToWindow || !ValueAnimator.areAnimatorsEnabled()) {
+                stopAnimation()
+            } else if (animator == null) {
+                animator = ValueAnimator.ofFloat(0f, 1f).apply {
+                    duration = 1_500
+                    interpolator = LinearInterpolator()
+                    repeatCount = ValueAnimator.INFINITE
+                    addUpdateListener { phase = it.animatedFraction; invalidate() }
+                    start()
+                }
+            }
+        }
+
+        private fun stopAnimation() {
+            animator?.cancel()
+            animator = null
+            phase = 0f
+        }
+
         fun stop() = show(iconRes, active = false)
-        override fun onDetachedFromWindow() { stop(); super.onDetachedFromWindow() }
+
+        override fun onAttachedToWindow() {
+            super.onAttachedToWindow()
+            updateAnimation()
+        }
+
+        override fun onVisibilityAggregated(isVisible: Boolean) {
+            super.onVisibilityAggregated(isVisible)
+            updateAnimation(isVisible)
+        }
+
+        override fun onDetachedFromWindow() {
+            stopAnimation()
+            super.onDetachedFromWindow()
+        }
 
         override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
             super.onSizeChanged(w, h, oldw, oldh)
-            sweep = SweepGradient(w / 2f, h / 2f, intArrayOf(accent, 0xFF628073.toInt(), 0xFF628073.toInt(), accent),
-                floatArrayOf(0f, .25f, .74f, 1f))
+            border.rewind()
+            if (w > 2 * density && h > 2 * density) {
+                border.addRoundRect(density, density, w - density, h - density, 6 * density, 6 * density, Path.Direction.CW)
+            }
+            measure.setPath(border, false)
+            perimeter = measure.length
         }
 
         override fun onDraw(canvas: Canvas) {
             super.onDraw(canvas)
-            if (!active) return
-            paint.shader = if (animator != null) sweep?.apply {
-                matrix.setRotate(angle, width / 2f, height / 2f)
-                setLocalMatrix(matrix)
-            } else null
-            canvas.drawRoundRect(density, density, width - density, height - density, 6 * density, 6 * density, paint)
+            if (!active || perimeter <= 0f) return
+            if (animator == null || !ValueAnimator.areAnimatorsEnabled()) {
+                canvas.drawPath(border, highlightPaint)
+                return
+            }
+            canvas.drawPath(border, trackPaint)
+            val start = phase * perimeter % perimeter
+            val end = start + .24f * perimeter
+            segment.rewind()
+            measure.getSegment(start, minOf(end, perimeter), segment, true)
+            // Keep the wrap in the same contour so the seam does not add two extra caps.
+            if (end > perimeter) measure.getSegment(0f, end - perimeter, segment, false)
+            canvas.drawPath(segment, highlightPaint)
         }
     }
 

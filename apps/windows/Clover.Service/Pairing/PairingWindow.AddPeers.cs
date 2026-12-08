@@ -20,6 +20,7 @@ internal sealed partial class PairingWindowController
         var operation = attempt = new CancellationTokenSource();
         var token = operation.Token;
         var nearby = method == AddMethod.Nearby;
+        var diagnostics = nearby ? new AddDeviceDiagnostics() : null;
         IPAddress[] listenerAddresses = [];
         PeerCandidate[] candidates = [];
         TailscaleSearchUpdate? tailSearch = null;
@@ -35,7 +36,7 @@ internal sealed partial class PairingWindowController
         bool CurrentAttempt() => Current(page) && ReferenceEquals(attempt, operation) && !token.IsCancellationRequested;
         bool CanRequest() => CurrentAttempt() && !confirming && selection is not null && !selectionToken.IsCancellationRequested;
         var status = nearby
-            ? view.AddDeviceCard(PairingArea.LocalNetwork, "Local Network", "Starting local network search…", LanDetails)
+            ? view.AddDeviceCard(PairingArea.LocalNetwork, "Local Network", "Starting local network search…", LanDetails, diagnostics!.Report)
             : view.Label(method == AddMethod.ShowCode ? "Opening QR listeners…" : "Choose a QR image…");
         IPairingControl? showQr = null, scanQr = null;
         IPairingControl? find = null;
@@ -71,7 +72,7 @@ internal sealed partial class PairingWindowController
 
         if (nearby)
         {
-            tailStatus = view.AddDeviceCard(PairingArea.Tailscale, "Tailscale", "Starting Tailscale search…", TailDetails);
+            tailStatus = view.AddDeviceCard(PairingArea.Tailscale, "Tailscale", "Starting Tailscale search…", TailDetails, diagnostics!.Report);
             view.AddDeviceCard(PairingArea.QrCode, "QR Code", "Connect a device using a QR code.");
             showQr = Button("Show QR code", () => ChangeMethod(AddMethod.ShowCode), PairingArea.QrCode);
             scanQr = Button("Scan QR image", () => ChangeMethod(AddMethod.ScanImage), PairingArea.QrCode);
@@ -151,7 +152,7 @@ internal sealed partial class PairingWindowController
             try { found = await probe(address, port, token).ConfigureAwait(false); }
             catch (OperationCanceledException) { }
             catch (PairingEndpointException error) { errorNotice = error.Message; }
-            catch { errorNotice = "Couldn’t send the local discovery request. Check your network and Windows Firewall."; }
+            catch { errorNotice = "Couldn’t send the local discovery request. Try again or use a QR code."; }
             post(() =>
             {
                 if (!CurrentAttempt()) return;
@@ -230,6 +231,7 @@ internal sealed partial class PairingWindowController
         {
             string? errorNotice = null;
             bool canceled = false, uncertain = false;
+            bool unexpected = false;
             try
             {
                 if (method == AddMethod.ShowCode)
@@ -251,17 +253,34 @@ internal sealed partial class PairingWindowController
                     if (!CurrentAttempt()) return;
                     manualProbe = probe;
                     UpdateRequest();
-                }), UpdateTail)).ConfigureAwait(false);
+                }), UpdateTail, diagnostics)).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { canceled = true; }
             catch (OperationCanceledException) { errorNotice = "The pairing exchange stopped before it was confirmed."; }
             catch (PairingUncertainException) { uncertain = true; }
-            catch (PairingEndpointException error) { errorNotice = error.Message; }
+            catch (PairingEndpointException error)
+            {
+                diagnostics?.Stop("Add Device setup", error);
+                errorNotice = error.Message;
+            }
             catch (InvalidDataException) when (!nearby) { errorNotice = "The image did not contain a valid, current Clover pairing QR code."; }
             catch (System.Security.Authentication.AuthenticationException) when (!nearby)
             { errorNotice = "The QR invitation could not be authenticated. Show a new code and try again."; }
-            catch (TimeoutException) { errorNotice = "Pairing timed out. Check both devices before trying again."; }
-            catch { errorNotice = "Couldn't complete pairing. Check both devices’ connections and Windows Firewall."; }
+            catch (TimeoutException error)
+            {
+                diagnostics?.Stop("Add Device setup", error);
+                errorNotice = "Pairing timed out. Check both devices before trying again.";
+            }
+            catch (Exception error)
+            {
+                if (nearby && token.IsCancellationRequested) canceled = true;
+                else
+                {
+                    diagnostics?.Stop("Add Device setup", error);
+                    unexpected = nearby;
+                    errorNotice = "Couldn’t complete pairing. Check both devices’ connections before trying again.";
+                }
+            }
 
             post(() =>
             {
@@ -279,6 +298,9 @@ internal sealed partial class PairingWindowController
                     sessionEnded = true;
                     bool startupFailed = nearby && listenerAddresses.Length == 0;
                     bool tailRequested = requestArea == PairingArea.Tailscale;
+                    const string CopyHint = "Use Copy diagnostics in Local Network details.";
+                    if (unexpected && !rejected)
+                        errorNotice = (requestArea is null ? "Device discovery stopped unexpectedly. " : "Pairing stopped unexpectedly. ") + CopyHint;
                     discoveryFailure = rejected || !startupFailed ? null : errorNotice;
                     listenerAddresses = [];
                     candidates = [];
@@ -289,7 +311,7 @@ internal sealed partial class PairingWindowController
                         manualStatus!.Text = rejected ? "You didn't approve this pairing." : errorNotice;
                     manualCandidate = null;
                     status.Text = tailRequested && !startupFailed ? "Local network discovery stopped." : rejected ? "You didn't approve this pairing." : startupFailed
-                        ? "Local network discovery couldn’t start. Try pairing with a QR code instead." : errorNotice;
+                        ? "Local network discovery couldn’t start. Try pairing with a QR code instead." + (unexpected ? $" {CopyHint}" : "") : errorNotice;
                     UpdateRequest();
                 }
                 else ShowDevices(uncertain ? UncertainNotice : errorNotice);

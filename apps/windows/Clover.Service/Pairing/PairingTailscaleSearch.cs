@@ -33,7 +33,7 @@ internal sealed class PairingTailscaleSearch(Func<IReadOnlyList<PairingEndpoint>
     internal async Task RunAsync(Task udpReady, Func<PairingEndpoint, TcpListener, CancellationToken, Task> receive,
         Action<TailscaleSearchUpdate> update, CancellationToken token, int port, Func<PairingLanScope, IPAddress, int,
             TimeSpan, CancellationToken, Func<bool>, Task<NearbyDevice?>>? probe = null,
-        Func<PairingEndpoint, int, TcpListener>? listen = null)
+        Func<PairingEndpoint, int, TcpListener>? listen = null, Action<string, Exception>? reportFault = null)
     {
         probe ??= probePeer ?? PairingDiscovery.ProbeTailPeerAsync;
         listen ??= PairingDiscovery.ListenManual;
@@ -58,11 +58,17 @@ internal sealed class PairingTailscaleSearch(Func<IReadOnlyList<PairingEndpoint>
             using var scanLifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             var scan = ScanAsync(binding, addresses, scanLifetime.Token);
             var watch = WatchAsync(binding, scanLifetime.Token);
+            Task? finished = null;
             try
             {
                 // A retired listener, a lost scope or any status failure retires this transport only.
-                var finished = await Task.WhenAny(scan, watch, accepting).ConfigureAwait(false);
+                finished = await Task.WhenAny(scan, watch, accepting).ConfigureAwait(false);
                 await finished.ConfigureAwait(false);
+            }
+            catch (Exception error) when (!token.IsCancellationRequested && error is not OperationCanceledException && !IsUnavailable(error))
+            {
+                reportFault?.Invoke(finished == scan ? "Tailscale scan" : finished == watch ? "Tailscale scope watch" : "Tailscale search", error);
+                throw;
             }
             finally
             {
@@ -75,10 +81,14 @@ internal sealed class PairingTailscaleSearch(Func<IReadOnlyList<PairingEndpoint>
             }
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested) { failure = "Tailscale discovery startup timed out."; }
-        catch (Exception error) when (error is JsonException or InvalidDataException or SocketException or
-            IOException or NetworkInformationException or PairingEndpointException or UnauthorizedAccessException)
+        catch (Exception error) when (IsUnavailable(error))
         {
             failure = error is IOException or InvalidDataException ? error.Message : "Clover couldn’t open or maintain scoped Tailscale discovery.";
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && error is not OperationCanceledException)
+        {
+            reportFault?.Invoke("Tailscale search setup", error);
+            throw;
         }
         finally
         {
@@ -92,6 +102,9 @@ internal sealed class PairingTailscaleSearch(Func<IReadOnlyList<PairingEndpoint>
             }
             if (!token.IsCancellationRequested) update(new(failure ?? "Tailscale discovery stopped."));
         }
+
+        static bool IsUnavailable(Exception error) => error is JsonException or InvalidDataException or SocketException or
+            IOException or NetworkInformationException or PairingEndpointException or UnauthorizedAccessException;
 
         async Task<HashSet<IPAddress>> ReadScopeAsync(PairingEndpoint binding, CancellationToken ct)
         {

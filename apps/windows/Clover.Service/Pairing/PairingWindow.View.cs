@@ -22,7 +22,8 @@ internal interface IPairingView
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
     IPairingInput Edit(string name, int limit, string placeholder = "", PairingArea area = PairingArea.Body);
     IPairingControl AddDeviceBack(Action action);
-    IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details = null);
+    IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details = null,
+        Func<string>? diagnostics = null);
     void SetAddDevicePeers(PairingArea area, IReadOnlyList<PeerCandidate> peers, bool canRequest, Action<PeerCandidate> request);
     void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork);
 }

@@ -125,10 +125,8 @@
     <Setter Property="BorderBrush" Value="{ThemeResource AddDeviceLine}" />
     <Setter Property="BorderThickness" Value="1" />
   </Style>
-  <Style x:Key="AddDeviceSearchOutline" TargetType="Border">
-    <Setter Property="CornerRadius" Value="8" />
-    <Setter Property="BorderBrush" Value="{ThemeResource AddDeviceAccent}" />
-    <Setter Property="BorderThickness" Value="2" />
+  <Style x:Key="AddDeviceSearchOutline" TargetType="Rectangle">
+    <Setter Property="Stroke" Value="{ThemeResource AddDeviceAccent}" />
   </Style>
   <Style x:Key="AddDeviceStatus" TargetType="TextBlock">
     <Setter Property="Foreground" Value="{ThemeResource AddDeviceMuted}" />

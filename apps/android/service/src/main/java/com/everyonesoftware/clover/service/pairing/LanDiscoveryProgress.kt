@@ -21,6 +21,7 @@ internal data class LanDiscoverySnapshot(
     val mdnsReplies: Int = 0,
     val broadcasting: Boolean = scanning,
     val initiatorOnly: Boolean = false,
+    val startupFailures: Set<LanStartupFailure> = emptySet(),
 )
 
 /** Records only completed socket operations and validated incoming datagrams. */
@@ -29,6 +30,7 @@ internal class LanDiscoveryProgress {
     private val discovery = mutableSetOf<String>()
     private val scanners = mutableSetOf<String>()
     private val issues = mutableSetOf<LanDiscoveryIssue>()
+    private val startupFailures = mutableSetOf<LanStartupFailure>()
     private var requestsSent = 0
     private var repliesReceived = 0
     private var requestsReceived = 0
@@ -62,6 +64,7 @@ internal class LanDiscoveryProgress {
     @Synchronized fun replyReceived() { repliesReceived++ }
     @Synchronized fun replySent() { repliesSent++ }
     @Synchronized fun issue(issue: LanDiscoveryIssue) { issues.add(issue) }
+    @Synchronized fun startupFailed(failure: LanStartupFailure) { startupFailures.add(failure) }
     @Synchronized fun scannerStopped(name: String) { scanners.remove(name); issues.add(LanDiscoveryIssue.SCAN) }
     @Synchronized fun listenerStopped(name: String) {
         discovery.remove(name)
@@ -76,6 +79,6 @@ internal class LanDiscoveryProgress {
             scanning && firstRequest?.let { now - it >= 30_000 } == true,
             requestsSent, repliesReceived, requestsReceived, repliesSent, lastRequestAt, issues.toSet(),
             mdns.values.toSet(), mdnsProbesSent, mdnsReplies, scanners.isNotEmpty(),
-            initiatorOnly = discovery.isNotEmpty() && listening.isEmpty())
+            initiatorOnly = discovery.isNotEmpty() && listening.isEmpty(), startupFailures = startupFailures.toSet())
     }
 }

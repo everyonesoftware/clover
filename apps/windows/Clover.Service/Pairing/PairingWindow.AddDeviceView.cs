@@ -4,6 +4,7 @@ using Microsoft.UI.Xaml.Automation.Peers;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media.Animation;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.UI.ViewManagement;
 
 namespace Clover.Service.Pairing;
@@ -15,8 +16,8 @@ internal sealed partial class PairingWindow
         private readonly Dictionary<PairingArea, StackPanel> addDeviceActions = [];
         private readonly Dictionary<PeerCandidate, (Border Row, Button? Request, Flyout Info)> addDevicePeers = [];
         private Flyout? addDeviceInfo;
-        private readonly Dictionary<PairingArea, Border> searchOutlines = [];
-        private readonly Dictionary<PairingArea, Storyboard> searchPulses = [];
+        private readonly Dictionary<PairingArea, SearchOutline> searchOutlines = [];
+        private UISettings? searchMotionSettings;
 
         public IPairingControl AddDeviceBack(Action action)
         {
@@ -29,7 +30,8 @@ internal sealed partial class PairingWindow
             return new ViewControl(back);
         }
 
-        public IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details)
+        public IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details,
+            Func<string>? diagnostics)
         {
             var header = Columns(GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto);
             var glyph = new Border { Style = ServiceStyle("AddDeviceGlyph"), Child = area == PairingArea.Tailscale
@@ -38,9 +40,12 @@ internal sealed partial class PairingWindow
             icon.Children.Add(glyph);
             if (area is PairingArea.LocalNetwork or PairingArea.Tailscale)
             {
-                var outline = new Border { Style = ServiceStyle("AddDeviceSearchOutline"), Opacity = 0, IsHitTestVisible = false };
-                searchOutlines.Add(area, outline);
-                icon.Children.Add(outline);
+                searchOutlines.Add(area, new SearchOutline(icon, ServiceStyle("AddDeviceSearchOutline")));
+                if (searchMotionSettings is null)
+                {
+                    searchMotionSettings = new UISettings();
+                    searchMotionSettings.AnimationsEnabledChanged += OnSearchMotionChanged;
+                }
             }
             header.Children.Add(icon);
             var labels = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
@@ -55,7 +60,7 @@ internal sealed partial class PairingWindow
             header.Children.Add(labels);
             if (details is not null)
             {
-                var (info, _) = InfoButton($"{title} search details", $"More info about {title} discovery", details);
+                var (info, _) = InfoButton($"{title} search details", $"More info about {title} discovery", details, diagnostics);
                 Grid.SetColumn(info, 2);
                 header.Children.Add(info);
             }
@@ -130,7 +135,8 @@ internal sealed partial class PairingWindow
                 back.Focus(FocusState.Programmatic);
         }
 
-        private (Button, Flyout) InfoButton(string title, string accessibleName, Func<string> details)
+        private (Button, Flyout) InfoButton(string title, string accessibleName, Func<string> details,
+            Func<string>? diagnostics = null)
         {
             var info = IconButton(accessibleName, "\uE946");
             info.VerticalAlignment = VerticalAlignment.Top;
@@ -142,6 +148,33 @@ internal sealed partial class PairingWindow
             content.Children.Add(new ScrollViewer { MaxHeight = 250, HorizontalScrollMode = ScrollMode.Disabled, Content = text });
             var flyout = new Flyout { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight, Content = content };
             flyout.Opening += (_, _) => { addDeviceInfo = flyout; text.Text = details(); };
+            if (diagnostics is not null)
+            {
+                var copy = new Button { Content = "Copy diagnostics" };
+                var feedback = new TextBlock { TextWrapping = TextWrapping.Wrap };
+                AutomationProperties.SetLiveSetting(feedback, AutomationLiveSetting.Polite);
+                copy.Click += (_, _) =>
+                {
+                    bool copied;
+                    try
+                    {
+                        var data = new DataPackage();
+                        data.SetText(diagnostics());
+                        copied = Clipboard.SetContentWithOptions(data, new ClipboardContentOptions
+                        {
+                            IsAllowedInHistory = false,
+                            IsRoamable = false
+                        });
+                    }
+                    catch (System.Runtime.InteropServices.COMException) { copied = false; }
+                    feedback.Text = copied ? "Diagnostics copied." : "Couldn’t copy diagnostics. Try again.";
+                    if (FrameworkElementAutomationPeer.FromElement(feedback) is AutomationPeer peer)
+                        peer.RaiseAutomationEvent(AutomationEvents.LiveRegionChanged);
+                };
+                flyout.Opening += (_, _) => feedback.Text = "";
+                content.Children.Add(copy);
+                content.Children.Add(feedback);
+            }
             flyout.Closed += (_, _) => { if (ReferenceEquals(addDeviceInfo, flyout)) addDeviceInfo = null; };
             info.Flyout = flyout;
             return (info, flyout);
@@ -149,32 +182,31 @@ internal sealed partial class PairingWindow
 
         public void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork)
         {
-            if (!searchOutlines.TryGetValue(area, out var outline)) return;
-            if (!searching)
+            if (searchOutlines.TryGetValue(area, out var outline))
+                outline.SetSearching(searching, searching && searchMotionSettings?.AnimationsEnabled == true);
+        }
+
+        private void OnSearchMotionChanged(UISettings sender, UISettingsAnimationsEnabledChangedEventArgs args)
+        {
+            root?.DispatcherQueue.TryEnqueue(() =>
             {
-                if (searchPulses.Remove(area, out var previous)) previous.Stop();
-                outline.Opacity = 0;
-            }
-            else if (!searchPulses.ContainsKey(area) && outline.Opacity == 0)
-            {
-                outline.Opacity = 1;
-                if (!new UISettings().AnimationsEnabled) return;
-                var pulse = new DoubleAnimation { From = 1, To = 0.35, AutoReverse = true,
-                    Duration = new Duration(TimeSpan.FromSeconds(1.2)), RepeatBehavior = RepeatBehavior.Forever };
-                Storyboard.SetTarget(pulse, outline);
-                Storyboard.SetTargetProperty(pulse, "Opacity");
-                var searchPulse = new Storyboard();
-                searchPulses.Add(area, searchPulse);
-                searchPulse.Children.Add(pulse);
-                searchPulse.Begin();
-            }
+                if (!ReferenceEquals(searchMotionSettings, sender)) return;
+                bool animate = sender.AnimationsEnabled;
+                foreach (var outline in searchOutlines.Values)
+                    outline.SetSearching(outline.Searching, animate);
+            });
         }
 
         private void ClearAddDevice()
         {
             addDeviceInfo?.Hide();
             addDeviceInfo = null;
-            foreach (var area in searchOutlines.Keys) SetAddDeviceSearching(false, area);
+            if (searchMotionSettings is { } settings)
+            {
+                searchMotionSettings = null;
+                settings.AnimationsEnabledChanged -= OnSearchMotionChanged;
+            }
+            foreach (var outline in searchOutlines.Values) outline.SetSearching(false, false);
             searchOutlines.Clear();
             addDevicePeers.Clear();
             addDeviceActions.Clear();

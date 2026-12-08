@@ -9,6 +9,79 @@ using Clover.Service.Pairing;
 
 internal static class PeerSessionTransportTests
 {
+    internal static async Task DiscoveryDiagnosticsAsync(X509Certificate2 identity)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var diagnostics = new AddDeviceDiagnostics();
+        var observedReply = Signal<bool>();
+        var lateWorker = Signal<bool>();
+        var binding = Lan(1);
+        var error = new SocketException((int)SocketError.AccessDenied);
+        var run = PeerPairingSession.RunAsync(identity, "Private local fixture", new HashSet<string>(), [binding],
+            endpoint => [endpoint], (_, peers) => { if (peers.Count != 0) observedReply.TrySetResult(true); },
+            async ct =>
+            {
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                finally { lateWorker.TrySetResult(true); }
+                throw new Exception("Unexpected selection");
+            }, (_, _) => throw new Exception("Unexpected confirmation"),
+            (_, _) => throw new Exception("Unexpected save"), stop.Token, port: Reserve(binding),
+            advertise: async (_, _, _, ready, ct) =>
+            {
+                ready();
+                await observedReply.Task.WaitAsync(ct);
+                throw error;
+            }, scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>(
+                [new("Private peer fixture", Lan(2).Scope.Address, new string('A', 64))]), diagnostics: diagnostics);
+        try { await run; throw new Exception("Missing discovery worker failure"); }
+        catch (SocketException caught) when (ReferenceEquals(caught, error)) { }
+        string report = diagnostics.Report();
+        Need(lateWorker.Task.IsCompletedSuccessfully && report.Contains("LAN UDP responder: SocketException (10013") &&
+            report.Contains("LAN: 1 eligible binding(s), 1 listening") && report.Contains("UDP discovery socket: Open") &&
+            report.Contains("Methods with replies seen: Broadcast") && !report.Contains(error.Message) &&
+            !report.Contains("127.0.0.") && !report.Contains("Private") && !report.Contains(new string('A', 64)),
+            "The named LAN worker and safe pre-teardown state must survive a discovery fault before pairing selection");
+        Console.WriteLine("PASS discovery worker diagnostics retained pre-teardown state without peer identifiers");
+
+        using var canceled = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var quiet = new AddDeviceDiagnostics();
+        var readyToCancel = Signal<bool>();
+        var cancelRun = PeerPairingSession.RunAsync(identity, "Local", new HashSet<string>(), [binding], endpoint => [endpoint],
+            (_, _) => { }, ct => Signal<PeerCandidate>().Task.WaitAsync(ct), (_, _) => Task.FromResult(false), (_, _) => default,
+            canceled.Token, port: Reserve(binding), advertise: async (_, _, _, ready, ct) =>
+            {
+                ready();
+                readyToCancel.SetResult(true);
+                try { await Task.Delay(Timeout.Infinite, ct); }
+                catch (OperationCanceledException) { throw new ObjectDisposedException("synthetic shutdown"); }
+            }, scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]), diagnostics: quiet);
+        await readyToCancel.Task.WaitAsync(canceled.Token);
+        canceled.Cancel();
+        try { await cancelRun; throw new Exception("Missing cancellation"); }
+        catch (OperationCanceledException) when (canceled.IsCancellationRequested) { }
+        Need(quiet.Report().Contains("First session failure: None recorded"), "Ordinary cancellation must not record a shutdown fault");
+        Console.WriteLine("PASS cancellation does not copy shutdown noise as a worker failure");
+
+        using var ingressStop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        var ingress = new AddDeviceDiagnostics();
+        int port = Reserve(binding);
+        bool listenerReady = false;
+        var scopeFailure = new System.Net.NetworkInformation.NetworkInformationException(31);
+        var listener = PeerPairingSession.RunAsync(identity, "Local", new HashSet<string>(), [binding],
+            endpoint => Volatile.Read(ref listenerReady) ? throw scopeFailure : [endpoint],
+            (_, _) => { }, ct => Signal<PeerCandidate>().Task.WaitAsync(ct), (_, _) => throw new Exception("Unexpected confirmation"),
+            (_, _) => throw new Exception("Unexpected save"), ingressStop.Token, port: port,
+            advertise: (_, _, _, ready, ct) => { ready(); return Task.Delay(Timeout.Infinite, ct); },
+            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]), diagnostics: ingress);
+        Volatile.Write(ref listenerReady, true);
+        using var incoming = await Connect(Lan(2), binding, port, ingressStop.Token);
+        try { await listener; throw new Exception("Missing listener scope failure"); }
+        catch (NetworkInformationException caught) when (ReferenceEquals(caught, scopeFailure)) { }
+        Need(ingress.Report().Contains("LAN TCP listener: NetworkInformationException (31, Win32)"),
+            "A failed scope check after real inbound TCP accept must identify the listener and native code before any selection");
+        Console.WriteLine("PASS injected live-scope failure on real loopback TCP accept names the LAN listener");
+    }
+
     internal static async Task SimultaneousAsync(X509Certificate2 a, X509Certificate2 b)
     {
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(10));

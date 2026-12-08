@@ -9,6 +9,7 @@ internal sealed class TestPairingView : IPairingView
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];
     private readonly Dictionary<PairingArea, Func<string>> addDetails = [];
+    private readonly Dictionary<PairingArea, Func<string>> copyDiagnostics = [];
     private readonly Dictionary<PeerCandidate, TestControl> peerRequests = [];
     internal bool Searching { get; private set; }
     private TestControl? focused;
@@ -66,6 +67,7 @@ internal sealed class TestPairingView : IPairingView
         controls.Clear();
         inputs.Clear();
         addDetails.Clear();
+        copyDiagnostics.Clear();
         peerRequests.Clear();
         Searching = false;
         Qr = null;
@@ -74,10 +76,12 @@ internal sealed class TestPairingView : IPairingView
 
     public IPairingControl PairAction(Action action) => Button("Add Device", action);
     public IPairingControl AddDeviceBack(Action action) => Button("Back to devices", action);
-    public IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details)
+    public IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details,
+        Func<string>? diagnostics)
     {
         Label(title, area);
         if (details is not null) addDetails.Add(area, details);
+        if (diagnostics is not null) copyDiagnostics.Add(area, diagnostics);
         return Label(status, area);
     }
     public void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork)
@@ -85,6 +89,7 @@ internal sealed class TestPairingView : IPairingView
         if (area == PairingArea.LocalNetwork) Searching = searching;
     }
     internal string Details(PairingArea area) => addDetails[area]();
+    internal string? CopyDiagnostics(PairingArea area) => copyDiagnostics.TryGetValue(area, out var copy) ? copy() : null;
     public void SetAddDevicePeers(PairingArea area, IReadOnlyList<PeerCandidate> peers, bool canRequest, Action<PeerCandidate> request)
     {
         foreach (var retired in peerRequests.Keys.Except(peers).Where(peer => peerRequests[peer].Area == area).ToArray())

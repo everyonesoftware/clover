@@ -32,7 +32,8 @@ internal sealed partial class PairingManager(string directory)
     internal Task AddPeersAsync(Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update,
         Func<CancellationToken, Task<PeerCandidate>> select,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
-        Action<ManualPeerProbe>? manualReady = null, Action<TailscaleSearchUpdate>? tailUpdate = null) => RunAsync(async token =>
+        Action<ManualPeerProbe>? manualReady = null, Action<TailscaleSearchUpdate>? tailUpdate = null,
+        AddDeviceDiagnostics? diagnostics = null) => RunAsync(async token =>
     {
         LastRouteSetup = null;
         using var identity = state.OpenIdentity(out var legacy);
@@ -46,7 +47,7 @@ internal sealed partial class PairingManager(string directory)
                     PairingNetwork.Current, CurrentSelected, requireScope, session, WindowsPairingIngress.HasTailRoute,
                     outcome => LastRouteSetup = outcome), manualReady: manualReady,
             tailSearch: new(() => PairingNetwork.Current(PairingMode.Tailscale), CurrentSelected, PairingTailscaleCli.ReadAsync,
-                WindowsPairingIngress.UsesExactIPv4Route), tailUpdate: tailUpdate)
+                WindowsPairingIngress.UsesExactIPv4Route), tailUpdate: tailUpdate, diagnostics: diagnostics)
             .ConfigureAwait(false);
     }, ct);
 
