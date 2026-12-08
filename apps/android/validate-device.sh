@@ -55,7 +55,15 @@ fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 25
+run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 28
+sdk=$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')
+if [[ ! "$sdk" =~ ^[0-9]+$ ]]; then
+ printf 'Invalid Android API level: %s\n' "$sdk" >&2
+ exit 1
+fi
+if [[ "$sdk" -ge 34 ]]; then
+  run_test service-scoped-mdns com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.ScopedLanMdnsDeviceTest 1
+fi
 run_test denied-caller com.everyonesoftware.clover.denied com.everyonesoftware.clover.denied.DeniedCallerTest 1
 adb -s "$serial" shell am force-stop com.everyonesoftware.clover.browser
 run_test cold-seed com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase seed

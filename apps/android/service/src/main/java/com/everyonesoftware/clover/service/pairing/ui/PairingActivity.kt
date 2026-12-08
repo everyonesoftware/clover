@@ -51,9 +51,11 @@ import com.everyonesoftware.clover.service.pairing.PairingPeer
 import com.everyonesoftware.clover.service.pairing.PairingPortError
 import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
-import com.everyonesoftware.clover.service.pairing.LocalPairingAddresses
+import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
+import com.everyonesoftware.clover.service.pairing.ManualLanRequest
+import com.everyonesoftware.clover.service.pairing.ManualLanStatus
+import com.everyonesoftware.clover.service.pairing.NearbyLanRequest
 import com.everyonesoftware.clover.service.pairing.PeerCandidate
-import com.everyonesoftware.clover.service.pairing.PeerLanSession
 import com.everyonesoftware.clover.service.pairing.PeerQr
 import com.everyonesoftware.clover.service.pairing.SavedConnection
 import com.everyonesoftware.clover.service.pairing.TrustedConnection
@@ -61,6 +63,7 @@ import com.everyonesoftware.clover.service.pairing.emptyNetwork
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.io.IOException
+import java.net.SocketTimeoutException
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -77,6 +80,7 @@ class PairingActivity : ComponentActivity() {
     private var generation = 0
     private var scanner: PairingQrScanner? = null
     private var nearbyAttempt: NearbyAttempt? = null
+    private var addDeviceView: AddDeviceView? = null
     private var resumed = false
     private var connectionAttempt: PairingCancellation? = null
     private var resumeNotice: Int? = null
@@ -143,6 +147,7 @@ class PairingActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        addDeviceView?.close()
         stopScanner()
         nearbyAttempt?.let { stopNearby(render = false) }
         connectionAttempt?.cancel()
@@ -219,76 +224,58 @@ class PairingActivity : ComponentActivity() {
 
     private fun addNearby() {
         if (page != Page.DEVICES || nearbyAttempt != null || !resumed) return
-        layout(Page.NEARBY, R.string.pairing_add_device)
+        layout(Page.NEARBY, R.string.pairing_add_device_title, addDevice = true)
         val session = NearbyAttempt()
         nearbyAttempt = session
         val request = generation
         fun current() = resumed && !isFinishing && !isDestroyed && page == Page.NEARBY &&
             request == generation && nearbyAttempt === session && !session.stopping
 
-        section(R.string.pairing_local_details)
-        val lanAddress = status(R.string.pairing_reading_addresses)
-        val tailscaleAddress = status(R.string.pairing_no_tailscale).apply { visibility = View.GONE }
-        val port = text(getString(R.string.pairing_tcp_port, PeerLanSession.PORT)).apply { visibility = View.GONE }
-        section(R.string.pairing_nearby_devices)
-        val progress = status(R.string.pairing_searching)
-        val candidates = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        content.addView(candidates, LinearLayout.LayoutParams(-1, -2))
         var shown = emptyList<PeerCandidate>()
-        val qrActions = listOf(
-            deviceAction(R.string.pairing_show_qr, R.drawable.ic_pairing_scan) { switchNearby(scan = false) },
-            deviceAction(R.string.pairing_scan, R.drawable.ic_pairing_scan) { switchNearby(scan = true) },
-        )
-        button(R.string.pairing_cancel) { if (nearbyAttempt == null) devices() else stopNearby() }
-
-        fun lockChoices(message: Int) {
-            session.interacting = true
-            qrActions.forEach { it.isEnabled = false }
-            for (index in 0 until candidates.childCount) candidates.getChildAt(index).isEnabled = false
-            progress.setText(message)
-        }
+        val view = AddDeviceView(this, content,
+            back = { if (nearbyAttempt == null) devices() else stopNearby() },
+            showQr = { switchNearby(scan = false) }, scanQr = { switchNearby(scan = true) },
+            findManual = { target ->
+                val manual = ManualLanRequest(target) { result ->
+                    runOnUiThread { if (current() && !session.interacting) addDeviceView?.manualUpdate(result) }
+                }
+                if (!current() || session.interacting || !session.manual.compareAndSet(null, manual)) {
+                    addDeviceView?.manualUpdate(ManualLanStatus.UNAVAILABLE)
+                }
+            }) { peer ->
+            val selection = NearbyLanRequest(peer) {
+                runOnUiThread {
+                    if (current() && !session.confirming.get()) {
+                        session.interacting = false
+                        addDeviceView?.selectionUnavailable(shown)
+                    }
+                }
+            }
+            if (current() && !session.interacting && peer in shown && session.selected.compareAndSet(null, selection)) {
+                session.interacting = true
+                addDeviceView?.lock(R.string.pairing_request_sent)
+            }
+        }.also { addDeviceView = it }
 
         io.execute {
             val message = try {
                 session.cancellation.check()
-                val local = try { backend.localAddresses() }
-                    catch (_: Exception) { LocalPairingAddresses(emptyList(), null) }
-                runOnUiThread {
-                    if (!current()) return@runOnUiThread
-                    lanAddress.text = if (local.lan.isEmpty()) getString(R.string.pairing_no_lan_address)
-                        else getString(R.string.pairing_lan_addresses, local.lan.joinToString(", "))
-                    tailscaleAddress.text = if (local.tailscale == null) getString(R.string.pairing_no_tailscale)
-                        else getString(R.string.pairing_tailscale_address, local.tailscale)
-                    tailscaleAddress.visibility = View.VISIBLE
-                }
-                backend.addPeers({ bindings, discovered ->
+                backend.addPeers({ readings, discovered ->
                     val peers = discovered.distinctBy { it.fingerprint }
                     runOnUiThread {
                         if (!current()) return@runOnUiThread
-                        port.visibility = if (bindings.isEmpty()) View.GONE else View.VISIBLE
-                        if (session.interacting) return@runOnUiThread
-                        val searching = getString(if (peers.isEmpty()) R.string.pairing_searching else R.string.pairing_tap_peer)
-                        if (progress.text != searching) progress.text = searching
-                        if (shown == peers) return@runOnUiThread
                         shown = peers
-                        candidates.removeAllViews()
-                        for (peer in peers) {
-                            val title = getString(R.string.pairing_candidate, peer.name, peer.address.hostAddress.orEmpty())
-                            deviceAction(title, R.drawable.ic_pairing_lan, container = candidates) {
-                                if (current() && !session.interacting && peer in shown && session.selected.compareAndSet(null, peer)) {
-                                    lockChoices(R.string.pairing_request_sent)
-                                }
-                            }
-                        }
+                        view.update(readings, peers)
                     }
-                }, { session.selected.getAndSet(null) }, confirm@{ challenge ->
+                }, { session.selected.getAndSet(null) }, { session.manual.getAndSet(null) }, confirm@{ challenge ->
                     // Approval is for exactly one authenticated challenge, never a later request.
                     if (!session.confirming.compareAndSet(false, true)) return@confirm false
                     runOnUiThread {
                         if (!current() || session.decision.isDone) {
                             session.decision.complete(false)
                         } else {
-                            lockChoices(R.string.pairing_waiting)
+                            session.interacting = true
+                            view.lock(R.string.pairing_waiting)
                             confirmNearby(session, challenge)
                         }
                     }
@@ -307,6 +294,8 @@ class PairingActivity : ComponentActivity() {
                 R.string.pairing_declined
             } catch (_: CancellationException) {
                 if (session.cancellation.confirmedEnrollment) R.string.pairing_success else R.string.pairing_cancelled
+            } catch (_: SocketTimeoutException) {
+                if (session.cancellation.confirmedEnrollment) R.string.pairing_success else R.string.pairing_lan_expired
             } catch (_: Exception) {
                 if (session.cancellation.confirmedEnrollment) R.string.pairing_success else R.string.pairing_nearby_failed
             }
@@ -318,11 +307,9 @@ class PairingActivity : ComponentActivity() {
                 when {
                     !resumed -> resumeNotice = message
                     session.nextQr != null && message in quietNearbyResults -> session.nextQr?.invoke()
-                    message == R.string.pairing_nearby_failed && !session.interacting && request == generation -> {
-                        port.visibility = View.GONE
-                        candidates.removeAllViews()
-                        progress.setText(message)
-                    }
+                    message in lanEndedResults && !session.interacting && request == generation -> view.finish(
+                        if (message == R.string.pairing_nearby_failed) R.string.pairing_lan_start_failed else message)
+                    message == R.string.pairing_lan_expired -> devices(R.string.pairing_nearby_failed)
                     else -> devices(message)
                 }
             }
@@ -446,6 +433,7 @@ class PairingActivity : ComponentActivity() {
         if (session.stopping) return
         session.stopping = true
         session.selected.set(null)
+        session.manual.set(null)
         session.cancellation.cancel()
         session.decision.complete(false)
         session.dismissDialog()
@@ -455,11 +443,6 @@ class PairingActivity : ComponentActivity() {
             content.removeAllViews()
             layout(Page.NEARBY, R.string.pairing_finishing)
         }
-    }
-
-    private fun section(res: Int) = text(getString(res), size = 16f).apply {
-        setTypeface(null, Typeface.BOLD)
-        ViewCompat.setAccessibilityHeading(this, true)
     }
 
 
@@ -801,7 +784,9 @@ class PairingActivity : ComponentActivity() {
         scanner = null
     }
 
-    private fun layout(next: Page, title: Int) {
+    private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
+        addDeviceView?.close()
+        addDeviceView = null
         stopScanner()
         page = next
         visibleNotice = null
@@ -834,10 +819,10 @@ class PairingActivity : ComponentActivity() {
             bar.addView(label(getString(R.string.pairing_app_name), 16f, bold = true),
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(9) })
             iconAction(bar, R.drawable.ic_pairing_settings, getString(R.string.pairing_settings)) { settings() }
-        } else {
+        } else if (!addDevice) {
             text(getString(R.string.pairing_app_name), size = 18f).setTypeface(null, Typeface.BOLD)
         }
-        if (next != Page.DEVICES) {
+        if (next != Page.DEVICES && !addDevice) {
             text(getString(title), size = 27f).apply { ViewCompat.setAccessibilityHeading(this, true) }
         }
         ViewCompat.setAccessibilityPaneTitle(content, getString(title))
@@ -1014,7 +999,8 @@ class PairingActivity : ComponentActivity() {
         val cancellation = PairingCancellation()
         val decision = CompletableFuture<Boolean>()
         val confirming = AtomicBoolean()
-        val selected = AtomicReference<PeerCandidate?>()
+        val selected = AtomicReference<NearbyLanRequest?>()
+        val manual = AtomicReference<ManualLanRequest?>()
         var dialog: AlertDialog? = null
         var interacting = false
         var approved = false
@@ -1030,13 +1016,14 @@ class PairingActivity : ComponentActivity() {
     internal companion object {
         private const val UNCERTAIN = "pairingUnconfirmed"
         private val io = Executors.newSingleThreadExecutor()
-        private val quietNearbyResults = setOf(R.string.pairing_cancelled, R.string.pairing_nearby_failed)
+        private val lanEndedResults = setOf(R.string.pairing_nearby_failed, R.string.pairing_lan_expired)
+        private val quietNearbyResults = lanEndedResults + R.string.pairing_cancelled
         internal val productionBackend: (Context) -> PairingBackend = { context ->
             val pairing = AndroidPairing(context)
             PairingBackend(pairing::list, pairing::routes, pairing::addConnection,
                 pairing::removeConnection, pairing::checkConnection, pairing::removePairing,
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
-                listDevices = pairing::listDevices, localAddresses = pairing::localPairingAddresses,
+                listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr)
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
@@ -1045,8 +1032,8 @@ class PairingActivity : ComponentActivity() {
 }
 
 private typealias ReopenListener = (PairingPeer, PairingMode, String, Int, PairingCancellation, (SavedConnection) -> Unit) -> AutomaticRouteSetup.Exchange?
-private typealias AddPeers = ((List<String>, List<PeerCandidate>) -> Unit, () -> PeerCandidate?,
-    (PairingChallenge) -> Boolean, PairingCancellation) -> Unit
+private typealias AddPeers = ((LanDiscoverySnapshot, List<PeerCandidate>) -> Unit, () -> NearbyLanRequest?,
+    () -> ManualLanRequest?, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit
 
 internal class PairingBackend(
     list: () -> List<PairingPeer>,
@@ -1057,9 +1044,9 @@ internal class PairingBackend(
     val unpair: ((PairingPeer) -> Unit)? = null,
     val reopen: ReopenListener? = null,
     val refresh: ((PairingPeer, PairingTarget, PairingCancellation) -> AutomaticRouteSetup.Exchange)? = null,
-    val addPeers: AddPeers = { _, _, _, cancellation -> cancellation.await(CompletableFuture<Unit>()) },
+    val addPeers: AddPeers = { _, _, _, _, cancellation -> cancellation.await(CompletableFuture<Unit>()) },
     val listDevices: () -> PairingDevices = { PairingDevices(list()) },
-    val localAddresses: () -> LocalPairingAddresses = { LocalPairingAddresses(emptyList(), null) },
+
     val showPeerQr: ((String?) -> Unit, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
     val scanPeerQr: (PeerQr, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
 )

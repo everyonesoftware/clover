@@ -7,6 +7,28 @@ using Clover.Service.Pairing;
 
 using var hostIdentity = CreateIdentity();
 using var joinIdentity = CreateIdentity();
+if (args is ["--simultaneous-transports"])
+{
+    await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
+    return;
+}
+if (args is ["--retire-inbound-tunnel"])
+{
+    await PeerSessionTransportTests.RetireInboundAsync(hostIdentity, joinIdentity);
+    return;
+}
+if (args is ["--failed-collision-winner", var disposition])
+{
+    using var freshIdentity = CreateIdentity();
+    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: disposition == "retire");
+    return;
+}
+if (args is ["--terminal-admission", "save" or "decline"])
+{
+    using var freshIdentity = CreateIdentity();
+    await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: args[1] == "save");
+    return;
+}
 var network = Guid.NewGuid();
 await ReciprocalTrust();
 Console.WriteLine("PASS reciprocal trust after matching codes and both approvals");
@@ -27,12 +49,50 @@ await AddDeviceSession(false);
 await AddDeviceSession(true);
 await AddDeviceSession(false, cancelRoutes: true);
 Console.WriteLine("PASS Add Device sessions reach role-free Done for one or simultaneous clicks; post-save cancellation preserves trust");
+await AddDeviceSession(false, manual: true);
+Console.WriteLine("PASS exact-target custom UDP discovery feeds explicitly selected pinned TLS enrollment on a separate TCP port");
+await AddDeviceSession(false, manual: true, loseManualBinding: true);
+Console.WriteLine("PASS a retired manual discovery binding does not connect, prompt or save trust");
+await RetiredTailSelection();
+Console.WriteLine("PASS a retired Tailscale candidate cannot fall back to LAN or open approval");
+await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
+await PeerSessionTransportTests.RetireInboundAsync(hostIdentity, joinIdentity);
 await ProtocolFailures.RunAsync(hostIdentity, joinIdentity, network, Connect);
+using (var freshIdentity = CreateIdentity())
+{
+    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: true);
+    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: false);
+    await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: true);
+    await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: false);
+}
 await QrPairingTests.RunAsync(hostIdentity, joinIdentity, network, Connect);
 await PeerQrTests.RunAsync(hostIdentity, joinIdentity, Connect);
 await AutomaticRouteTests.RunAsync(hostIdentity, joinIdentity, Connect);
 await TrustedConnectionTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
 await TrustedRouteTests.RunAsync(hostIdentity, joinIdentity);
+
+async Task RetiredTailSelection()
+{
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+    var tail = new PairingEndpoint(PairingMode.Tailscale, "fixture", "Fixture", new(IPAddress.Parse("100.82.3.4"), 32, 1));
+    var lan = new PairingEndpoint(PairingMode.Lan, "fixture-lan", "LAN", new(IPAddress.Loopback, 8, 0));
+    var candidate = new PeerCandidate("Offered PC", Fingerprint(joinIdentity), IPAddress.Parse("100.90.3.4"), DiscoveryBinding: tail,
+        Methods: PeerDiscoveryMethod.Tailscale);
+    int port;
+    using (var reserve = PairingDiscovery.ListenManual(lan, 0)) port = ((IPEndPoint)reserve.LocalEndpoint).Port;
+    var search = new PairingTailscaleSearch(() => [], _ => [], (_, _) => throw new Exception("Missing adapter must not run CLI"),
+        (_, _) => throw new Exception("A retired binding must not inspect or probe a route"));
+    try
+    {
+        await PeerPairingSession.RunAsync(hostIdentity, "Fixture", new HashSet<string>(), [lan], _ => [lan], (_, _) => { },
+            _ => Task.FromResult(candidate), (_, _) => throw new Exception("Retired binding must not prompt"),
+            (_, _) => throw new Exception("Retired binding must not save"), stop.Token, port: port,
+            advertise: (_, _, _, _, ct) => Task.Delay(Timeout.Infinite, ct), scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]),
+            tailSearch: search);
+        throw new Exception("Retired binding did not reject selection");
+    }
+    catch (PairingEndpointException error) when (error.Message.Contains("Tailscale path", StringComparison.Ordinal)) { }
+}
 
 async Task ReciprocalTrust()
 {
@@ -260,7 +320,7 @@ async Task SelectedIdentityMismatch()
     }
 }
 
-async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
+async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false, bool manual = false, bool loseManualBinding = false)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
     using var cancel = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
@@ -276,6 +336,15 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
     }
     var foundA = new TaskCompletionSource<PeerCandidate>(TaskCreationOptions.RunContinuationsAsynchronously);
     var foundB = new TaskCompletionSource<PeerCandidate>(TaskCreationOptions.RunContinuationsAsynchronously);
+    var ready = new TaskCompletionSource<ManualPeerProbe>(TaskCreationOptions.RunContinuationsAsynchronously);
+    using var udp = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    int udpPort = 0;
+    if (manual)
+    {
+        udp.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
+        udp.Bind(new IPEndPoint(IPAddress.Any, 0));
+        udpPort = ((IPEndPoint)udp.LocalEndPoint!).Port;
+    }
     var start = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var promptA = new TaskCompletionSource<PairingChallenge>(TaskCreationOptions.RunContinuationsAsynchronously);
     var promptB = new TaskCompletionSource<PairingChallenge>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -283,13 +352,14 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
     PairingPeer? savedA = null, savedB = null;
     int completedRoutes = 0;
     int routesStarted = 0;
+    bool bindingLost = false;
     var routeGate = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
     var root = Path.Combine(Path.GetTempPath(), "clover-peer-session-" + Guid.NewGuid().ToString("N"));
     Task Run(PairingEndpoint local, PairingEndpoint remote, X509Certificate2 localIdentity, X509Certificate2 remoteIdentity,
         TaskCompletionSource<PeerCandidate> found, TaskCompletionSource<PairingChallenge> prompt, bool click, Action<PairingPeer> save)
     {
         var state = new PairingState(Path.Combine(root, local.AdapterId), _ => new X509Certificate2(localIdentity));
-        return PeerPairingSession.RunAsync(localIdentity, local.Name, new HashSet<string>(), [local], _ => [local],
+        return PeerPairingSession.RunAsync(localIdentity, local.Name, new HashSet<string>(), [local], _ => bindingLost && local == a ? [] : [local],
             (addresses, candidates) =>
             {
                 Check(addresses.SequenceEqual([local.Scope.Address]), "Only the bound pairing address should be shown");
@@ -301,8 +371,10 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
                 return await found.Task.WaitAsync(ct);
             }, (challenge, ct) => { prompt.SetResult(challenge); return approve.Task.WaitAsync(ct); },
             (peer, ct) => { save(peer); return state.SavePeerEnrollment(peer, localIdentity, ct); }, cancel.Token, port,
-            advertise: (_, _, _, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct),
-            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([new(remote.Name, remote.Scope.Address, Fingerprint(remoteIdentity))]),
+            advertise: (name, scopes, pin, _, ct) => manual && local == b
+                ? PairingDiscovery.AdvertiseAsync(name, scopes, udp, ct, pin) : Task.Delay(Timeout.InfiniteTimeSpan, ct),
+            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>(manual ? Array.Empty<NearbyDevice>() :
+                [new(remote.Name, remote.Scope.Address, Fingerprint(remoteIdentity))]),
             setupRoutes: async (socket, endpoint, stream, receiver, peer, generation, requireScope, ct) =>
             {
                 Check(endpoint == local && peer.Fingerprint == Fingerprint(remoteIdentity) &&
@@ -316,13 +388,35 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false)
                     endpoint, stream, receiver, localIdentity, peer,
                     generation, state, _ => [], _ => [local], requireScope, ct, tailRoute: null,
                     report: outcome => { if (outcome.Completed) Interlocked.Increment(ref completedRoutes); });
-            });
+            }, manualReady: local == a ? probe => ready.SetResult(probe) : null);
     }
 
     var runA = Run(a, b, hostIdentity, joinIdentity, foundA, promptA, true, peer => savedA = peer);
     var runB = Run(b, a, joinIdentity, hostIdentity, foundB, promptB, bothClick, peer => savedB = peer);
-    await Task.WhenAll(foundA.Task, foundB.Task).WaitAsync(deadline.Token);
+    if (manual)
+    {
+        var probe = await ready.Task.WaitAsync(deadline.Token);
+        var candidate = await probe(b.Scope.Address, udpPort, deadline.Token);
+        Check(candidate == new PeerCandidate(b.Name, Fingerprint(joinIdentity), b.Scope.Address, a, Methods: PeerDiscoveryMethod.Manual),
+            "The real unicast reply must carry the selected address, exact binding and peer fingerprint.");
+        Check(!promptA.Task.IsCompleted && !promptB.Task.IsCompleted && savedA is null && savedB is null,
+            "Discovery must not start TCP enrollment or save any trust without a selection.");
+        bindingLost = loseManualBinding;
+        foundA.SetResult(candidate!);
+    }
+    else await Task.WhenAll(foundA.Task, foundB.Task).WaitAsync(deadline.Token);
     start.SetResult();
+    if (loseManualBinding)
+    {
+        try { await runA.WaitAsync(deadline.Token); throw new Exception("A retired manual binding was accepted."); }
+        catch (PairingEndpointException) { }
+        await cancel.CancelAsync();
+        try { await runB; throw new Exception("The peer listener did not cancel."); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested) { }
+        Check(!promptA.Task.IsCompleted && !promptB.Task.IsCompleted && savedA is null && savedB is null && !Directory.Exists(root),
+            "A retired binding must not continue with another scope or save trust.");
+        return;
+    }
     var running = Task.WhenAll(runA, runB);
     var prompts = Task.WhenAll(promptA.Task, promptB.Task);
     if (await Task.WhenAny(running, prompts).WaitAsync(deadline.Token) == running) await running;

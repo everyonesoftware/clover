@@ -27,6 +27,12 @@ internal static class DevicesXamlContract
             RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
         if (names.ContainsKey("DevicesCommands"))
             throw new Exception("The retired Devices footer must not reserve a row for pairing commands.");
+        RequireType("WorkflowBack", "ContentControl");
+        var back = root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "WorkflowBack");
+        var title = root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "WorkflowTitle");
+        if (back.Parent != title.Parent || (string?)title.Attribute("Grid.Column") != "1" ||
+            back.Attribute("Grid.Column") is not null || names.ContainsKey("AddPeerColumns"))
+            throw new Exception("Back belongs to the left of the title; the old two-column discovery layout must not remain.");
         foreach (var name in new[] { "DeviceStatus", "DetailActions", "Details", "DetailCommands", "WorkflowBody", "WorkflowCommands" })
             RequireType(name, "StackPanel");
         if (!view.Contains("new MenuFlyout()", StringComparison.Ordinal) ||

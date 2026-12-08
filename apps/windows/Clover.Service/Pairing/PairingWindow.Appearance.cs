@@ -25,7 +25,7 @@ internal sealed partial class PairingWindow
         private BitMatrix? qr;
         private int qrPixelPitch;
 
-        internal bool HasOpenPopup => menuOpen || dialog is not null;
+        internal bool HasOpenPopup => menuOpen || addDeviceInfo is not null || dialog is not null;
         public IPairingList Peers => peers ?? throw new InvalidOperationException("The Devices view is not open.");
 
         internal Grid Attach()
@@ -115,6 +115,7 @@ internal sealed partial class PairingWindow
             Clear();
             C<TextBlock>("WorkflowTitle").Text = title;
             C<TextBlock>("WorkflowHelp").Text = help;
+            C<TextBlock>("WorkflowHelp").Visibility = help.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
             C<ScrollViewer>("SettingsSection").Visibility = Visibility.Collapsed;
             C<Grid>("DevicesSection").Visibility = Visibility.Collapsed;
             var workflow = C<ScrollViewer>("WorkflowSection");
@@ -125,6 +126,7 @@ internal sealed partial class PairingWindow
         public void Clear()
         {
             if (root is null) return;
+            ClearAddDevice();
             var closing = dialog;
             dialog = null;
             closing?.Hide();
@@ -133,8 +135,7 @@ internal sealed partial class PairingWindow
             peers?.ResetPeerList();
             var actions = C<StackPanel>("PairActions").Children;
             while (actions.Count > 1) actions.RemoveAt(actions.Count - 1);
-            C<Grid>("AddPeerColumns").Visibility = Visibility.Collapsed;
-            foreach (string name in new[] { "DeviceStatus", "WorkflowBody", "WorkflowCommands", "PairingDetails", "OtherDevices" })
+            foreach (string name in new[] { "DeviceStatus", "WorkflowBody", "WorkflowCommands" })
                 C<StackPanel>(name).Children.Clear();
         }
 
@@ -209,6 +210,7 @@ internal sealed partial class PairingWindow
         public async Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct)
         {
             if (ct.IsCancellationRequested || root?.XamlRoot is not { } current || dialog is not null) return false;
+            addDeviceInfo?.Hide();
             var content = new StackPanel { Spacing = 12 };
             content.Children.Add(new TextBlock { Text = challenge.PeerName, TextWrapping = TextWrapping.Wrap });
             content.Children.Add(new TextBlock { Text = challenge.Code, FontFamily = new FontFamily("Consolas"), FontSize = 38 });
@@ -251,11 +253,6 @@ internal sealed partial class PairingWindow
                 label.FontWeight = Microsoft.UI.Text.FontWeights.SemiBold;
                 AutomationProperties.SetHeadingLevel(label, AutomationHeadingLevel.Level2);
             }
-            if (style == PairingTextStyle.Code)
-            {
-                label.FontFamily = new FontFamily("Consolas");
-                label.FontSize = 38;
-            }
             if (area == PairingArea.DeviceStatus) AutomationProperties.SetLiveSetting(label, AutomationLiveSetting.Polite);
             Panel(area).Children.Add(label);
             return new ViewText(label, text);
@@ -269,6 +266,7 @@ internal sealed partial class PairingWindow
                 Style = ServiceStyle(primary ? "ServicePrimaryButton" : "ServiceSecondaryButton")
             };
             button.Click += (_, _) => action();
+            if (area == PairingArea.QrCode) DecorateQrAction(button, text);
             Panel(area).Children.Add(button);
             return new ViewControl(button);
         }
@@ -284,17 +282,16 @@ internal sealed partial class PairingWindow
             return new ViewList(list, heading);
         }
 
-        public IPairingInput Edit(string name, int limit, string placeholder)
+        public IPairingInput Edit(string name, int limit, string placeholder, PairingArea area)
         {
             var edit = new TextBox { Header = name, PlaceholderText = placeholder, MaxLength = limit };
-            C<StackPanel>("WorkflowBody").Children.Add(edit);
+            Panel(area).Children.Add(edit);
             return new ViewInput(edit);
         }
 
         private StackPanel Panel(PairingArea area)
         {
-            if (area is PairingArea.PairingDetails or PairingArea.OtherDevices)
-                C<Grid>("AddPeerColumns").Visibility = Visibility.Visible;
+            if (addDeviceActions.TryGetValue(area, out var actions)) return actions;
             return C<StackPanel>(area switch
             {
                 PairingArea.Body => "WorkflowBody",
@@ -302,8 +299,6 @@ internal sealed partial class PairingWindow
                 PairingArea.Detail => "Details",
                 PairingArea.DetailCommands => "DetailCommands",
                 PairingArea.DeviceStatus => "DeviceStatus",
-                PairingArea.PairingDetails => "PairingDetails",
-                PairingArea.OtherDevices => "OtherDevices",
                 _ => throw new ArgumentOutOfRangeException(nameof(area))
             });
         }

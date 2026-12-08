@@ -67,6 +67,28 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
         }.singleOrNull()
     } catch (_: Exception) { null }
 
+    /** One Android inventory read for a batch of discovered addresses, not one per row. */
+    @Suppress("DEPRECATION")
+    @RequiresApi(29)
+    fun snapshot(): (InetAddress) -> Scope? {
+        val inventory: List<Triple<Network, LinkProperties, Int>>
+        val captured: (InetAddress) -> Boolean
+        try {
+            captured = vpn.lanCaptureSnapshot()
+            inventory = connectivity.allNetworks.mapNotNull { network ->
+                if (connectivity.getNetworkCapabilities(network)?.eligible() != true) return@mapNotNull null
+                val link = connectivity.getLinkProperties(network) ?: return@mapNotNull null
+                val index = link.interfaceName?.let(Os::if_nametoindex)?.takeIf { it > 0 } ?: return@mapNotNull null
+                Triple(network, link, index)
+            }
+        } catch (_: Exception) { return { null } }
+        return { remote ->
+            if (captured(remote)) null else inventory.asSequence().flatMap { (network, link, index) ->
+                candidates(network, link, remote, index).asSequence()
+            }.singleOrNull()
+        }
+    }
+
     @RequiresApi(29)
     fun <T> bind(remote: InetAddress, socket: Socket, cancellation: PairingCancellation,
         verification: ConnectionVerification, exchange: (InetAddress, () -> Unit) -> T): T {
@@ -110,9 +132,9 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
         (hasTransport(NetworkCapabilities.TRANSPORT_WIFI) || hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET))
 
     @RequiresApi(29)
-    private fun candidates(network: Network, link: LinkProperties, remote: InetAddress): List<Scope> {
+    private fun candidates(network: Network, link: LinkProperties, remote: InetAddress,
+        index: Int = link.interfaceName?.let(Os::if_nametoindex) ?: 0): List<Scope> {
         val device = link.interfaceName ?: return emptyList()
-        val index = Os.if_nametoindex(device)
         if (index <= 0) return emptyList()
         val matching = link.routes.filter { it.destination.contains(remote) }
         val longest = matching.maxOfOrNull { it.destination.prefixLength } ?: return emptyList()

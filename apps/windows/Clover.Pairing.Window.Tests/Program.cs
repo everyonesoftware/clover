@@ -51,7 +51,7 @@ Console.WriteLine("Refresh shows mixed per-transport outcomes and no routine suc
     if (view.HasText("Join a network") || view.HasText("Refresh") || !view.HasText("Add Device"))
         throw new Exception("The paired-device list must use the plus as its only pairing entry point, without Refresh.");
     view.Click("Add Device");
-    if (!view.HasText("same local network")) throw new Exception("The plus must open pairing.");
+    if (!view.HasText("Local Network") || !view.Focused("Back to devices")) throw new Exception("The plus must open pairing.");
 }
 
 DevicesXamlContract.Check();
@@ -241,7 +241,7 @@ foreach (bool host in new[] { true, false })
         Dispatch();
         if (manager.ListenerBatch is not { } opened || !opened.Endpoints.SequenceEqual([lan]) || opened.Port != 50453 ||
             !view.HasText("TCP port: 50453") ||
-            !view.HasText("Listener is open") || manager.Requested is not null)
+            !view.HasText("Listener is open") || manager.UpdatePeers is not null)
             throw new Exception("Host must open the scoped trusted listener, not enrollment");
         view.Click("Close listener");
         Dispatch();
@@ -271,7 +271,7 @@ foreach (bool host in new[] { true, false })
         Dispatch();
         Dispatch();
         if (manager.RouteRequest != (manager.Devices.Single(), ethernet) ||
-            manager.Routes.Single() != new ConnectionRoute(PairingMode.Lan, "clover-peer.example.test", 50453) || manager.Requested is not null)
+            manager.Routes.Single() != new ConnectionRoute(PairingMode.Lan, "clover-peer.example.test", 50453) || manager.UpdatePeers is not null)
             throw new Exception("Adding a route must verify the hostname on the selected adapter for the selected identity, not enroll again.");
         view.Click("Test connections");
         Dispatch();
@@ -323,7 +323,7 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
     view.Click("Open listener");
     if (manager.ListenerBatch is not { } opened || !opened.Endpoints.SequenceEqual([otherLan, tail]) || opened.Port != 50455 ||
         !view.HasText("192.168.2.100") || !view.HasText("100.123.7.2") || !view.HasText("TCP port: 50455") ||
-        view.HasText("Listeners are open") || manager.Requested is not null)
+        view.HasText("Listeners are open") || manager.UpdatePeers is not null)
         throw new Exception("Only the selected adapter per transport and the shared port should open; wait for Ready.");
     if (outcome == "bind failure") manager.ListenerReady.SetException(new System.Net.Sockets.SocketException());
     else
@@ -344,7 +344,8 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
 Console.WriteLine("PASS controller handlers select one endpoint of each mode, require both, and report bind failure, closure and expiration");
 foreach (bool host in new[] { false, true })
 {
-    var manager = new PairingManager();
+    var peer = new PairedDevice("Paired Tailnet PC", !host);
+    var manager = new PairingManager { Devices = [peer] };
     var tailscale = new PairingEndpoint(PairingMode.Tailscale, "fixture", "Tailscale", new(IPAddress.Parse("100.123.7.2"), 32, 9));
     using var queue = new BlockingCollection<Action>();
     var view = new TestPairingView();
@@ -356,101 +357,49 @@ foreach (bool host in new[] { false, true })
     }
     window.Open();
     Dispatch();
-    OpenCompatibility(view, manager, Dispatch);
-    view.Click(host ? "Add device" : "Connect to a device");
-    if (!view.HasText("Tailscale") || view.HasText("Looking for nearby devices"))
-        throw new Exception("Mode choice must offer explicit Tailscale without triggering discovery");
+    view.Select(TestPairingView.PeersName, 0);
+    Dispatch();
+    view.Click(host ? "Open trusted listener" : "Add connection");
+    if (!view.HasText("Tailscale") || manager.UpdatePeers is not null)
+        throw new Exception("Saved connection modes must offer explicit Tailscale without triggering enrollment discovery");
     view.Click("Tailscale");
     Dispatch();
     if (view.HasText("Scan again") || !view.HasText("Tailscale IPv4") || view.HasText("MagicDNS"))
         throw new Exception("Tailscale should have only manual entry and no nearby scan");
-    string start = host ? "Start offer" : "Connect";
+    string start = host ? "Open listener" : "Verify and save";
     view.EnterText("TCP port", "123456");
     view.Click(start);
-    if (manager.Requested is not null || !view.HasText("Enter a TCP port"))
-        throw new Exception("Invalid separate port must not reach the pairing manager");
+    if (manager.ListenerBatch is not null || manager.RouteRequest is not null || !view.HasText("Enter a TCP port"))
+        throw new Exception("Invalid separate port must not start a trusted operation");
     view.EnterText("TCP port", "50000");
     string? input = host ? null : "clover://100.98.1.1:51000";
     if (input is not null)
     {
         view.EnterText("Tailscale IPv4 or Clover endpoint", "host.tail.example");
         view.Click(start);
-        if (manager.Requested is not null || !view.HasText("Tailscale device IPv4"))
-            throw new Exception("Tailscale hostname must be rejected before reaching the pairing manager");
+        if (manager.RouteRequest is not null || !view.HasText("Tailscale device IPv4"))
+            throw new Exception("Tailscale hostname must be rejected before starting a trusted route check");
         view.EnterText("Tailscale IPv4 or Clover endpoint", input);
         view.Click(start);
-        if (manager.Requested is not null || !view.HasText("ports must match"))
-            throw new Exception("Conflicting ports must not reach the pairing manager");
+        if (manager.RouteRequest is not null || !view.HasText("ports must match"))
+            throw new Exception("Conflicting ports must not start a trusted route check");
         view.EnterText("TCP port", "");
     }
     view.Click(start);
-    if (manager.Requested != (tailscale, host ? 50000 : 51000, input))
-        throw new Exception("Tailscale screen did not pass the adapter and selected TCP port to the pairing manager");
-    if (host && (!view.HasText("100.123.7.2") || !view.HasText("TCP port: 50000")))
-        throw new Exception("Tailscale offer must show the actual address and port for manual entry");
-    window.Close();
-    manager.Completion.SetCanceled(manager.Token);
     Dispatch();
+    if (host)
+    {
+        if (manager.ListenerBatch is not { Port: 50000 } batch || !batch.Endpoints.SequenceEqual([tailscale]) ||
+            !view.HasText("100.123.7.2") || !view.HasText("TCP port: 50000"))
+            throw new Exception("The trusted listener must show the actual selected address and custom port");
+        view.Click("Close listener");
+        Dispatch();
+    }
+    else if (manager.RouteRequest != (peer, tailscale) ||
+        manager.Routes.Single() != new ConnectionRoute(PairingMode.Tailscale, "100.98.1.1", 51000))
+        throw new Exception("Saved route must use the selected adapter and port for the existing peer");
 }
-foreach (bool close in new[] { false, true })
-{
-    var first = IPAddress.Parse("192.168.1.40");
-    var second = IPAddress.Parse("192.168.2.40");
-    var manager = new PairingManager();
-    using var queue = new BlockingCollection<Action>();
-    var view = new TestPairingView();
-    using var window = new PairingWindowController(manager, view, queue.Add, () => true,
-        localAddresses: () => [first, second]);
-    void Dispatch()
-    {
-        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing QR callback");
-        next();
-    }
-    window.Open();
-    Dispatch();
-    OpenCompatibility(view, manager, Dispatch);
-    view.Click("Add Android phone");
-    if (!view.Disabled("Show pairing QR")) throw new Exception("QR is unavailable until the address list loads.");
-    Dispatch();
-    view.Select("Local IPv4 addresses", 1);
-    view.Click("Show pairing QR");
-    if (!Equals(manager.QrAddress, second) || manager.Requested is not null)
-        throw new Exception("QR enrollment must not start manual pairing or use the wrong address.");
-    var modules = new ZXing.Common.BitMatrix(21);
-    manager.DisplayQr!(modules);
-    Dispatch();
-    if (!ReferenceEquals(view.Qr, modules) || view.HasText("Preparing a one-time pairing code"))
-        throw new Exception("The QR must replace its preparing notice.");
-    if (close)
-    {
-        window.Close();
-        window.Open();
-        Dispatch();
-        manager.DisplayQr(modules);
-        Dispatch();
-        if (view.Qr is not null || !manager.Token.IsCancellationRequested || view.HasText("Add Device"))
-            throw new Exception("Reopen must not resurrect a retired QR or start a new attempt early.");
-        manager.Completion.SetCanceled(manager.Token);
-    }
-    else
-    {
-        manager.DisplayQr(null);
-        Dispatch();
-        if (view.Qr is not null || !view.HasText("A device connected"))
-            throw new Exception("The offer must disappear after a phone connects.");
-        var decision = manager.ConfirmQr!(new("Test phone", "123456"), manager.Token);
-        Dispatch();
-        if (!view.HasText("123456") || !view.Focused("Cancel") || decision.IsCompleted)
-            throw new Exception("The challenge must require a deliberate decision, with Cancel initially focused.");
-        view.Click("Approve device");
-        if (!decision.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult())
-            throw new Exception("Explicit approval did not reach the QR host operation.");
-        manager.Completion.SetResult();
-    }
-    Dispatch();
-    Dispatch();
-}
-Console.WriteLine("Android QR adapter selection, offer lifecycle and explicit approval passed.");
+Console.WriteLine("Trusted Tailscale adapter selection and endpoint validation passed without starting enrollment.");
 var failures = new List<string>();
 foreach (string path in new[] { "Cancel", "close before completion", "close and reopen before completion" })
 {
@@ -471,20 +420,17 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
 
     Show();
     Dispatch(); // Initial device list.
-    OpenCompatibility(view, manager, Dispatch);
-    view.Click("Add device");
-    view.Click("Nearby LAN");
-    Dispatch(); // Local addresses.
+    StartPeerDiscovery(view, manager);
     switch (path)
     {
-        case "Cancel": view.Click("Cancel"); break;
+        case "Cancel": view.Click("Back to devices"); break;
         case "close before completion": window.Close(); break;
         default:
             window.Close();
             Show();
             break;
     }
-    Check(manager.Token.IsCancellationRequested, "the window should request cancellation");
+    Check(manager.PeerToken.IsCancellationRequested, "the window should request cancellation");
     if (view.IsOpen)
     {
         Dispatch(); // Device list while the old pairing attempt is still pending.
@@ -492,7 +438,7 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
             "new pairing must be blocked until the previous attempt completes");
     }
 
-    manager.Completion.SetException(new PairingUncertainException("Test fixture: remote save may have happened", new IOException()));
+    manager.PeerCompletion.SetException(new PairingUncertainException("Test fixture: remote save may have happened", new IOException()));
     Dispatch(); // Pairing completion, deliberately after cancellation/navigation.
     if (!view.IsOpen) Show();
     Dispatch(); // Post-completion device list.
@@ -524,13 +470,10 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
     }
     window.Open();
     Dispatch();
-    OpenCompatibility(view, manager, Dispatch);
-    view.Click("Add device");
-    view.Click("Nearby LAN");
+    StartPeerDiscovery(view, manager);
+    view.Click("Back to devices");
     Dispatch();
-    view.Click("Cancel");
-    Dispatch();
-    manager.Completion.SetCanceled(manager.Token);
+    manager.PeerCompletion.SetCanceled(manager.PeerToken);
     Dispatch();
     Dispatch();
     if (view.HasText(Warning) || view.HasText("Pairing stopped.") || view.HasText("Pairing cancelled.") || !view.HasText("Add Device"))
@@ -538,18 +481,10 @@ foreach (string path in new[] { "Cancel", "close before completion", "close and 
 }
 
 if (failures.Count > 0) throw new Exception(string.Join(Environment.NewLine, failures));
-Console.WriteLine("Pairing window explicit Tailscale host/join, no discovery, endpoint and port validation passed.");
 Console.WriteLine("Pairing window warning lifecycle passed.");
 
-static void OpenCompatibility(TestPairingView view, PairingManager manager, Action dispatch)
+static void StartPeerDiscovery(TestPairingView view, PairingManager manager)
 {
     view.Click("Add Device");
     manager.PeerReady.Task.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult();
-    view.Click("Compatibility options");
-    if (!manager.PeerToken.IsCancellationRequested || view.HasText("Compatibility pairing") ||
-        manager.Requested is not null || manager.QrAddress is not null)
-        throw new Exception("Compatibility must wait for the symmetric session to stop and must not start an offer automatically.");
-    manager.PeerCompletion.SetCanceled(manager.PeerToken);
-    dispatch();
-    if (!view.HasText("Compatibility pairing")) throw new Exception("Explicit compatibility choice did not open.");
 }

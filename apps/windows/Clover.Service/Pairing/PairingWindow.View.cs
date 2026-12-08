@@ -20,11 +20,15 @@ internal interface IPairingView
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
     IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false);
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
-    IPairingInput Edit(string name, int limit, string placeholder = "");
+    IPairingInput Edit(string name, int limit, string placeholder = "", PairingArea area = PairingArea.Body);
+    IPairingControl AddDeviceBack(Action action);
+    IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details = null);
+    void SetAddDevicePeers(PairingArea area, IReadOnlyList<PeerCandidate> peers, bool canRequest, Action<PeerCandidate> request);
+    void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork);
 }
 
-internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, PairingDetails, OtherDevices }
-internal enum PairingTextStyle { Normal, Heading, Code }
+internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, LocalNetwork, Tailscale, QrCode, Manual }
+internal enum PairingTextStyle { Normal, Heading }
 internal interface IPairingControl
 {
     bool Enabled { get; set; }

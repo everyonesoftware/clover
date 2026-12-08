@@ -11,7 +11,7 @@ internal sealed record PairingEndpoint(PairingMode Mode, string AdapterId, strin
 internal class PairingEndpointException(string message) : ArgumentException(message);
 internal sealed class NoScopedPairingRouteException(string message) : PairingEndpointException(message);
 
-internal static class PairingNetwork
+internal static partial class PairingNetwork
 {
     private static bool IsTailscale(PairingAdapter adapter)
     {
@@ -41,8 +41,15 @@ internal static class PairingNetwork
         return mode == PairingMode.Tailscale && result.Length != 1 ? [] : result;
     }
 
-    internal static bool IsTailscaleDevice(IPAddress address) => address.GetAddressBytes() is
-        [100, >= 64 and <= 127, _, _] and not ([100, 100, 0 or 100, _] or [100, 115, 92 or 93, _] or [100, 101, 102, 103]);
+    internal static bool IsTailscaleDevice(IPAddress address)
+    {
+        bool eligible = address.GetAddressBytes() is
+            [100, >= 64 and <= 127, _, _] and not ([100, 100, 0 or 100, _] or [100, 115, 92 or 93, _] or [100, 101, 102, 103]);
+        AllowFixtureTailAddress(address, ref eligible);
+        return eligible;
+    }
+
+    static partial void AllowFixtureTailAddress(IPAddress address, ref bool eligible);
 
     internal static bool AllowsPeer(PairingEndpoint bound, IPAddress target, IPAddress peer,
         IReadOnlyList<PairingEndpoint> current) => bound.Scope.Address.Equals(target) &&

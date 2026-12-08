@@ -54,8 +54,13 @@ internal class PairingVpn(private val connectivity: ConnectivityManager) {
     }
 
     fun lanDestinationCaptured(peer: InetAddress): Boolean {
-        val network = activeNetwork() ?: return false
-        return connectivity.getLinkProperties(network)?.tunnels(peer) != false
+        return lanCaptureSnapshot()(peer)
+    }
+
+    fun lanCaptureSnapshot(): (InetAddress) -> Boolean {
+        val network = activeNetwork() ?: return { false }
+        val link = connectivity.getLinkProperties(network) ?: return { true }
+        return { link.tunnels(it) }
     }
 
     fun requireLink(network: Network): LinkProperties =

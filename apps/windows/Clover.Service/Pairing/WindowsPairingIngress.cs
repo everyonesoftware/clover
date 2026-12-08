@@ -33,6 +33,27 @@ internal static class WindowsPairingIngress
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetBestInterface(uint destination, out uint index);
 
+    [StructLayout(LayoutKind.Sequential, Size = 56)]
+    private struct ForwardRow
+    {
+        internal uint Destination, Mask, Policy, NextHop, Interface;
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint GetBestRoute(uint destination, uint source, out ForwardRow route);
+
+    internal static bool UsesExactIPv4Route(PairingLanScope scope, IPAddress peer)
+    {
+        if (!OperatingSystem.IsWindows() || scope.InterfaceIndex <= 0 ||
+            peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+            scope.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
+        uint target = BinaryPrimitives.ReadUInt32LittleEndian(peer.GetAddressBytes());
+        uint source = BinaryPrimitives.ReadUInt32LittleEndian(scope.Address.GetAddressBytes());
+        return GetBestRoute(target, source, out var route) == 0 && route.Destination == target &&
+            route.Mask == uint.MaxValue && route.NextHop == 0 && route.Interface == scope.InterfaceIndex &&
+            UsesBestIPv4Interface(scope.InterfaceIndex, peer);
+    }
+
     internal static bool HasTailRoute(PairingEndpoint endpoint, IPAddress peer) =>
         endpoint.Mode == PairingMode.Tailscale &&
         PairingNetwork.IsTailscaleDevice(peer) && !peer.Equals(endpoint.Scope.Address) &&

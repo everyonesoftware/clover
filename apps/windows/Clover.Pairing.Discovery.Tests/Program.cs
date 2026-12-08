@@ -9,9 +9,15 @@ using Clover.Service.Pairing;
     ("private IPv4 scope and broadcast boundaries", TestScope),
     ("bounded versioned discovery packets", TestPackets),
     ("peer discovery binds the candidate fingerprint and rejects legacy or stale replies", TestPeerPackets),
+    ("LAN rejects Tailscale-only discovery packets", TestTailnetWire),
+    ("Tailscale inventory accepts only unambiguous Windows node addresses", TailscaleTests.Status),
+    ("Tailscale search only probes eligible nodes and retires route-loss bindings", TailscaleTests.SearchScope),
     ("real UDP solicitation and source-address response", TestUdp),
     ("real peer UDP discovery returns the selected address and fingerprint", () => TestUdpCore(new string('A', 64))),
     ("UDP scan ignores foreign rounds and malformed packets and deduplicates replies", TestIgnoredReplies),
+    ("manual UDP accepts only the exact target and matching nonce, including an ephemeral reply port", TestManualUdp),
+    ("manual UDP entry rejects noncanonical literals and invalid ports", TestManualProbeInput),
+    ("mDNS only publishes a live scoped UDP reply and merges by the observed fingerprint", TestMdnsHints),
     ("manual resolution filters candidates and opens an owned TCP client", TestTcp),
     ("TCP admission requires the exact local destination subnet", TestTcpAdmission),
     ("manual IPv4 literal skips DNS", TestTcpLiteral),
@@ -28,8 +34,113 @@ foreach (var (name, run) in tests)
     await run().WaitAsync(TimeSpan.FromSeconds(8));
     Console.WriteLine($"PASS {name}");
 }
+if (OperatingSystem.IsWindows())
+{
+    await TailscaleTests.ScopedUdp().WaitAsync(TimeSpan.FromSeconds(8));
+    Console.WriteLine("PASS Windows scoped wildcard UDP reply keeps the selected address and port");
+}
+if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TEST_TAILSCALE_SELF") == "1")
+{
+    await TailscaleTests.InstalledLocalStatus().WaitAsync(TimeSpan.FromSeconds(8));
+    Console.WriteLine("PASS trusted installed Tailscale CLI and local adapter (self only, no peer probes)");
+}
+if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TEST_NATIVE_MDNS") == "1")
+{
+    await TestNativeMdns().WaitAsync(TimeSpan.FromSeconds(18));
+    Console.WriteLine("PASS Windows DNS-SD scoped registration, browse, resolve and cancellation");
+}
 
 static IPAddress Ip(string text) => IPAddress.Parse(text);
+
+static Task TestTailnetWire()
+{
+    var nonce = Guid.NewGuid();
+    var query = PairingLanProtocol.PeerQuery(nonce, tailnet: true);
+    var reply = PairingLanProtocol.PeerReply(nonce, "Clover", new string('A', 64), tailnet: true);
+    Check(!PairingLanProtocol.TryReadPeerQuery(query, out _) && !PairingLanProtocol.TryReadPeerReply(reply, nonce, out _, out _),
+        "LAN accepted a Tailscale-only discovery packet");
+    Check(PairingLanProtocol.TryReadPeerQuery(query, out var read, tailnet: true) && read == nonce &&
+        PairingLanProtocol.TryReadPeerReply(reply, nonce, out _, out _, tailnet: true) &&
+        !PairingLanProtocol.TryReadPeerReply(reply, Guid.NewGuid(), out _, out _, tailnet: true), "Tailscale packet nonce correlation failed");
+    return Task.CompletedTask;
+}
+
+static async Task TestMdnsHints()
+{
+    var binding = new PairingEndpoint(PairingMode.Lan, "fixture", "LAN", new(Ip("192.168.68.50"), 24, 3));
+    var target = Ip("192.168.68.51");
+    string pin = new('A', 64);
+    bool live = true;
+    int probes = 0;
+    IReadOnlyList<PairingEndpoint> Current(PairingEndpoint _) => live ? [binding] : [];
+    Task<IReadOnlyList<MdnsHint>> Browse(int index, CancellationToken _) => Task.FromResult<IReadOnlyList<MdnsHint>>([
+        new(index + 1, target, 48554), new(index, target, 48553), new(index, Ip("8.8.8.8"), 48554),
+        new(index, binding.Scope.Address, 48554), new(index, target, 48554), new(index, target, 48554)]);
+    Task<NearbyDevice?> Probe(PairingLanScope scope, IPAddress address, int port, TimeSpan _, CancellationToken ct)
+    {
+        Check(scope == binding.Scope && address.Equals(target) && port == 48554 && !ct.IsCancellationRequested, "probe scope widened");
+        Interlocked.Increment(ref probes);
+        return Task.FromResult<NearbyDevice?>(new("UDP device name", address, pin));
+    }
+    var mdns = await PairingLanMdns.FindAsync([binding], Current, Browse, Probe, CancellationToken.None);
+    Check(probes == 1 && mdns.Single().Name == "UDP device name" && mdns.Single().DiscoveryBinding == binding &&
+        mdns.Single().Methods == PeerDiscoveryMethod.Mdns, "mDNS must not become identity or skip the exact UDP round");
+    var udp = new PeerCandidate("Broadcast device", pin, Ip("192.168.68.52"), Methods: PeerDiscoveryMethod.Broadcast);
+    var merged = PairingLanMdns.Merge([udp], mdns).Single();
+    Check(merged == udp with { Methods = PeerDiscoveryMethod.Broadcast | PeerDiscoveryMethod.Mdns }, "merge by fingerprint and prefer the broadcast path");
+    async Task<NearbyDevice?> Retire(PairingLanScope scope, IPAddress address, int port, TimeSpan window, CancellationToken ct)
+    {
+        var reply = await Probe(scope, address, port, window, ct);
+        live = false;
+        return reply;
+    }
+    Check((await PairingLanMdns.FindAsync([binding], Current, Browse, Retire, CancellationToken.None)).Count == 0,
+        "scope lost before publication must invalidate the mDNS result");
+    live = true;
+    Check((await PairingLanMdns.FindAsync([binding], Current, (_, _) => throw new IOException("fixture failure"), Probe,
+        CancellationToken.None)).Count == 0, "optional provider failure must not escape to the session");
+    Check((await PairingLanMdns.FindAsync([binding], Current, Browse,
+        (_, _, _, _, _) => Task.FromResult<NearbyDevice?>(null), CancellationToken.None)).Count == 0,
+        "DNS-SD without an exact UDP reply must not create a candidate");
+    using var cancel = new CancellationTokenSource();
+    await Throws<OperationCanceledException>(() => PairingLanMdns.FindAsync([binding], Current, (index, ct) =>
+    {
+        cancel.Cancel();
+        return Browse(index, ct);
+    }, Probe, cancel.Token));
+}
+
+static async Task TestNativeMdns()
+{
+    var scope = PairingLanScope.Current().First();
+    using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+    string label = $"clover-{Guid.NewGuid():N}";
+    string name = $"{label}.{WindowsLanMdns.ServiceType}";
+    var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+    var registration = WindowsLanMdns.AdvertiseAsync(scope, label, () => true, ready.SetResult, lifetime.Token);
+    try
+    {
+        await await Task.WhenAny(ready.Task, registration).WaitAsync(lifetime.Token);
+        using var browseTime = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        var browse = WindowsLanMdns.BrowseAsync(scope.InterfaceIndex, browseTime.Token);
+        var resolved = await WindowsLanMdns.ResolveAsync(scope.InterfaceIndex, name, lifetime.Token);
+        var names = await browse;
+        Check(names.Contains(name, StringComparer.OrdinalIgnoreCase), "scoped PTR browse did not see the test registration");
+        Check(resolved == new MdnsHint(scope.InterfaceIndex, scope.Address, PairingDiscovery.UdpPort), "scoped DNS-SD must resolve the registered UDP address");
+        Check((await WindowsLanMdns.FindAsync(scope.InterfaceIndex, () => true, lifetime.Token)).Contains(resolved),
+            "the production DNS-SD pipeline must carry the live registration through browse and resolve");
+        Check((await WindowsLanMdns.FindAsync(0, () => throw new Exception("unscoped request"), lifetime.Token)).Count == 0,
+            "index zero must not start any DNS-SD request");
+        int polls = 0;
+        Check((await WindowsLanMdns.FindAsync(scope.InterfaceIndex, () => Interlocked.Increment(ref polls) == 1,
+            lifetime.Token)).Count == 0 && polls >= 2, "scope loss must cancel a pending native browse and drop cached answers");
+    }
+    finally
+    {
+        await lifetime.CancelAsync();
+        await registration.WaitAsync(TimeSpan.FromSeconds(2));
+    }
+}
 static void Check(bool condition, string message)
 {
     if (!condition) throw new Exception(message);
@@ -174,6 +285,57 @@ static async Task TestIgnoredReplies()
     var devices = await finding;
     Check(devices.Count == 1 && devices[0] == new NearbyDevice("Real PC", responder.Address),
         "a malformed or foreign reply hid the valid hint, or a duplicate escaped");
+}
+
+static async Task TestManualUdp()
+{
+    var finder = LoopbackScope("127.0.0.1");
+    var target = Ip("127.0.0.2");
+    using var destination = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    using var reply = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    using var impostor = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+    destination.Bind(new IPEndPoint(target, 0));
+    reply.Bind(new IPEndPoint(target, 0));
+    impostor.Bind(new IPEndPoint(Ip("127.0.0.3"), 0));
+    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+    using var receive = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+    int port = ((IPEndPoint)destination.LocalEndPoint!).Port;
+    var finding = PairingDiscovery.ProbePeerAsync(finder, target, port, TimeSpan.FromSeconds(2), stop.Token);
+    var request = new byte[PairingLanProtocol.PeerPacketSize];
+    SocketReceiveFromResult query;
+    try { query = await destination.ReceiveFromAsync(request, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), receive.Token); }
+    catch (OperationCanceledException) { throw new Exception("The exact UDP destination received no peer query."); }
+    Check(((IPEndPoint)query.RemoteEndPoint).Address.Equals(finder.Address), "query used the wrong source address");
+    Check(PairingLanProtocol.TryReadPeerQuery(request.AsSpan(0, query.ReceivedBytes), out var nonce) && nonce != Guid.Empty,
+        "the exact UDP destination did not receive a peer query with a fresh nonce");
+    var wrongPin = new string('B', 64);
+    var pin = new string('A', 64);
+    var valid = PairingLanProtocol.PeerReply(nonce, "Exact device", pin);
+    await impostor.SendToAsync(PairingLanProtocol.PeerReply(nonce, "Wrong address", wrongPin), SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    await reply.SendToAsync(PairingLanProtocol.PeerReply(Guid.Empty, "Wrong nonce", wrongPin), SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    await reply.SendToAsync(PairingLanProtocol.Reply(nonce, "Legacy"), SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    byte[] oversized = [.. valid, 0];
+    await reply.SendToAsync(oversized, SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    await reply.SendToAsync(valid, SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    Check(await finding == new NearbyDevice("Exact device", target, pin), "accepted an invalid reply or lost the exact reply");
+
+    Check(await PairingDiscovery.ProbePeerAsync(finder, target, port, TimeSpan.FromMilliseconds(120), stop.Token) is null,
+        "an unanswered probe did not expire without a candidate");
+    using var cancel = new CancellationTokenSource();
+    var canceled = PairingDiscovery.ProbePeerAsync(finder, target, port, TimeSpan.FromSeconds(4), cancel.Token);
+    await cancel.CancelAsync();
+    await Throws<OperationCanceledException>(async () => await canceled);
+}
+
+static async Task TestManualProbeInput()
+{
+    var parsed = PairingDiscovery.ParsePeerProbe("192.168.1.20", "48554");
+    Check(parsed.Address.Equals(Ip("192.168.1.20")) && parsed.Port == PairingDiscovery.UdpPort,
+        "expected the canonical literal and explicit default port");
+    foreach (var address in new[] { "device.local", "192.168.1.020", "192.168.1.20 ", "::ffff:192.168.1.20", "192.168.1.20:48554", "192.168.1" })
+        await Throws<PairingEndpointException>(() => Task.FromResult(PairingDiscovery.ParsePeerProbe(address, "48554")));
+    foreach (var port in new[] { "", "0", "+48554", "04855", "65536", "48554 " })
+        await Throws<PairingEndpointException>(() => Task.FromResult(PairingDiscovery.ParsePeerProbe("192.168.1.20", port)));
 }
 
 static async Task TestTcp()

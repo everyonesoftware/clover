@@ -19,39 +19,37 @@ internal sealed class PairingManager
 {
     internal CancellationToken PeerQrToken;
     internal readonly TaskCompletionSource QrReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal Task ShowPeerQrAsync(Action<ZXing.Common.BitMatrix?> display,
+    internal Task ShowPeerQrAsync(Action<BitMatrix?> display,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct)
     {
         PeerQrToken = ct;
-        display(new ZXing.Common.BitMatrix(5));
+        display(new BitMatrix(5));
         QrReady.SetResult();
         return Task.Delay(Timeout.Infinite, ct);
     }
     internal Task ScanPeerQrAsync(string text, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
         CancellationToken ct) => Task.Delay(Timeout.Infinite, ct);
-    internal readonly TaskCompletionSource Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    internal CancellationToken Token;
     internal volatile bool FailRead;
-    internal (PairingEndpoint? Endpoint, int Port, string? Address)? Requested;
-    internal IPAddress? QrAddress;
-    internal Action<BitMatrix?>? DisplayQr;
-    internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmQr;
     internal IReadOnlyList<PairedDevice> Devices = [];
     internal readonly TaskCompletionSource PeerCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly TaskCompletionSource PeerReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>>? UpdatePeers;
+    internal Action<TailscaleSearchUpdate>? UpdateTail;
     internal Func<CancellationToken, Task<PeerCandidate>>? SelectPeer;
     internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmPeer;
+    internal ManualPeerProbe? ProbePeer;
     internal CancellationToken PeerToken;
 
     internal Task AddPeersAsync(Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update,
         Func<CancellationToken, Task<PeerCandidate>> select, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        CancellationToken ct)
+        CancellationToken ct, Action<ManualPeerProbe>? manualReady = null, Action<TailscaleSearchUpdate>? tailUpdate = null)
     {
         UpdatePeers = update;
+        UpdateTail = tailUpdate;
         SelectPeer = select;
         ConfirmPeer = confirm;
         PeerToken = ct;
+        if (ProbePeer is { } probe) manualReady?.Invoke(probe);
         PeerReady.TrySetResult();
         return PeerCompletion.Task;
     }
@@ -119,28 +117,5 @@ internal sealed class PairingManager
     {
         peerStoreUnavailable = false;
         return FailRead ? throw new IOException() : Devices;
-    }
-    internal Task HostAsync(Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct,
-        PairingEndpoint? endpoint, int port)
-    {
-        Token = ct;
-        Requested = (endpoint, port, null);
-        return Completion.Task; // Let the test inject the outcome after the window requests cancellation.
-    }
-    internal Task HostQrAsync(IPAddress address, Action<BitMatrix?> display,
-        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, CancellationToken ct)
-    {
-        QrAddress = address;
-        DisplayQr = display;
-        ConfirmQr = confirm;
-        Token = ct;
-        return Completion.Task;
-    }
-    internal Task JoinAsync(string address, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        CancellationToken ct, PairingEndpoint? endpoint, int port)
-    {
-        Token = ct;
-        Requested = (endpoint, port, address);
-        return Completion.Task;
     }
 }

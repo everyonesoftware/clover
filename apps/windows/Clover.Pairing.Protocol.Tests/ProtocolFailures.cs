@@ -306,7 +306,7 @@ internal sealed class ProtocolFailures(X509Certificate2 hostIdentity, X509Certif
         PeerPairingSession.RunAsync(hostIdentity, "Receiver", new HashSet<string>(), [endpoint], _ => [endpoint],
             (_, _) => { }, async token => { await Task.Delay(Timeout.InfiniteTimeSpan, token); throw new InvalidOperationException(); },
             confirm, (peer, _) => { save(peer); return Guid.Empty; }, ct, port,
-            advertise: (_, _, _, token) => Task.Delay(Timeout.InfiniteTimeSpan, token),
+            advertise: (_, _, _, _, token) => Task.Delay(Timeout.InfiniteTimeSpan, token),
             scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]));
 
     private static (PairingEndpoint Endpoint, int Port) SessionAddress()

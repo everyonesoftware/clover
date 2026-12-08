@@ -8,6 +8,9 @@ internal sealed class TestPairingView : IPairingView
     internal const string PeersName = "Paired devices", Adapters = "This PC’s adapter and IPv4 address";
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];
+    private readonly Dictionary<PairingArea, Func<string>> addDetails = [];
+    private readonly Dictionary<PeerCandidate, TestControl> peerRequests = [];
+    internal bool Searching { get; private set; }
     private TestControl? focused;
     private bool menuOpen;
     internal Confirmation? Pending { get; private set; }
@@ -62,11 +65,40 @@ internal sealed class TestPairingView : IPairingView
         PeerPrompt = null;
         controls.Clear();
         inputs.Clear();
+        addDetails.Clear();
+        peerRequests.Clear();
+        Searching = false;
         Qr = null;
         IsOpen = true;
     }
 
     public IPairingControl PairAction(Action action) => Button("Add Device", action);
+    public IPairingControl AddDeviceBack(Action action) => Button("Back to devices", action);
+    public IPairingText AddDeviceCard(PairingArea area, string title, string status, Func<string>? details)
+    {
+        Label(title, area);
+        if (details is not null) addDetails.Add(area, details);
+        return Label(status, area);
+    }
+    public void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork)
+    {
+        if (area == PairingArea.LocalNetwork) Searching = searching;
+    }
+    internal string Details(PairingArea area) => addDetails[area]();
+    public void SetAddDevicePeers(PairingArea area, IReadOnlyList<PeerCandidate> peers, bool canRequest, Action<PeerCandidate> request)
+    {
+        foreach (var retired in peerRequests.Keys.Except(peers).Where(peer => peerRequests[peer].Area == area).ToArray())
+        {
+            controls.Remove(peerRequests[retired]);
+            peerRequests.Remove(retired);
+        }
+        foreach (var peer in peers)
+        {
+            if (!peerRequests.TryGetValue(peer, out var control))
+                peerRequests.Add(peer, control = Add(new TestControl(this, $"Request pairing with {peer.Name}", area, () => request(peer))));
+            control.Enabled = canRequest;
+        }
+    }
     public IPairingControl DeviceActions(Action delete)
     {
         Button("Delete device", () => { menuOpen = false; delete(); }, PairingArea.DetailCommands).Visible = false;
@@ -95,15 +127,17 @@ internal sealed class TestPairingView : IPairingView
     public IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false) =>
         Add(new TestControl(this, text, area, action));
     public IPairingList List(string name, double height, PairingArea area = PairingArea.Body) => Add(new TestList(this, name, area));
-    public IPairingInput Edit(string name, int limit, string placeholder = "")
+    public IPairingInput Edit(string name, int limit, string placeholder = "", PairingArea area = PairingArea.Body)
     {
-        Label(name);
+        Label(name, area);
         return inputs[name] = new TestInput();
     }
 
     internal bool HasText(string text) => controls.Any(control => IsVisible(control) && control.Text.Contains(text, StringComparison.Ordinal));
     internal bool Disabled(string label) => !Find(label).Enabled;
     internal bool Focused(string label) => focused?.Text == label;
+    internal string[] Actions() => controls.Where(c => IsVisible(c) && c.Action is not null).Select(c => c.Text).ToArray();
+    internal string InputText(string name) => inputs[name].Text;
     internal void Click(string label)
     {
         var control = Find(label);

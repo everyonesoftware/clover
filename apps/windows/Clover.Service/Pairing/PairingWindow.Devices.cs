@@ -55,9 +55,7 @@ internal sealed partial class PairingWindowController
                 if (attempt is not null) return;
                 bool hasPeers = devices.Count > 0;
                 page.List.Enabled = hasPeers;
-                var legacyDevices = devices.Where(d => !IsCoordinatorFree(d)).ToArray();
-                var pair = view.PairAction(OnCurrentPage(() => ShowAddPeers(
-                    canHostLegacy: !legacyDevices.Any(d => d.IsCoordinator), canJoinLegacy: legacyDevices.Length == 0)));
+                var pair = view.PairAction(OnCurrentPage(() => ShowAddPeers()));
                 const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
                 page.Status.Text = peerStoreUnavailable ? (notice is null ? peerStoreNotice : $"{notice}\r\n{peerStoreNotice}")
                     : notice ?? (!hasPeers ? "No paired devices yet." : "");

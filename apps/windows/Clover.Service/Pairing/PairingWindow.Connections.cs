@@ -15,10 +15,96 @@ internal sealed partial class PairingWindowController
             ? "Open a temporary listener for already paired devices. No new device can enroll here."
             : refresh ? "Open a trusted listener on the other device on a port other than 48555 (default 48553). Choose how to reach it."
             : "Open a temporary trusted listener on the other device first. Choose the same connection type here.");
-        Button("Manual LAN", () => ShowManual(host, PairingMode.Lan, trusted: true, refresh: refresh));
-        Button("Tailscale", () => ShowManual(host, PairingMode.Tailscale, trusted: true, refresh: refresh));
+        Button("Manual LAN", () => ShowTrustedEndpoint(host, PairingMode.Lan, refresh));
+        Button("Tailscale", () => ShowTrustedEndpoint(host, PairingMode.Tailscale, refresh));
         if (host) Button("LAN and Tailscale", ShowDualListener);
         Button("Back", () => ShowConnectionDevice());
+    }
+
+    private void ShowTrustedEndpoint(bool host, PairingMode mode, bool refresh)
+    {
+        if (attempt is not null || !running() || connectionPeer is not { } target) return;
+        bool tail = mode == PairingMode.Tailscale;
+        Page((refresh ? "Refresh routes over " : host ? "Listen over " : "Add connection over ") + ModeLabel(mode), tail
+            ? "Connect both devices to Tailscale. Use the host’s Tailscale IPv4 address; Windows does not look up names in this mode."
+            : "Choose your local adapter. Both devices must be on the same subnet.");
+        var list = view.List("This PC’s adapter and IPv4 address", 88);
+        var endpoints = new List<PairingEndpoint>();
+        var address = host ? null : view.Edit(tail ? "Tailscale IPv4 or Clover endpoint" : "Host name, IPv4 or Clover endpoint", 270);
+        var port = view.Edit("TCP port", 32, PairingDiscovery.TcpPort.ToString());
+        var status = view.Label("Checking available adapters…");
+        var start = Button(refresh ? "Refresh routes" : host ? "Open listener" : "Verify and save", () =>
+        {
+            int index = list.SelectedIndex;
+            if (index < 0 || index >= endpoints.Count) return;
+            try
+            {
+                string portText = port.Text.Trim();
+                int selectedPort = portText.Length == 0 ? PairingDiscovery.TcpPort : PairingDiscovery.ParsePort(portText);
+                string? input = address?.Text.Trim();
+                if (input is not null)
+                {
+                    int actualPort = PairingDiscovery.ParseManualAddress(input, selectedPort, mode).Port;
+                    if (portText.Length != 0 && actualPort != selectedPort)
+                        throw new ArgumentException("The TCP ports must match if you enter one in both fields.");
+                    selectedPort = actualPort;
+                }
+                var endpoint = endpoints[index];
+                if (host) StartTrustedListeners(new[] { endpoint }, selectedPort);
+                else if (refresh) StartConnectionOperation("Refreshing routes with the paired device…", async (ct, _) =>
+                {
+                    var outcome = await pairing.RefreshRoutesAsync(target, endpoint, input!, selectedPort, ct).ConfigureAwait(false);
+                    if (outcome.Lan == RouteVerification.Verified && outcome.Tailscale == RouteVerification.Verified) return "";
+                    return $"LAN: {RefreshStatus(outcome.Lan)}. Tailscale: {RefreshStatus(outcome.Tailscale)}. Existing routes for other modes were kept.";
+                });
+                else StartConnectionOperation("Verifying the endpoint with the paired device…", async (ct, _) =>
+                {
+                    await pairing.AddRouteAsync(target, endpoint, input!, selectedPort, ct).ConfigureAwait(false);
+                    return "";
+                });
+            }
+            catch (ArgumentException error) { status.Text = error.Message; }
+        });
+        start.Enabled = false;
+        Button("Back", () => ShowConnectionModes(host, refresh)).Focus();
+        _ = LoadEndpointsAsync(generation, mode, list, status, start, endpoints, host);
+    }
+
+    private static string RefreshStatus(RouteVerification status) => status switch
+    {
+        RouteVerification.Verified => "verified and saved",
+        RouteVerification.AuthenticationRejected => "authentication rejected",
+        RouteVerification.Unavailable => "unavailable",
+        _ => "not offered"
+    };
+
+    private async Task LoadEndpointsAsync(int page, PairingMode mode, IPairingList list, IPairingText status, IPairingControl start,
+        List<PairingEndpoint> displayed, bool host)
+    {
+        IReadOnlyList<PairingEndpoint> endpoints;
+        try { endpoints = await Task.Run(() => (endpointInventory ?? PairingNetwork.Current)(mode)).ConfigureAwait(false); }
+        catch { endpoints = Array.Empty<PairingEndpoint>(); }
+        post(() =>
+        {
+            if (!Current(page)) return;
+            PopulateAdapterList(list, displayed, endpoints);
+            start.Enabled = displayed.Count > 0;
+            status.Text = displayed.Count == 0 ? mode == PairingMode.Tailscale
+                ? "No unique Tailscale IPv4 address. Connect Tailscale, then reopen this screen."
+                : "No eligible LAN adapter. Connect to the local network, then reopen this screen."
+                : host ? "Use the same TCP port on the other device. The default is 48553."
+                : "Enter the port in either field, or leave it blank to use 48553.";
+        });
+    }
+
+    private static void PopulateAdapterList(IPairingList list, List<PairingEndpoint> displayed, IReadOnlyList<PairingEndpoint> endpoints)
+    {
+        foreach (var endpoint in endpoints)
+        {
+            list.Add($"{endpoint.Name} · {endpoint.Scope.Address}");
+            displayed.Add(endpoint);
+        }
+        if (displayed.Count > 0) list.SelectedIndex = 0;
     }
 
     private void ShowDualListener()

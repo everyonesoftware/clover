@@ -41,11 +41,6 @@ internal class AndroidPairing(context: Context) {
     private val vpn = PairingVpn(network)
     private val automaticLan = AutomaticLanPath(network, vpn)
 
-    @TargetApi(29)
-    fun localPairingAddresses() = LocalPairingAddresses(
-        automaticLan.bindings().mapNotNull { it.local.hostAddress }, vpn.localHint()?.hostAddress,
-    )
-
     private fun currentIdentity() = DeviceIdentity.load(createIfMissing = false)
 
     fun list(): List<PairingPeer> = listDevices().peers
@@ -62,13 +57,24 @@ internal class AndroidPairing(context: Context) {
     }
 
     @TargetApi(29)
-    fun addPeers(update: (List<String>, List<PeerCandidate>) -> Unit, select: () -> PeerCandidate?,
+    fun addPeers(update: (LanDiscoverySnapshot, List<PeerCandidate>) -> Unit, select: () -> NearbyLanRequest?,
+        manual: () -> ManualLanRequest?,
         confirm: (PairingChallenge) -> Boolean, cancellation: PairingCancellation): Unit = withPairingAdmission {
         cancellation.check()
-        val state = enrollmentSnapshot()
-        cancellation.check()
-        val identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
-        PeerLanSession.run(appContext, identity, state.known, update, select, confirm, { peer ->
+        val state: EnrollmentSnapshot
+        val identity: DeviceIdentity
+        try {
+            state = enrollmentSnapshot()
+            cancellation.check()
+            identity = state.identity ?: DeviceIdentity.load(createIfMissing = true)
+        } catch (error: IOException) {
+            // These are interface hints only; no pairing or discovery sockets opened.
+            update(LanDiscoverySnapshot(
+                interfaces = runCatching { PeerLanSession.eligibleInterfaces(appContext) }.getOrDefault(emptyList()),
+                issues = setOf(LanDiscoveryIssue.PREPARE)), emptyList())
+            throw error
+        }
+        PeerLanSession.run(appContext, identity, state.known, update, select, manual, confirm, { peer ->
             cancellation.check()
             try {
                 val persisted = requireSessionIdentity(identity)
@@ -763,7 +769,7 @@ internal class AndroidPairing(context: Context) {
 
 internal fun <T> withTrustedPairingPath(legacy: () -> T, exact: (() -> T)?): T = (exact ?: legacy)()
 
-internal data class LocalPairingAddresses(val lan: List<String>, val tailscale: String?)
+
 
 internal data class PairingOutcome(val peer: PairingPeer, val automaticallySaved: List<SavedConnection>?,
     val automaticNegotiated: Boolean = false, val automaticCompleted: Boolean = false,

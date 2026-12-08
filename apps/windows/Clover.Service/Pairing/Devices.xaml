@@ -50,19 +50,18 @@
   <ScrollViewer x:Name="WorkflowSection" Visibility="Collapsed" Padding="20"
                 HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
     <StackPanel Spacing="12">
-      <TextBlock x:Name="WorkflowTitle" FontSize="26" FontWeight="SemiBold" TextWrapping="Wrap"
-                 Style="{StaticResource ServiceLabel}"
-                 AutomationProperties.HeadingLevel="Level1" />
-      <TextBlock x:Name="WorkflowHelp" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
-      <StackPanel x:Name="WorkflowBody" Spacing="8" />
-      <Grid x:Name="AddPeerColumns" ColumnSpacing="20" Visibility="Collapsed">
+      <Grid ColumnSpacing="10">
         <Grid.ColumnDefinitions>
-          <ColumnDefinition Width="*" />
+          <ColumnDefinition Width="Auto" />
           <ColumnDefinition Width="*" />
         </Grid.ColumnDefinitions>
-        <StackPanel x:Name="PairingDetails" Spacing="8" />
-        <StackPanel x:Name="OtherDevices" Grid.Column="1" Spacing="8" />
+        <ContentControl x:Name="WorkflowBack" IsTabStop="False" Visibility="Collapsed" />
+        <TextBlock x:Name="WorkflowTitle" Grid.Column="1" VerticalAlignment="Center"
+                   FontSize="30" FontWeight="SemiBold" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}"
+                   AutomationProperties.HeadingLevel="Level1" />
       </Grid>
+      <TextBlock x:Name="WorkflowHelp" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
+      <StackPanel x:Name="WorkflowBody" Spacing="8" />
       <Image x:Name="PairingQr" Visibility="Collapsed" HorizontalAlignment="Center"
              AutomationProperties.Name="One-time pairing QR code" />
       <StackPanel x:Name="WorkflowCommands" Spacing="6" />

@@ -15,20 +15,21 @@ internal static class PairingLanProtocol
 
     internal static byte[] Query(Guid nonce) => Packet(1, nonce);
 
-    internal static byte[] PeerQuery(Guid nonce) => Packet(1, nonce, version: 2);
-    internal static byte[] PeerReply(Guid nonce, string name, string fingerprint)
+    internal static byte[] PeerQuery(Guid nonce, bool tailnet = false) => Packet(1, nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static byte[] PeerReply(Guid nonce, string name, string fingerprint, bool tailnet = false)
     {
-        var packet = Packet(2, nonce, version: 2);
+        var packet = Packet(2, nonce, version: tailnet ? (byte)3 : (byte)2);
         packet[22] = (byte)StrictUtf8.GetBytes(name.AsSpan(), packet.AsSpan(NameOffset, MaxNameBytes));
         if (Convert.FromHexString(fingerprint, packet.AsSpan(PacketSize), out _, out int written) !=
             System.Buffers.OperationStatus.Done || written != 32) throw new ArgumentException("Invalid peer digest.", nameof(fingerprint));
         return packet;
     }
-    internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce) => TryReadQuery(packet, out nonce, version: 2);
-    internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint)
+    internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce, bool tailnet = false) =>
+        TryReadQuery(packet, out nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint, bool tailnet = false)
     {
         fingerprint = "";
-        if (!TryReadReply(packet, nonce, out name, version: 2) || !packet[PacketSize..].ContainsAnyExcept((byte)0)) return false;
+        if (!TryReadReply(packet, nonce, out name, version: tailnet ? (byte)3 : (byte)2) || !packet[PacketSize..].ContainsAnyExcept((byte)0)) return false;
         fingerprint = Convert.ToHexString(packet[PacketSize..]);
         return true;
     }
@@ -92,7 +93,7 @@ internal static class PairingLanProtocol
 
     private static byte[] Packet(byte kind, Guid nonce, byte version = 1)
     {
-        var bytes = new byte[version == 2 ? PeerPacketSize : PacketSize];
+        var bytes = new byte[version != 1 ? PeerPacketSize : PacketSize];
         "STPD"u8.CopyTo(bytes);
         bytes[4] = version;
         bytes[5] = kind;
@@ -101,6 +102,6 @@ internal static class PairingLanProtocol
     }
 
     private static bool HasHeader(ReadOnlySpan<byte> packet, byte kind, byte version) =>
-        packet.Length == (version == 2 ? PeerPacketSize : PacketSize) && packet[..4].SequenceEqual("STPD"u8) &&
+        packet.Length == (version != 1 ? PeerPacketSize : PacketSize) && packet[..4].SequenceEqual("STPD"u8) &&
         packet[4] == version && packet[5] == kind;
 }

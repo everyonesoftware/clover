@@ -6,6 +6,13 @@
       <SolidColorBrush x:Key="TrayText" Color="#EAF3F8" />
       <SolidColorBrush x:Key="TrayDivider" Color="#47604C" />
       <SolidColorBrush x:Key="TrayStopped" Color="#A4B7C5" />
+      <SolidColorBrush x:Key="AddDeviceSurface" Color="#282E29" />
+      <SolidColorBrush x:Key="AddDeviceLine" Color="#414B43" />
+      <SolidColorBrush x:Key="AddDeviceMuted" Color="#B9C7BE" />
+      <SolidColorBrush x:Key="AddDeviceGlyphFill" Color="#35473B" />
+      <SolidColorBrush x:Key="AddDeviceAccent" Color="#ACE0BA" />
+      <SolidColorBrush x:Key="AddDeviceTailOn" Color="#FFFFFF" />
+      <SolidColorBrush x:Key="AddDeviceTailOff" Color="#929292" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#2B372E" />
       <StaticResource x:Key="SubtleButtonForeground" ResourceKey="TrayText" />
@@ -52,6 +59,13 @@
       <SolidColorBrush x:Key="TrayText" Color="{ThemeResource SystemColorWindowTextColor}" />
       <SolidColorBrush x:Key="TrayDivider" Color="{ThemeResource SystemColorWindowTextColor}" />
       <StaticResource x:Key="TrayStopped" ResourceKey="TrayText" />
+      <StaticResource x:Key="AddDeviceSurface" ResourceKey="TrayBackground" />
+      <StaticResource x:Key="AddDeviceLine" ResourceKey="TrayDivider" />
+      <StaticResource x:Key="AddDeviceMuted" ResourceKey="TrayText" />
+      <StaticResource x:Key="AddDeviceGlyphFill" ResourceKey="TrayBackground" />
+      <StaticResource x:Key="AddDeviceAccent" ResourceKey="TrayText" />
+      <StaticResource x:Key="AddDeviceTailOn" ResourceKey="TrayText" />
+      <StaticResource x:Key="AddDeviceTailOff" ResourceKey="TrayText" />
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />
@@ -92,6 +106,42 @@
     <Setter Property="Foreground" Value="{ThemeResource TrayText}" />
   </Style>
   <Style x:Key="ServiceSecondaryButton" TargetType="Button" BasedOn="{StaticResource SubtleButtonStyle}" />
+  <Style x:Key="AddDeviceCard" TargetType="Border">
+    <Setter Property="Background" Value="{ThemeResource AddDeviceSurface}" />
+    <Setter Property="BorderBrush" Value="{ThemeResource AddDeviceLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+    <Setter Property="CornerRadius" Value="9" />
+    <Setter Property="Padding" Value="14" />
+  </Style>
+  <Style x:Key="AddDevicePeer" TargetType="Border" BasedOn="{StaticResource AddDeviceCard}">
+    <Setter Property="Background" Value="{ThemeResource TrayBackground}" />
+    <Setter Property="Padding" Value="8,4" />
+  </Style>
+  <Style x:Key="AddDeviceGlyph" TargetType="Border">
+    <Setter Property="Width" Value="40" />
+    <Setter Property="Height" Value="40" />
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="Background" Value="{ThemeResource AddDeviceGlyphFill}" />
+    <Setter Property="BorderBrush" Value="{ThemeResource AddDeviceLine}" />
+    <Setter Property="BorderThickness" Value="1" />
+  </Style>
+  <Style x:Key="AddDeviceSearchOutline" TargetType="Border">
+    <Setter Property="CornerRadius" Value="8" />
+    <Setter Property="BorderBrush" Value="{ThemeResource AddDeviceAccent}" />
+    <Setter Property="BorderThickness" Value="2" />
+  </Style>
+  <Style x:Key="AddDeviceStatus" TargetType="TextBlock">
+    <Setter Property="Foreground" Value="{ThemeResource AddDeviceMuted}" />
+    <Setter Property="FontSize" Value="13" />
+  </Style>
+  <Style x:Key="AddDeviceTailDotOn" TargetType="Ellipse">
+    <Setter Property="Width" Value="4" />
+    <Setter Property="Height" Value="4" />
+    <Setter Property="Fill" Value="{ThemeResource AddDeviceTailOn}" />
+  </Style>
+  <Style x:Key="AddDeviceTailDotOff" TargetType="Ellipse" BasedOn="{StaticResource AddDeviceTailDotOn}">
+    <Setter Property="Fill" Value="{ThemeResource AddDeviceTailOff}" />
+  </Style>
   <Style x:Key="ServicePrimaryButton" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="5" />

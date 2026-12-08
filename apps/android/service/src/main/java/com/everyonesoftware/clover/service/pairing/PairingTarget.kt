@@ -18,6 +18,13 @@ private val unixSeconds = Regex("[1-9][0-9]{0,18}")
 private val label = Regex("[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?")
 private val numericComponent = Regex("(?:[0-9]+|0[xX][0-9a-fA-F]+)")
 
+internal fun canonicalIpv4Literal(host: String): InetAddress? {
+    if (!canonicalIpv4.matches(host)) return null
+    val octets = host.split('.').map { it.toInt() }
+    if (octets.any { it > 255 }) return null
+    return InetAddress.getByAddress(octets.map { it.toByte() }.toByteArray())
+}
+
 internal class PairingOffer(val fingerprint: ByteArray, val networkId: UUID, private val expiry: Long, val secret: ByteArray) {
     fun checkExpiry(now: Long) {
         if (now >= expiry) throw IOException("The pairing invitation has expired.")
@@ -51,7 +58,7 @@ internal class PairingTarget private constructor(val host: String, val address: 
             val inline = if (':' in endpoint) parsePort(endpoint.substringAfter(':')) else null
             val separate = if (separatePort.isNotEmpty()) parsePort(separatePort) else null
             if (inline != null && separate != null && inline != separate) throw PairingPortError()
-            val ip = literal(host)
+            val ip = canonicalIpv4Literal(host)
             if (ip != null) {
                 val allowed = when (mode) {
                     PairingMode.LAN -> PairingLan.minimumPrefix(ip) <= 31
@@ -73,7 +80,7 @@ internal class PairingTarget private constructor(val host: String, val address: 
             val fields = input.split(':')
             if (fields.size != 6 || !fingerprintPattern.matches(fields[2]) || !uuidN.matches(fields[3]) ||
                 !unixSeconds.matches(fields[4]) || !fingerprintPattern.matches(fields[5])) throw invalid()
-            val ip = literal(fields[1]) ?: throw invalid()
+            val ip = canonicalIpv4Literal(fields[1]) ?: throw invalid()
             if (PairingLan.minimumPrefix(ip) > 31) throw invalid()
             val bytes = ByteBuffer.wrap(fields[3].unhex())
             val network = UUID(bytes.long, bytes.long)
@@ -93,13 +100,6 @@ internal class PairingTarget private constructor(val host: String, val address: 
             ?.toIntOrNull()?.takeIf { it in 1..65535 } ?: throw PairingPortError()
 
         private fun invalid() = IOException("Invalid pairing invitation or endpoint.")
-
-        private fun literal(host: String): InetAddress? {
-            if (!canonicalIpv4.matches(host)) return null
-            val octets = host.split('.').map { it.toInt() }
-            if (octets.any { it > 255 }) return null
-            return InetAddress.getByAddress(octets.map { it.toByte() }.toByteArray())
-        }
     }
 }
 

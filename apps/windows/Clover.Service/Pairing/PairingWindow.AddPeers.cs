@@ -6,7 +6,7 @@ internal sealed partial class PairingWindowController
 {
     private enum AddMethod { Nearby, ShowCode, ScanImage }
 
-    private void ShowAddPeers(bool canHostLegacy, bool canJoinLegacy, AddMethod method = AddMethod.Nearby)
+    private void ShowAddPeers(AddMethod method = AddMethod.Nearby)
     {
         if (attempt is not null || !running()) return;
         pairingUncertain = false;
@@ -14,88 +14,197 @@ internal sealed partial class PairingWindowController
         {
             AddMethod.ShowCode => "Open Add Device on the other device and scan this code within two minutes. Confirm the same number on both devices.",
             AddMethod.ScanImage => "Open Add Device on the other device and choose Show QR code. Select an image of that code.",
-            _ => "Open Add Device in Clover Service on both devices. Use nearby pairing on the same local network, or a QR code over LAN or Tailscale."
+            _ => ""
         });
         int page = generation;
         var operation = attempt = new CancellationTokenSource();
         var token = operation.Token;
         var nearby = method == AddMethod.Nearby;
-        if (nearby) view.Label("This Device's Pairing Details", PairingArea.PairingDetails, PairingTextStyle.Heading);
-        var addressLabel = nearby ? view.Label("Opening LAN listeners…", PairingArea.PairingDetails) : null;
-        if (nearby) view.Label($"TCP port: {PairingDiscovery.TcpPort}", PairingArea.PairingDetails);
-        var list = nearby ? view.List("Other Devices", 150, PairingArea.OtherDevices) : null;
-        var status = view.Label(method switch
-        {
-            AddMethod.ShowCode => "Opening QR listeners…",
-            AddMethod.ScanImage => "Choose a QR image…",
-            _ => "Looking for nearby devices…"
-        }, nearby ? PairingArea.OtherDevices : PairingArea.Body);
+        IPAddress[] listenerAddresses = [];
         PeerCandidate[] candidates = [];
+        TailscaleSearchUpdate? tailSearch = null;
+        PairingArea? requestArea = null;
+        bool searchElapsed = false, sessionEnded = false;
+        string? discoveryFailure = null;
         TaskCompletionSource<PeerCandidate>? selection = null;
         CancellationToken selectionToken = default;
-        bool choosingCompatibility = false;
         AddMethod? nextMethod = null;
         bool confirming = false;
         bool rejected = false;
 
         bool CurrentAttempt() => Current(page) && ReferenceEquals(attempt, operation) && !token.IsCancellationRequested;
-        PeerCandidate? Selected()
-        {
-            int index = list?.SelectedIndex ?? -1;
-            return index >= 0 && index < candidates.Length ? candidates[index] : null;
-        }
-        bool CanRequest() => CurrentAttempt() && !confirming && selection is not null && !selectionToken.IsCancellationRequested && Selected() is not null;
-        IPairingControl? request = null;
+        bool CanRequest() => CurrentAttempt() && !confirming && selection is not null && !selectionToken.IsCancellationRequested;
+        var status = nearby
+            ? view.AddDeviceCard(PairingArea.LocalNetwork, "Local Network", "Starting local network search…", LanDetails)
+            : view.Label(method == AddMethod.ShowCode ? "Opening QR listeners…" : "Choose a QR image…");
         IPairingControl? showQr = null, scanQr = null;
+        IPairingControl? find = null;
+        IPairingText? manualStatus = null;
+        IPairingText? tailStatus = null;
+        IPairingInput? manualAddress = null, manualPort = null;
+        ManualPeerProbe? manualProbe = null;
+        PeerCandidate? manualCandidate = null;
+        bool probing = false;
+        var back = view.AddDeviceBack(OnCurrentPage(() =>
+        {
+            if (ReferenceEquals(attempt, operation)) { nextMethod = null; CancelPairing(); }
+            else if (attempt is null) ShowDevices();
+        }));
         void UpdateRequest()
         {
-            if (request is not null) request.Enabled = CanRequest();
+            if (nearby)
+            {
+                view.SetAddDevicePeers(PairingArea.LocalNetwork,
+                    candidates.Where(p => p.Fingerprint != manualCandidate?.Fingerprint).ToArray(), CanRequest(), Request);
+                PeerCandidate[] manualPeers = manualCandidate is { } peer ? [WithNearbyMethods(peer)] : [];
+                view.SetAddDevicePeers(PairingArea.Manual, manualPeers, CanRequest(), Request);
+                view.SetAddDevicePeers(PairingArea.Tailscale, tailSearch?.Peers ?? [], CanRequest(), Request);
+                view.SetAddDeviceSearching(CurrentAttempt() && !confirming && requestArea is null &&
+                    listenerAddresses.Length != 0 && candidates.Length == 0 && manualCandidate is null);
+                view.SetAddDeviceSearching(CurrentAttempt() && !confirming && requestArea is null &&
+                    tailSearch is { Binding: not null, Targets: > 0, Peers.Count: 0 }, PairingArea.Tailscale);
+                if (find is not null) find.Enabled = CurrentAttempt() && manualProbe is not null && !probing && !confirming && requestArea is null;
+            }
             if (showQr is not null) showQr.Enabled = !confirming && nextMethod is null;
             if (scanQr is not null) scanQr.Enabled = !confirming && nextMethod is null;
         }
 
         if (nearby)
         {
-            request = Button("Request pairing", () =>
-            {
-                if (!CanRequest() || !selection!.TrySetResult(Selected()!)) return;
-                selection = null;
-                status.Text = "Waiting for a pairing response…";
-                UpdateRequest();
-            }, primary: true);
-            list!.SelectionChanged += UpdateRequest;
-            request.Enabled = false;
-            showQr = Button("Show QR code", () => ChangeMethod(AddMethod.ShowCode));
-            scanQr = Button("Scan QR image", () => ChangeMethod(AddMethod.ScanImage));
+            tailStatus = view.AddDeviceCard(PairingArea.Tailscale, "Tailscale", "Starting Tailscale search…", TailDetails);
+            view.AddDeviceCard(PairingArea.QrCode, "QR Code", "Connect a device using a QR code.");
+            showQr = Button("Show QR code", () => ChangeMethod(AddMethod.ShowCode), PairingArea.QrCode);
+            scanQr = Button("Scan QR image", () => ChangeMethod(AddMethod.ScanImage), PairingArea.QrCode);
+            manualStatus = view.AddDeviceCard(PairingArea.Manual, "Manual", "Find a device by its local IPv4 address. Keep Add Device open on the other device.");
+            manualAddress = view.Edit("Device IPv4 address", 64, "192.168.1.20", PairingArea.Manual);
+            manualPort = view.Edit("UDP discovery port", 16, area: PairingArea.Manual);
+            manualPort.Text = PairingDiscovery.UdpPort.ToString(System.Globalization.CultureInfo.InvariantCulture);
+            find = Button("Find device", FindDevice, PairingArea.Manual);
+            find.Enabled = false;
         }
-        else Button("Back to nearby devices", () => ChangeMethod(AddMethod.Nearby));
-        Button("Cancel", () =>
+        else
         {
-            if (ReferenceEquals(attempt, operation)) { nextMethod = null; CancelPairing(); }
-            else if (attempt is null) ShowDevices();
-        }).Focus();
-        IPairingControl? compatibility = null;
-        if (nearby && canHostLegacy)
-        {
-            compatibility = Button("Compatibility options", () =>
+            Button("Back to nearby devices", () => ChangeMethod(AddMethod.Nearby));
+            Button("Cancel", () =>
             {
-                if (attempt is null) ShowPairingChoices(canJoinLegacy);
-                else if (CurrentAttempt())
-                {
-                    choosingCompatibility = true;
-                    compatibility!.Enabled = request!.Enabled = list!.Enabled = false;
-                    status.Text = "Closing nearby pairing…";
-                    operation.Cancel();
-                }
+                if (ReferenceEquals(attempt, operation)) { nextMethod = null; CancelPairing(); }
+                else if (attempt is null) ShowDevices();
             });
-            view.Label("Use compatibility options for older Clover versions.", PairingArea.Commands);
         }
+
+        back.Focus();
+        if (nearby) _ = MarkSearchElapsedAsync();
         _ = RunAsync();
+
+        void Request(PeerCandidate candidate)
+        {
+            bool manual = candidate.ManualBinding is not null;
+            bool tail = candidate.Mode == PairingMode.Tailscale;
+            bool shown = tail ? tailSearch?.Peers?.Contains(candidate) == true :
+                manual ? manualCandidate is { } peer && candidate == WithNearbyMethods(peer) :
+                candidate.Fingerprint != manualCandidate?.Fingerprint && candidates.Contains(candidate);
+            if (!CanRequest() || !shown || !selection!.TrySetResult(candidate)) return;
+            selection = null;
+            requestArea = tail ? PairingArea.Tailscale : manual ? PairingArea.Manual : PairingArea.LocalNetwork;
+            (tail ? tailStatus! : manual ? manualStatus! : status).Text = "Waiting for a pairing response…";
+            UpdateRequest();
+        }
+
+        PeerCandidate WithNearbyMethods(PeerCandidate peer) => peer with { Methods = candidates
+            .Where(candidate => candidate.Fingerprint == peer.Fingerprint)
+            .Aggregate(peer.Methods, (methods, candidate) => methods | candidate.Methods) };
+
+        void FindDevice()
+        {
+            if (!CurrentAttempt() || probing || confirming || requestArea is not null || manualProbe is not { } probe) return;
+            manualCandidate = null;
+            try
+            {
+                var (address, port) = PairingDiscovery.ParsePeerProbe(manualAddress!.Text, manualPort!.Text);
+                probing = true;
+                manualStatus!.Text = "Looking for the device at that address…";
+                UpdateRequest();
+                _ = ProbeAsync(probe, address, port);
+            }
+            catch (PairingEndpointException error)
+            {
+                manualStatus!.Text = error.Message;
+                UpdateRequest();
+            }
+        }
+
+        async Task ProbeAsync(ManualPeerProbe probe, IPAddress address, int port)
+        {
+            PeerCandidate? found = null;
+            string? errorNotice = null;
+            try { found = await probe(address, port, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { }
+            catch (PairingEndpointException error) { errorNotice = error.Message; }
+            catch { errorNotice = "Couldn’t send the local discovery request. Check your network and Windows Firewall."; }
+            post(() =>
+            {
+                if (!CurrentAttempt()) return;
+                probing = false;
+                if (requestArea is not null) { manualStatus!.Text = "Manual discovery stopped for the active pairing request."; return; }
+                manualCandidate = found;
+                manualStatus!.Text = errorNotice ?? (found is null
+                    ? "No eligible device replied. Check the address and port, and keep Add Device open on the other device."
+                    : "A device replied. Select it to request pairing.");
+                ShowDiscoveryStatus();
+                UpdateRequest();
+            });
+        }
+
+        string LanDetails()
+        {
+            string listener = listenerAddresses.Length != 0
+                ? $"Pairing listener: TCP {PairingDiscovery.TcpPort} · Listening\nLocal IPv4: {string.Join(", ", listenerAddresses.Select(ip => ip.ToString()))}"
+                : sessionEnded || discoveryFailure is not null ? "Pairing listener: Not open" : "Pairing listener: Starting";
+            var methods = PairingLanMdns.Describe(candidates.Aggregate(PeerDiscoveryMethod.None,
+                (observed, candidate) => observed | candidate.Methods));
+            return $"{listener}\nMethods with replies: {(methods.Length == 0 ? "None yet" : methods)}" +
+                (discoveryFailure is null ? "" : $"\n{discoveryFailure}");
+        }
+
+        string TailDetails() => tailSearch?.Binding is { } binding
+            ? $"Adapter: {binding.Name}\nTailscale IPv4: {binding.Scope.Address}\nPairing listener: TCP {PairingDiscovery.TcpPort} · Listening\nDiscovery: UDP {PairingDiscovery.UdpPort}\nEligible Windows addresses: {tailSearch.Targets}\nClover devices with replies: {tailSearch.Peers?.Count ?? 0}"
+            : tailSearch?.Error ?? "Checking the installed Tailscale client and local adapter.";
+
+        void UpdateTail(TailscaleSearchUpdate snapshot) => post(() =>
+        {
+            if (!CurrentAttempt()) return;
+            tailSearch = snapshot;
+            ShowTailStatus();
+            UpdateRequest();
+        });
+
+        void ShowTailStatus()
+        {
+            if (requestArea is null && !confirming && tailSearch is { } snapshot)
+                tailStatus!.Text = snapshot.Error is not null ? "Tailscale search is unavailable. See details or use a QR code."
+                    : snapshot.Peers?.Count > 0 ? "A Clover device replied. Select it to request pairing."
+                    : snapshot.Targets == 0 ? "No eligible Windows addresses to search yet."
+                    : searchElapsed ? "No devices found yet. Still searching…" : "Looking for Clover devices over Tailscale…";
+        }
+
+        async Task MarkSearchElapsedAsync()
+        {
+            try { await Task.Delay(TimeSpan.FromSeconds(30), timeProvider ?? TimeProvider.System, token).ConfigureAwait(false); }
+            catch (OperationCanceledException) { return; }
+            post(() =>
+            {
+                if (!CurrentAttempt()) return;
+                searchElapsed = true;
+                ShowDiscoveryStatus();
+                if (requestArea is null && !confirming && tailSearch is { Binding: not null, Targets: > 0, Peers.Count: 0 })
+                    tailStatus!.Text = "No devices found yet. Still searching…";
+            });
+        }
 
         void ChangeMethod(AddMethod next)
         {
             if (!Current(page) || confirming) return;
-            if (attempt is null) ShowAddPeers(canHostLegacy, canJoinLegacy, next);
+            if (attempt is null) ShowAddPeers(next);
             else if (CurrentAttempt())
             {
                 nextMethod = next;
@@ -126,7 +235,12 @@ internal sealed partial class PairingWindowController
                     if (text is null) { nextMethod = AddMethod.Nearby; canceled = true; }
                     else await pairing.ScanPeerQrAsync(text, ConfirmAsync, token).ConfigureAwait(false);
                 }
-                else await Task.Run(() => pairing.AddPeersAsync(Update, SelectAsync, ConfirmAsync, token)).ConfigureAwait(false);
+                else await Task.Run(() => pairing.AddPeersAsync(Update, SelectAsync, ConfirmAsync, token, probe => post(() =>
+                {
+                    if (!CurrentAttempt()) return;
+                    manualProbe = probe;
+                    UpdateRequest();
+                }), UpdateTail)).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { canceled = true; }
             catch (OperationCanceledException) { errorNotice = "The pairing exchange stopped before it was confirmed."; }
@@ -142,21 +256,30 @@ internal sealed partial class PairingWindowController
             {
                 if (!ReferenceEquals(attempt, operation)) { operation.Dispose(); return; }
                 attempt = null;
+                operation.Cancel(); // Retire the status delay as well as the underlying search.
                 operation.Dispose();
                 pairingUncertain = uncertain;
                 if (!open || !running()) return;
                 if (Current(page)) view.ShowQr(null);
                 if (Current(page) && nextMethod is { } next && canceled)
-                    ShowAddPeers(canHostLegacy, canJoinLegacy, next);
-                else if (Current(page) && choosingCompatibility && canceled)
-                    ShowPairingChoices(canJoinLegacy);
+                    ShowAddPeers(next);
                 else if (Current(page) && errorNotice is not null)
                 {
-                    status.Text = rejected ? "You didn't approve this pairing." : errorNotice;
-                    if (addressLabel is not null) addressLabel.Text = "LAN listeners are closed.";
-                    if (request is not null) request.Enabled = false;
-                    if (list is not null) { list.Enabled = false; list.Clear(); }
-                    if (compatibility is not null) compatibility.Enabled = true;
+                    sessionEnded = true;
+                    bool startupFailed = nearby && listenerAddresses.Length == 0;
+                    bool tailRequested = requestArea == PairingArea.Tailscale;
+                    discoveryFailure = rejected || !startupFailed ? null : errorNotice;
+                    listenerAddresses = [];
+                    candidates = [];
+                    tailSearch = new(tailRequested ? errorNotice : "Tailscale discovery stopped.");
+                    if (tailStatus is not null) tailStatus.Text = tailRequested
+                        ? rejected ? "You didn't approve this pairing." : errorNotice : "Tailscale discovery stopped.";
+                    if (manualCandidate is not null && requestArea is not null)
+                        manualStatus!.Text = rejected ? "You didn't approve this pairing." : errorNotice;
+                    manualCandidate = null;
+                    status.Text = tailRequested && !startupFailed ? "Local network discovery stopped." : rejected ? "You didn't approve this pairing." : startupFailed
+                        ? "Local network discovery couldn’t start. Try pairing with a QR code instead." : errorNotice;
+                    UpdateRequest();
                 }
                 else ShowDevices(uncertain ? UncertainNotice : errorNotice);
             });
@@ -169,23 +292,24 @@ internal sealed partial class PairingWindowController
             post(() =>
             {
                 if (!CurrentAttempt()) return;
-                addressLabel!.Text = local.Length == 0 ? "No LAN listener addresses available."
-                    : $"LAN addresses: {string.Join(", ", local.Select(ip => ip.ToString()))}";
-                var selected = Selected();
-                if (!candidates.SequenceEqual(snapshot))
+                listenerAddresses = local;
+                candidates = snapshot;
+                if (local.Length == 0)
                 {
-                    candidates = snapshot;
-                    list!.Clear();
-                    foreach (var candidate in candidates) list.Add($"{candidate.Name} · LAN · {candidate.Address}");
-                    if (selected is not null) list.SelectedIndex = Array.IndexOf(candidates, selected);
+                    status.Text = "Local network discovery couldn’t start. Try pairing with a QR code instead.";
+                    discoveryFailure = "No LAN pairing address could be opened. Check the local network and whether the pairing port is in use.";
                 }
-                if (selection is not null) ShowDiscoveryStatus();
+                ShowDiscoveryStatus();
                 UpdateRequest();
             });
         }
 
-        void ShowDiscoveryStatus() => status.Text = candidates.Length == 0
-            ? "Looking for nearby devices…" : "Select a nearby device to send a pairing request.";
+        void ShowDiscoveryStatus()
+        {
+            if (requestArea is not null || confirming || listenerAddresses.Length == 0) return;
+            status.Text = candidates.Any(p => p.Fingerprint != manualCandidate?.Fingerprint) ? "A Clover device replied. Select the device to request pairing."
+                : searchElapsed ? "No devices found yet. Still searching…" : "Looking for new devices… Please wait.";
+        }
 
         async Task<PeerCandidate> SelectAsync(CancellationToken ct)
         {
@@ -198,7 +322,11 @@ internal sealed partial class PairingWindowController
                 selection?.TrySetCanceled();
                 selection = next;
                 selectionToken = waiting;
+                if (requestArea == PairingArea.Manual && manualCandidate is not null)
+                    manualStatus!.Text = "A device replied. Select it to request pairing.";
+                requestArea = null;
                 ShowDiscoveryStatus();
+                ShowTailStatus();
                 UpdateRequest();
             });
             return await next.Task.WaitAsync(waiting).ConfigureAwait(false);
@@ -233,7 +361,12 @@ internal sealed partial class PairingWindowController
                 bool active = current && !waiting.IsCancellationRequested;
                 rejected |= active && approved == false;
                 decision.TrySetResult(active && approved == true);
-                if (current) UpdateRequest();
+                if (current)
+                {
+                    ShowDiscoveryStatus();
+                    ShowTailStatus();
+                    UpdateRequest();
+                }
             });
         }
     }
