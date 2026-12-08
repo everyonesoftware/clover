@@ -101,12 +101,13 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-clover-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Test repository conformance, service authorization, transfer integrity and Browser
+      - name: Test repository conformance, service authorization, transfer integrity, LAN and Browser
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 29
           target: default
           arch: x86_64
+          profile: pixel_4
           emulator-port: 5554
           avd-name: clover-ci
           cores: 2
@@ -118,6 +119,7 @@ jobs:
             adb -s emulator-5554 shell wm size 412x915
             adb -s emulator-5554 shell wm density 160
             bash apps/android/validate-device.sh emulator-5554
+            bash -o pipefail -c 'node apps/android/validate-lan-capability.mjs emulator-5554 false 2>&1 | tee apps/android/build/device-validation/lan-capability.log'
       - name: Build signed Android release APK
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
         env:

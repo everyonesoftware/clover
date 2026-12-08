@@ -5,7 +5,7 @@ import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.SocketTimeoutException
-import java.util.UUID
+
 import java.util.concurrent.TimeUnit
 
 internal class ManualLanPortError : IllegalArgumentException("Use a UDP port from 1 through 65535.")
@@ -23,31 +23,37 @@ internal class ManualLanTarget private constructor(val address: InetAddress, val
     }
 }
 
-internal enum class ManualLanStatus { UNAVAILABLE, NO_REPLY, CONNECTING, CONNECTION_FAILED }
+internal enum class ManualLanStatus { UNAVAILABLE, NO_REPLY, PEER_INITIATOR_ONLY, CONNECTING, CONNECTION_FAILED }
 internal class ManualLanRequest(val target: ManualLanTarget, val update: (ManualLanStatus) -> Unit)
 
 /** The caller supplies a dedicated interface-scoped socket. Do not connect it: the responder's port can differ. */
 internal fun probeManualLan(socket: DatagramSocket, target: InetSocketAddress, rejectedPins: Set<String>,
     checkScope: () -> Unit, timeoutMs: Long = 1_800, sent: () -> Unit = {}): PeerCandidate? {
-    val nonce = UUID.randomUUID()
-    val query = PeerLanPackets.query(nonce)
+    val probes = PeerLanPackets.probes()
     val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(timeoutMs)
-    checkScope()
-    socket.send(DatagramPacket(query, query.size, target))
-    sent()
+    for (probe in probes.values) {
+        checkScope()
+        val query = probe.encode()
+        socket.send(DatagramPacket(query, query.size, target))
+        sent()
+    }
+    // A legacy response may arrive before the version that says not to connect.
+    var legacy: PeerCandidate? = null
     val bytes = ByteArray(PeerLanPackets.SIZE + 1)
     while (true) {
         checkScope()
         val remaining = deadline - System.nanoTime()
-        if (remaining <= 0) return null
+        if (remaining <= 0) return legacy
         socket.soTimeout = TimeUnit.NANOSECONDS.toMillis(remaining).coerceIn(1, 100).toInt()
         val reply = DatagramPacket(bytes, bytes.size)
         try { socket.receive(reply) } catch (_: SocketTimeoutException) { continue }
-        if (deadline - System.nanoTime() <= 0) return null
+        if (deadline - System.nanoTime() <= 0) { checkScope(); return legacy }
         if (reply.address != target.address) continue
-        val (name, pin) = PeerLanPackets.readReply(bytes.copyOf(reply.length), nonce) ?: continue
+        val (name, pin, capability) = PeerLanPackets.readReply(bytes.copyOf(reply.length), probes) ?: continue
         if (pin in rejectedPins) continue
         checkScope()
-        return PeerCandidate(name, pin, reply.address)
+        val candidate = PeerCandidate(name, pin, reply.address, acceptsIncomingPairing = capability)
+        if (capability != null) return candidate
+        if (legacy == null) legacy = candidate
     }
 }

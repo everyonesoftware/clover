@@ -12,6 +12,10 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.drawable.BitmapDrawable
 import android.os.SystemClock
+import android.os.ParcelFileDescriptor
+import android.system.Os
+import android.system.OsConstants.*
+import android.system.StructPollfd
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -31,6 +35,9 @@ import com.everyonesoftware.clover.service.pairing.LanAdapter
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryInterface
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryIssue
 import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
+import com.everyonesoftware.clover.service.pairing.ManualLanRequest
+import com.everyonesoftware.clover.service.pairing.ManualLanStatus
+import com.everyonesoftware.clover.service.pairing.ManualLanTarget
 import com.everyonesoftware.clover.service.pairing.NearbyLanRequest
 import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
@@ -62,6 +69,8 @@ import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
 import java.io.IOException
 import java.net.InetAddress
+import java.net.DatagramPacket
+import java.net.DatagramSocket
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.UUID
@@ -222,7 +231,7 @@ class PairingActivityTest {
         }
         scenario.onActivity { activity -> assertTrue(activity.window.decorView.button("Find device").requestFocusFromTouch()) }
         scenario.click("Find device")
-        scenario.awaitText("That address isn’t reachable through an open Local Network listener.")
+        scenario.awaitText("That address isn’t reachable through Local Network discovery.")
         scenario.onActivity { activity ->
             val root = activity.window.decorView
             assertEquals(listOf("192.168.77.22", "48888"), root.views<EditText>().map { it.text.toString() })
@@ -352,6 +361,32 @@ class PairingActivityTest {
             scenario.onActivity { activity ->
                 assertEquals(1, activity.window.decorView.views<Button>().count { it.contentDescription == "Add connection" })
             }
+        }
+    }
+
+    @Test fun initiatorOnlyGuidanceKeepsThePeerVisibleWithoutAPairingAction() {
+        val outgoing = PeerCandidate("Available PC", "A".repeat(64), InetAddress.getByName("192.168.20.8"),
+            acceptsIncomingPairing = true)
+        val initiatorOnly = outgoing.copy(name = "Initiator-only phone", fingerprint = "B".repeat(64),
+            acceptsIncomingPairing = false)
+        fixture(PairingBackend(list = { emptyList() }, addPeers = { update, select, _, _, cancel ->
+            update(LanDiscoverySnapshot(scanning = true, requestsSent = 2, initiatorOnly = true),
+                listOf(outgoing, initiatorOnly))
+            while (true) { cancel.check(); assertNull(select()); SystemClock.sleep(25) }
+        }))
+        launch().use { scenario ->
+            scenario.click("Add device")
+            scenario.awaitText("Initiator-only phone")
+            scenario.awaitText("Can only start pairing")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertTrue(root.views<TextView>().any { "Start pairing from this phone." in it.text })
+                assertEquals(listOf("Request pairing with Available PC"), root.views<Button>()
+                    .filter { it.text == "Request pairing" }.map { it.contentDescription.toString() })
+            }
+            scenario.click("More info about Initiator-only phone")
+            waitFor { popupTextContains("192.168.20.8") }
+            clickPopup("OK")
         }
     }
 
@@ -709,6 +744,36 @@ class PairingActivityTest {
     }
 
     @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+    @Test fun lockedUdpIngressFilterRejectsWrongInterfaceAndRefusesTcp() {
+        val local = InetAddress.getByName("127.0.0.1")
+        val loopback = Os.if_nametoindex("lo")
+        assertTrue(loopback > 0)
+        val tcp = Os.socket(AF_INET, SOCK_STREAM, IPPROTO_TCP)
+        try {
+            ParcelFileDescriptor.dup(tcp).use {
+                assertEquals(EPROTOTYPE, DescriptorIo.filterUdpIngressInterface(it.fd, loopback))
+            }
+        } finally { Os.close(tcp) }
+        for (matches in listOf(true, false)) {
+            val listener = Os.socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP)
+            try {
+                ParcelFileDescriptor.dup(listener).use {
+                    assertEquals(0, DescriptorIo.filterUdpIngressInterface(it.fd, if (matches) loopback else Int.MAX_VALUE))
+                    assertEquals(EPERM, DescriptorIo.filterUdpIngressInterface(it.fd, loopback))
+                }
+                Os.bind(listener, local, 0)
+                val port = (Os.getsockname(listener) as java.net.InetSocketAddress).port
+                val target = java.net.InetSocketAddress(local, port)
+                val readable = StructPollfd().apply { fd = listener; events = POLLIN.toShort() }
+                DatagramSocket().use {
+                    it.send(DatagramPacket(byteArrayOf(1), 1, target))
+                    assertEquals(if (matches) 1 else 0, Os.poll(arrayOf(readable), 300))
+                }
+            } finally { Os.close(listener) }
+        }
+    }
+
+    @androidx.test.filters.SdkSuppress(minSdkVersion = 29)
     @Test fun scopedListenerRejectsBadDeviceAndClosesAnActiveSocketOnPathLoss() {
         val local = java.net.InetAddress.getByName("127.0.0.1")
         val port = java.net.ServerSocket(0, 1, local).use { it.localPort }
@@ -1059,6 +1124,55 @@ class PairingActivityTest {
     }
 
     private fun syntheticOffer() = "storage-pair-v1:192.168.1.2:${"A".repeat(64)}:${"1".repeat(32)}:2000000000:${"B".repeat(64)}"
+}
+
+// Run by validate-lan-capability.mjs, not the network-independent UI suite.
+@androidx.test.filters.SdkSuppress(minSdkVersion = 29)
+class LanCapabilityDeviceTest {
+    @Test fun productionLanDiscoveryOpensAndSendsOnEligibleWifi() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val session = com.everyonesoftware.clover.service.pairing.PeerLanSession
+        val args = InstrumentationRegistry.getArguments()
+        val expectedListener = requireNotNull(args.getString("expectDiscoveryListener")).toBooleanStrict()
+        val fixturePort = requireNotNull(args.getString("discoveryFixturePort")).toInt()
+        assertTrue("The socket fixture needs eligible emulator Wi-Fi",
+            session.eligibleInterfaces(context).any { it.adapter == LanAdapter.WIFI })
+        val feedback = mutableListOf<ManualLanStatus>()
+        val requests = LinkedBlockingQueue<ManualLanRequest>()
+        val cancellation = PairingCancellation()
+        fun request(port: Int, result: (ManualLanStatus) -> Unit) =
+            ManualLanRequest(ManualLanTarget.parse("10.0.2.2", port.toString()), result)
+        requests.add(request(fixturePort) { denied ->
+            feedback += denied
+            if (denied != ManualLanStatus.PEER_INITIATOR_ONLY) cancellation.cancel()
+            else requests.add(request(fixturePort + 1) { legacy ->
+                feedback += legacy
+                if (legacy != ManualLanStatus.PEER_INITIATOR_ONLY) cancellation.cancel()
+                else requests.add(request(fixturePort + 2) { allowed ->
+                    feedback += allowed
+                    if (allowed != ManualLanStatus.CONNECTING) cancellation.cancel()
+                })
+            })
+        })
+        val deadline = SystemClock.elapsedRealtime() + 10_000
+        var latest = LanDiscoverySnapshot()
+        try {
+            session.run(context, DeviceIdentity.load(createIfMissing = true), emptySet(), { snapshot, _ ->
+                latest = snapshot
+                if (SystemClock.elapsedRealtime() >= deadline) cancellation.cancel()
+            }, select = { null }, manual = requests::poll, confirm = { error("Unexpected pairing") },
+                save = { error("Unexpected save") }, cancellation = cancellation, routes = { _, _ -> error("Unexpected route setup") })
+        } catch (_: java.util.concurrent.CancellationException) {
+        } finally {
+            cancellation.cancel()
+        }
+        assertEquals("Unexpected scoped listener state: $latest", expectedListener,
+            latest.listening.any { it.adapter == LanAdapter.WIFI })
+        assertEquals(!expectedListener, latest.initiatorOnly)
+        assertTrue("Discovery did not send both LAN probes: $latest", latest.requestsSent >= 2)
+        assertEquals(listOf(ManualLanStatus.PEER_INITIATOR_ONLY, ManualLanStatus.PEER_INITIATOR_ONLY,
+            ManualLanStatus.CONNECTING, ManualLanStatus.CONNECTION_FAILED), feedback)
+    }
 }
 
 private inline fun <reified T : View> View.views(): List<T> = descendants().filterIsInstance<T>().toList()

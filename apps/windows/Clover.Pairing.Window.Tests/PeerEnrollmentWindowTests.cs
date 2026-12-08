@@ -54,6 +54,34 @@ internal static class PeerEnrollmentWindowTests
             tail.Dispatch();
         }
 
+        using (var passive = new Session([]))
+        {
+            passive.Start();
+            var manager = passive.Manager;
+            var view = passive.View;
+            var selection = manager.SelectPeer!(manager.PeerToken);
+            passive.Dispatch();
+            var peer = new PeerCandidate("Passive fixture", new('B', 64), IPAddress.Parse("192.168.1.51"));
+            var local = IPAddress.Parse("192.168.1.50");
+            manager.UpdatePeers!([local], [peer]);
+            passive.Dispatch();
+            var oldRequest = view.Capture("Request pairing with Passive fixture");
+            manager.UpdatePeers([local], [peer with { AcceptsIncomingPairing = false }]);
+            passive.Dispatch();
+            Require(view.HasText("Start pairing on this device") && view.HasText("Passive fixture") &&
+                !view.Actions().Contains("Request pairing with Passive fixture"), "A non-listening device must remain visible without a request action.");
+            oldRequest();
+            Require(!selection.IsCompleted, "A stale request must not select a known non-listening peer.");
+            manager.UpdatePeers([local], [peer with { AcceptsIncomingPairing = true }]);
+            passive.Dispatch();
+            view.Click("Request pairing with Passive fixture");
+            Require(selection.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult().AcceptsIncomingPairing == true,
+                "An explicitly listening candidate must remain selectable.");
+            view.Click("Back to devices");
+            manager.PeerCompletion.SetCanceled(manager.PeerToken);
+            passive.Dispatch();
+        }
+
         using (var manual = new Session([]))
         {
             var view = manual.View;

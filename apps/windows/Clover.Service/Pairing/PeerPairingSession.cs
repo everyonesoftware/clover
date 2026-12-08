@@ -49,6 +49,8 @@ internal static partial class PeerPairingSession
         var workers = new List<Task>();
         var discoveryGate = new object();
         IReadOnlyList<PeerCandidate> broadcastPeers = [], mdnsPeers = [];
+        PeerCandidate? manualPeer = null;
+        Dictionary<(string Fingerprint, IPAddress Address, PairingEndpoint? Binding), bool?> capabilities = new();
         var udpReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
@@ -69,7 +71,9 @@ internal static partial class PeerPairingSession
             update(addresses, []);
             Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = tailSearch is null ? null : tailSearch.QueryBinding;
             workers.Add(GuardAsync(() => advertise is null
-                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: () => udpReady.TrySetResult(), tailQuery: tailQuery)
+                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: () => udpReady.TrySetResult(), tailQuery: tailQuery,
+                    lanLive: (scope, peer) => listeners.Any(bound => bound.Endpoint.Scope == scope &&
+                        bound.Listener.Server.IsBound && PairingLanMdns.Allows(bound.Endpoint, peer, current)))
                 : advertise(name, scopes, localPin, () => udpReady.TrySetResult(), token)));
             if (listeners.Count != 0) workers.Add(GuardAsync(ScanAsync));
             if (tailSearch is not null)
@@ -106,9 +110,20 @@ internal static partial class PeerPairingSession
                         var bound = RequireManualBinding(target);
                         var hint = await PairingDiscovery.ProbePeerAsync(bound.Scope, target, udpPort,
                             TimeSpan.FromSeconds(2), probe.Token).ConfigureAwait(false);
-                        if (hint?.Fingerprint is not { } pin || pin == localPin || known.Contains(pin)) return null;
-                        RequireManualBinding(target, bound);
-                        return new PeerCandidate(hint.Name, pin, target, bound, Methods: PeerDiscoveryMethod.Manual);
+                        PeerCandidate? found = null;
+                        if (hint?.Fingerprint is { } pin && pin != localPin && !known.Contains(pin))
+                        {
+                            RequireManualBinding(target, bound);
+                            found = new PeerCandidate(hint.Name, pin, target, bound, Methods: PeerDiscoveryMethod.Manual,
+                                AcceptsIncomingPairing: hint.AcceptsIncomingPairing);
+                        }
+                        lock (discoveryGate)
+                        {
+                            probe.Token.ThrowIfCancellationRequested();
+                            manualPeer = found;
+                            PublishCurrent(found is null ? [] : [found]);
+                            return found is not null ? WithCapability(found) : null;
+                        }
                     }, token);
                 }
             }
@@ -138,7 +153,9 @@ internal static partial class PeerPairingSession
                 {
                     var found = await (scan ?? PairingDiscovery.FindPeersAsync)(scopes, token).ConfigureAwait(false);
                     Publish(found.Where(device => device.Fingerprint is not null)
-                        .Select(device => new PeerCandidate(device.Name, device.Fingerprint!, device.Address, Methods: PeerDiscoveryMethod.Broadcast))
+                        .Select(device => new PeerCandidate(device.Name, device.Fingerprint!, device.Address,
+                            DiscoveryBinding: listeners.FirstOrDefault(bound => bound.Endpoint.Scope == device.DiscoveryScope).Endpoint,
+                            Methods: PeerDiscoveryMethod.Broadcast, AcceptsIncomingPairing: device.AcceptsIncomingPairing))
                         .ToArray(), mdns: false);
                     await Task.Delay(TimeSpan.FromMilliseconds(500), token).ConfigureAwait(false);
                 }
@@ -177,10 +194,31 @@ internal static partial class PeerPairingSession
                     var eligible = peers.Where(peer => peer.Fingerprint != localPin && !known.Contains(peer.Fingerprint)).ToArray();
                     if (mdns) mdnsPeers = eligible;
                     else broadcastPeers = eligible;
-                    mdnsPeers = mdnsPeers.Where(peer => peer.DiscoveryBinding is { } binding &&
-                        PairingLanMdns.Allows(binding, peer.Address, current)).ToArray();
-                    update(addresses, PairingLanMdns.Merge(broadcastPeers, mdnsPeers));
+                    PublishCurrent(eligible);
                 }
+            }
+
+            static (string Fingerprint, IPAddress Address, PairingEndpoint? Binding) ProofKey(PeerCandidate peer) =>
+                (peer.Fingerprint, peer.Address, peer.ManualBinding ?? peer.DiscoveryBinding);
+
+            PeerCandidate WithCapability(PeerCandidate peer) => peer with { AcceptsIncomingPairing = capabilities.GetValueOrDefault(ProofKey(peer)) };
+
+            bool IsLive(PeerCandidate peer) => ProofKey(peer).Binding is not { } binding || PairingLanMdns.Allows(binding, peer.Address, current);
+
+            // Under discoveryGate: v2 refreshes the binding, but only a fresh v4 changes its capability.
+            // With no remaining scoped observation the key is retired, so a later v2 starts at unknown.
+            void PublishCurrent(PeerCandidate[] fresh)
+            {
+                broadcastPeers = broadcastPeers.Where(IsLive).ToArray();
+                mdnsPeers = mdnsPeers.Where(IsLive).ToArray();
+                if (manualPeer is { } manual && !IsLive(manual)) manualPeer = null;
+                var live = broadcastPeers.Concat(mdnsPeers).Select(ProofKey);
+                if (manualPeer is { } activeManual) live = live.Append(ProofKey(activeManual));
+                var explicitReadings = fresh.Where(peer => peer.AcceptsIncomingPairing is not null)
+                    .ToLookup(ProofKey, peer => peer.AcceptsIncomingPairing);
+                capabilities = live.Distinct().ToDictionary(key => key,
+                    key => explicitReadings[key].FirstOrDefault() ?? capabilities.GetValueOrDefault(key));
+                update(addresses, PairingLanMdns.Merge(broadcastPeers.Select(WithCapability).ToArray(), mdnsPeers.Select(WithCapability).ToArray()));
             }
 
             async Task ReceiveAsync(PairingEndpoint endpoint, TcpListener listener, CancellationToken listenerToken)
@@ -259,6 +297,7 @@ internal static partial class PeerPairingSession
                 while (true)
                 {
                     var candidate = await select(token).ConfigureAwait(false);
+                    if (!CanSelect(candidate)) continue;
                     Task? inbound;
                     OutgoingRequest? request = null;
                     lock (gate)
@@ -317,6 +356,18 @@ internal static partial class PeerPairingSession
                     // then ask for a new explicit selection if the session has not already settled.
                     if (inbound is not null) await inbound.WaitAsync(token).ConfigureAwait(false);
                     token.ThrowIfCancellationRequested();
+                }
+            }
+
+            bool CanSelect(PeerCandidate candidate)
+            {
+                if (candidate.AcceptsIncomingPairing == false) return false;
+                if (candidate.Mode != PairingMode.Lan) return true;
+                lock (discoveryGate)
+                {
+                    var proof = ProofKey(candidate);
+                    return capabilities.TryGetValue(proof, out var accepts) ? accepts != false
+                        : candidate.DiscoveryBinding is null; // Scoped automatic proof was retired.
                 }
             }
 

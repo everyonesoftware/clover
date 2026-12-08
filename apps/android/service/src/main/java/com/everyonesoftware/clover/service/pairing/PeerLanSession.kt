@@ -12,6 +12,7 @@ import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants.*
 import android.system.StructPollfd
+import android.util.Log
 import androidx.annotation.RequiresApi
 import com.everyonesoftware.clover.service.DescriptorIo
 import java.io.FileDescriptor
@@ -24,7 +25,6 @@ import java.net.InetSocketAddress
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
-import java.util.UUID
 import java.util.concurrent.CancellationException
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
@@ -33,7 +33,8 @@ import java.util.concurrent.atomic.AtomicReference
 
 internal enum class LanDiscoveryMethod { BROADCAST, MDNS }
 internal data class PeerCandidate(val name: String, val fingerprint: String, val address: InetAddress,
-    val methods: Set<LanDiscoveryMethod> = emptySet(), val sourceInterface: String? = null) {
+    val methods: Set<LanDiscoveryMethod> = emptySet(), val sourceInterface: String? = null,
+    val acceptsIncomingPairing: Boolean? = null) {
     fun sameEndpoint(other: PeerCandidate): Boolean = fingerprint == other.fingerprint && address == other.address &&
         sourceInterface == other.sourceInterface
 }
@@ -43,6 +44,14 @@ internal data class PeerLanRouteControl(val receiver: Boolean, val local: InetAd
 internal class NearbyLanRequest(val peer: PeerCandidate, val rejected: () -> Unit)
 
 private class StaleLanSelection : IOException("The selected device is no longer nearby.")
+internal class PeerCannotReceivePairing : IOException()
+
+internal fun checkManualLanBeforeConnect(latestCapability: () -> Boolean?,
+    verify: () -> Unit, cancellation: PairingCancellation) {
+    if (latestCapability() == false) throw PeerCannotReceivePairing()
+    verify()
+    cancellation.check()
+}
 
 internal fun <T> uniqueLanEndpoints(endpoints: List<T>, device: (T) -> String, address: (T) -> InetAddress): List<T> =
     endpoints.groupBy(device).values.mapNotNull { it.singleOrNull() }
@@ -133,8 +142,10 @@ internal object PeerLanSession {
             if (Build.VERSION.SDK_INT < 34) progress.mdnsState("", MdnsBrowseState.UNSUPPORTED, SystemClock.elapsedRealtime())
             for (endpoint in eligible.take(MAX_BINDINGS)) {
                 try {
-                    opened += Binding(endpoint)
-                    progress.opened(endpoint.reading(), broadcasts = endpoint.prefix < 31)
+                    val binding = Binding(endpoint, allowFilteredIngress = eligible.size == 1)
+                    opened += binding
+                    progress.opened(endpoint.reading(), broadcasts = endpoint.prefix < 31,
+                        acceptsIncomingPairing = binding.acceptsIncomingPairing)
                 } catch (_: IOException) { progress.issue(LanDiscoveryIssue.OPEN) }
                 catch (_: ErrnoException) { progress.issue(LanDiscoveryIssue.OPEN) }
                 catch (_: SecurityException) { progress.issue(LanDiscoveryIssue.OPEN) }
@@ -151,12 +162,9 @@ internal object PeerLanSession {
                 PairingLan.contains(endpoint.address, endpoint.prefix, peer) && path.select(peer)?.let {
                     it.network == endpoint.network && it.device == endpoint.device && it.local == endpoint.address && it.prefix == endpoint.prefix
                 } == true
-            fun ensure(endpoint: Endpoint, peer: InetAddress) {
-                if (!inScope(endpoint, peer)) throw IOException("The LAN pairing address changed or is no longer available.")
-            }
             fun exchange(connection: Socket, endpoint: Endpoint, receiver: Boolean, expected: String?,
                 session: PairingCancellation, admit: (String) -> Boolean, prompted: () -> Unit = {},
-                checkScope: () -> Unit = { ensure(endpoint, connection.inetAddress) }) {
+                checkScope: () -> Unit) {
                 val remote = connection.inetAddress
                 lateinit var enrollment: PairingEnrollment
                 val control = PeerLanRouteControl(receiver, endpoint.address, remote, checkScope)
@@ -194,7 +202,8 @@ internal object PeerLanSession {
                 }
             }
             fun awaitCompetingInbound(choice: PeerCandidate, outbound: PairingCancellation, error: Exception): Boolean {
-                if (error is PairingUncertain || error is PairingDeclined || pin <= choice.fingerprint || error !is IOException) return false
+                if (error is PairingUncertain || error is PairingDeclined || pin <= choice.fingerprint || error !is IOException ||
+                    opened.none { it.acceptsIncomingPairing }) return false
                 try {
                     outbound.awaitUntil(result, 2000)
                     while (synchronized(gate) { receiving } && !result.isDone) outbound.awaitUntil(result, 150)
@@ -212,7 +221,7 @@ internal object PeerLanSession {
                             { binding.isOpen && !result.isDone }, ::state))
                         executor.execute {
                             try {
-                                while (!result.isDone && binding.stillOpen(connectivity)) {
+                                while (!result.isDone && binding.stillOpen(currentEndpoints())) {
                                     cancellation.check()
                                     val hint = browser.nextHint()
                                     if (hint != null && inScope(endpoint, hint.address)) {
@@ -252,10 +261,11 @@ internal object PeerLanSession {
                             while (!result.isDone && binding.isOpen) {
                                 cancellation.check()
                                 val packet = receive(binding.discovery, bytes) ?: continue
-                                if (!binding.isOpen || !inScope(endpoint, packet.address)) continue
-                                val nonce = PeerLanPackets.readQuery(bytes.copyOf(packet.length)) ?: continue
+                                if (packet.address in local || !binding.matches(currentEndpoints(), path.select(packet.address))) continue
+                                val query = PeerLanPackets.readQuery(bytes.copyOf(packet.length)) ?: continue
                                 progress.requestReceived()
-                                val reply = PeerLanPackets.reply(nonce, name, pin)
+                                val reply = PeerLanPackets.answer(query, name, pin, binding.acceptsIncomingPairing) ?: continue
+                                if (!binding.isOpen) continue
                                 binding.scanner.send(DatagramPacket(reply, reply.size, packet.address, packet.port))
                                 progress.replySent()
                             }
@@ -267,19 +277,22 @@ internal object PeerLanSession {
                         try {
                             while (!result.isDone && binding.isOpen) {
                                 cancellation.check()
-                                val nonce = UUID.randomUUID()
-                                val query = PeerLanPackets.query(nonce)
                                 val target = endpoint.broadcast() ?: break
-                                binding.scanner.send(DatagramPacket(query, query.size, target, DISCOVERY_PORT))
-                                progress.requestSent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                                val probes = PeerLanPackets.probes()
+                                for (probe in probes.values) {
+                                    val query = probe.encode()
+                                    binding.scanner.send(DatagramPacket(query, query.size, target, DISCOVERY_PORT))
+                                    progress.requestSent(SystemClock.elapsedRealtime(), System.currentTimeMillis())
+                                }
                                 val until = SystemClock.elapsedRealtime() + 850
                                 while (SystemClock.elapsedRealtime() < until && !result.isDone && binding.isOpen) {
                                     val packet = receive(binding.scanner, bytes) ?: continue
                                     if (!inScope(endpoint, packet.address)) continue
-                                    val (label, digest) = PeerLanPackets.readReply(bytes.copyOf(packet.length), nonce) ?: continue
+                                    val (label, digest, capability) = PeerLanPackets.readReply(bytes.copyOf(packet.length), probes) ?: continue
                                     progress.replyReceived()
                                     if (digest == pin || digest in known) continue
-                                    candidates.observe(PeerCandidate(label, digest, packet.address, sourceInterface = endpoint.device),
+                                    candidates.observe(PeerCandidate(label, digest, packet.address, sourceInterface = endpoint.device,
+                                        acceptsIncomingPairing = capability),
                                         LanDiscoveryMethod.BROADCAST, SystemClock.elapsedRealtime()) { binding.isOpen }
                                 }
                                 Thread.sleep(350)
@@ -288,7 +301,7 @@ internal object PeerLanSession {
                         catch (_: CancellationException) { }
                         catch (_: InterruptedException) { Thread.currentThread().interrupt() }
                     }
-                    executor.execute {
+                    if (binding.acceptsIncomingPairing) executor.execute {
                         val parent = workers[index]
                         try {
                             while (!result.isDone && binding.isOpen) {
@@ -307,7 +320,11 @@ internal object PeerLanSession {
                                                                 (pending.fingerprint != remote || pin < remote))) false
                                                         else { receiving = true; admitted = true; true }
                                                     }
-                                                }, prompted = { shown = true })
+                                                }, prompted = { shown = true }, checkScope = {
+                                                    if (connection.inetAddress in local ||
+                                                        !binding.matches(currentEndpoints(), path.select(connection.inetAddress)))
+                                                        throw IOException("The LAN pairing address changed or is no longer available.")
+                                                })
                                         }
                                         success()
                                     } catch (error: PairingUncertain) { report(error) }
@@ -330,7 +347,13 @@ internal object PeerLanSession {
                     cancellation.check()
                     if (SystemClock.elapsedRealtime() >= end) throw SocketTimeoutException("Pairing timed out.")
                     val selectPath by lazy(LazyThreadSafetyMode.NONE) { path.snapshot() }
-                    val current by lazy(LazyThreadSafetyMode.NONE) { currentEndpoints() }
+                    val current = currentEndpoints()
+                    for (binding in opened) {
+                        if (binding.isOpen && !binding.stillOpen(current)) {
+                            binding.retireListener()
+                            progress.listenerStopped(binding.endpoint.device)
+                        }
+                    }
                     val live = candidates.live(SystemClock.elapsedRealtime()) { peer ->
                         val binding = opened.singleOrNull { it.endpoint.device == peer.sourceInterface && it.isOpen }
                         binding != null && peer.address !in local &&
@@ -357,7 +380,7 @@ internal object PeerLanSession {
                                 val current = currentEndpoints()
                                 val scope = path.select(remote) ?: throw IOException("No scoped LAN path.")
                                 val binding = opened.singleOrNull { it.matches(current, scope) }
-                                    ?: throw IOException("No open LAN listener for this target.")
+                                    ?: throw IOException("No scoped LAN discovery binding for this target.")
                                 fun verify() {
                                     outbound.check()
                                     val eligible = currentEndpoints()
@@ -368,17 +391,29 @@ internal object PeerLanSession {
                                 verify()
                                 val selected = binding.withProbeSocket { socket ->
                                     probeManualLan(socket, InetSocketAddress(remote, request.target.port), known + pin, ::verify)
+                                        ?.copy(sourceInterface = binding.endpoint.device)?.also {
+                                            candidates.observeManual(it, SystemClock.elapsedRealtime()) { binding.isOpen }
+                                        }
                                 }
                                 if (selected == null) feedback = ManualLanStatus.NO_REPLY
+                                else if (selected.acceptsIncomingPairing == false ||
+                                        candidates.explicitCapability(selected, SystemClock.elapsedRealtime()) == false)
+                                    feedback = ManualLanStatus.PEER_INITIATOR_ONLY
                                 else {
                                     choice = selected
                                     synchronized(gate) { requested = selected; probing = false }
                                     request.update(ManualLanStatus.CONNECTING)
                                     outbound.withChild { attempt ->
-                                        connect(binding, selected, attempt, ::verify) { shown = true }
+                                        connect(binding, selected, attempt, ::verify, beforeConnect = {
+                                            checkManualLanBeforeConnect({
+                                                candidates.explicitCapability(selected, SystemClock.elapsedRealtime())
+                                            }, ::verify, attempt)
+                                        }) { shown = true }
                                     }
                                     success()
                                 }
+                            } catch (_: PeerCannotReceivePairing) {
+                                feedback = ManualLanStatus.PEER_INITIATOR_ONLY
                             } catch (error: Exception) {
                                 val selected = choice
                                 if (selected != null && awaitCompetingInbound(selected, outbound, error)) return@execute
@@ -466,27 +501,24 @@ internal object PeerLanSession {
     } catch (_: SocketTimeoutException) { null }
 
     @RequiresApi(29)
-    private class Binding(val endpoint: Endpoint) : AutoCloseable {
+    private class Binding(val endpoint: Endpoint, private val allowFilteredIngress: Boolean) : AutoCloseable {
         private val gate = Any()
         private val index = Os.if_nametoindex(endpoint.device)
         @Volatile private var tcp: FileDescriptor? = null
         val discovery = DatagramSocket(null)
         val scanner = DatagramSocket(null)
         private val resources = LanBindingResources(::closeTcp, discovery, scanner)
+        @Volatile private var usesUdpFilter = false
         val isOpen get() = resources.isOpen
+        val acceptsIncomingPairing get() = isOpen && tcp != null
         init {
             try {
                 if (index <= 0) throw IOException("LAN pairing interface is no longer available.")
-                val fd = Os.socket(AF_INET, SOCK_STREAM or SOCK_NONBLOCK or SOCK_CLOEXEC, IPPROTO_TCP)
-                tcp = fd
-                bindDevice(fd)
-                Os.setsockoptInt(fd, SOL_SOCKET, SO_REUSEADDR, 1)
-                Os.bind(fd, endpoint.address, PORT)
-                Os.listen(fd, 4)
+                tcp = openTcp()
                 discovery.reuseAddress = true
                 discovery.soTimeout = 200
                 ParcelFileDescriptor.fromDatagramSocket(discovery).use {
-                    if (DescriptorIo.bindIngressInterface(it.fd, endpoint.device) != 0) throw IOException("Could not scope LAN discovery.")
+                    scopeUdpIngress(it.fd)
                 }
                 discovery.bind(InetSocketAddress(DISCOVERY_PORT))
                 scanner.broadcast = true
@@ -495,15 +527,35 @@ internal object PeerLanSession {
             } catch (error: Throwable) { close(); throw error }
         }
 
-        private val listening get() = isOpen && tcp != null && !discovery.isClosed
+        private fun openTcp(): FileDescriptor? {
+            var fd: FileDescriptor? = null
+            try {
+                val socket = Os.socket(AF_INET, SOCK_STREAM or SOCK_NONBLOCK or SOCK_CLOEXEC, IPPROTO_TCP)
+                fd = socket
+                ParcelFileDescriptor.dup(socket).use {
+                    val status = DescriptorIo.bindIngressInterface(it.fd, endpoint.device)
+                    if (status != 0) throw IOException("TCP interface bind errno=$status")
+                }
+                Os.setsockoptInt(socket, SOL_SOCKET, SO_REUSEADDR, 1)
+                Os.bind(socket, endpoint.address, PORT)
+                Os.listen(socket, 4)
+                fd = null // ownership passes to tcp only after listen succeeds
+                return socket
+            } catch (error: Exception) {
+                if (error !is IOException && error !is ErrnoException && error !is SecurityException) throw error
+                Log.w("CloverLan", "Scoped TCP pairing listener unavailable", error)
+                return null
+            } finally { fd?.let { runCatching { Os.close(it) } } }
+        }
 
-        fun matches(eligible: List<Endpoint>, scope: AutomaticLanPath.Scope?) = listening &&
+        fun matches(eligible: List<Endpoint>, scope: AutomaticLanPath.Scope?) = isOpen &&
+            (!usesUdpFilter || eligible.size == 1) &&
             matchesLanEndpoint(endpoint, eligible, routeMatches = scope != null && index == scope.index &&
                 endpoint.network == scope.network && endpoint.device == scope.device &&
                 endpoint.address == scope.local && endpoint.prefix == scope.prefix)
 
-        fun stillOpen(connectivity: ConnectivityManager) = listening &&
-            index == Os.if_nametoindex(endpoint.device) && endpoint in endpoints(connectivity)
+        fun stillOpen(eligible: List<Endpoint>) = isOpen && (!usesUdpFilter || eligible.size == 1) &&
+            index == Os.if_nametoindex(endpoint.device) && endpoint in eligible
 
         fun <T : AutoCloseable> ownDiscovery(resource: T): T = resources.own(resource)
         fun releaseDiscovery(resource: AutoCloseable) = resources.release(resource)
@@ -519,15 +571,21 @@ internal object PeerLanSession {
         private fun bindDatagram(socket: DatagramSocket) {
             endpoint.network.bindSocket(socket)
             ParcelFileDescriptor.fromDatagramSocket(socket).use {
-                if (DescriptorIo.bindIngressInterface(it.fd, endpoint.device) != 0) throw IOException("Could not scope LAN discovery.")
+                scopeUdpIngress(it.fd)
             }
             socket.bind(InetSocketAddress(endpoint.address, 0))
         }
 
-        private fun bindDevice(fd: FileDescriptor) {
-            ParcelFileDescriptor.dup(fd).use {
-                if (DescriptorIo.bindIngressInterface(it.fd, endpoint.device) != 0) throw IOException("Could not scope LAN pairing.")
-            }
+        // Multiple wildcard UDP sockets need kernel device binding for demultiplexing;
+        // a receive filter alone can't select the right socket before delivery.
+        private fun scopeUdpIngress(fd: Int) {
+            val status = DescriptorIo.bindIngressInterface(fd, endpoint.device)
+            if (status == 0) return
+            val fallback = allowFilteredIngress && (status == EPERM || status == EACCES)
+            val filterStatus = if (fallback) DescriptorIo.filterUdpIngressInterface(fd, index) else null
+            if (filterStatus == 0) { usesUdpFilter = true; return }
+            Log.w("CloverLan", "UDP interface bind errno=$status; filter errno=${filterStatus ?: "not attempted"}")
+            throw IOException("Could not scope LAN sockets.")
         }
 
         fun accept(admit: (InetAddress) -> Boolean): Socket? = synchronized(gate) {

@@ -1,12 +1,28 @@
 package com.everyonesoftware.clover.service.pairing
 
 import java.io.IOException
+import java.net.InetAddress
 import java.util.concurrent.CancellationException
 import org.junit.Assert.*
 import org.junit.Test
 
 class NearbyLanSelectionTest {
     private val cancellation = PairingCancellation()
+
+    @Test fun manualAdmissionChecksForNewExplicitFalseAfterSocketScopeSetupForEitherReplyVersion() {
+        for (capability in listOf(true, null)) {
+            val choice = PeerCandidate("Peer", "pin", InetAddress.getByName("192.168.1.8"),
+                acceptsIncomingPairing = capability)
+            val rows = LanCandidates(4)
+            rows.observe(choice, LanDiscoveryMethod.BROADCAST, 0)
+            assertTrue(rows.isSelectable(choice, 0))
+            // Socket setup completed; the next operation would start TCP.
+            rows.observe(choice.copy(acceptsIncomingPairing = false), LanDiscoveryMethod.BROADCAST, 1)
+            assertThrows(PeerCannotReceivePairing::class.java) {
+                checkManualLanBeforeConnect({ rows.explicitCapability(choice, 2) }, {}, cancellation)
+            }
+        }
+    }
 
     @Test fun retiredBindingOfQueuedSelectionDoesNotStartTcpOrPreventAHealthySelection() {
         val retired = LanBindingResources({})

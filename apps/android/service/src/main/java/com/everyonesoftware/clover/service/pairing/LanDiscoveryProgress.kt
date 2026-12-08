@@ -20,11 +20,13 @@ internal data class LanDiscoverySnapshot(
     val mdnsProbesSent: Int = 0,
     val mdnsReplies: Int = 0,
     val broadcasting: Boolean = scanning,
+    val initiatorOnly: Boolean = false,
 )
 
 /** Records only completed socket operations and validated incoming datagrams. */
 internal class LanDiscoveryProgress {
     private val listening = linkedMapOf<String, LanDiscoveryInterface>()
+    private val discovery = mutableSetOf<String>()
     private val scanners = mutableSetOf<String>()
     private val issues = mutableSetOf<LanDiscoveryIssue>()
     private var requestsSent = 0
@@ -44,8 +46,9 @@ internal class LanDiscoveryProgress {
     @Synchronized fun mdnsProbeSent() { mdnsProbesSent++ }
     @Synchronized fun mdnsReply() { mdnsReplies++ }
 
-    @Synchronized fun opened(binding: LanDiscoveryInterface, broadcasts: Boolean) {
-        listening[binding.name] = binding
+    @Synchronized fun opened(binding: LanDiscoveryInterface, broadcasts: Boolean, acceptsIncomingPairing: Boolean = true) {
+        discovery.add(binding.name)
+        if (acceptsIncomingPairing) listening[binding.name] = binding
         if (broadcasts) scanners.add(binding.name)
     }
 
@@ -61,6 +64,7 @@ internal class LanDiscoveryProgress {
     @Synchronized fun issue(issue: LanDiscoveryIssue) { issues.add(issue) }
     @Synchronized fun scannerStopped(name: String) { scanners.remove(name); issues.add(LanDiscoveryIssue.SCAN) }
     @Synchronized fun listenerStopped(name: String) {
+        discovery.remove(name)
         listening.remove(name)
         scanners.remove(name)
         issues.add(LanDiscoveryIssue.LISTENER)
@@ -71,6 +75,7 @@ internal class LanDiscoveryProgress {
         return LanDiscoverySnapshot(interfaces, listening.values.toList(), scanning,
             scanning && firstRequest?.let { now - it >= 30_000 } == true,
             requestsSent, repliesReceived, requestsReceived, repliesSent, lastRequestAt, issues.toSet(),
-            mdns.values.toSet(), mdnsProbesSent, mdnsReplies, scanners.isNotEmpty())
+            mdns.values.toSet(), mdnsProbesSent, mdnsReplies, scanners.isNotEmpty(),
+            initiatorOnly = discovery.isNotEmpty() && listening.isEmpty())
     }
 }

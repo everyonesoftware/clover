@@ -8,6 +8,50 @@ class LanCandidatesTest {
     private val first = PeerCandidate("First", "pin", InetAddress.getByName("192.168.1.8"))
     private val second = first.copy(address = InetAddress.getByName("192.168.1.9"))
 
+    @Test fun manualCapabilityUpdatesNearbyWithoutCreatingADiscoveryRowOrASelectableProof() {
+        val rows = LanCandidates(4)
+        rows.observe(first, LanDiscoveryMethod.BROADCAST, 0)
+        val cached = rows.live(1).single()
+        rows.observeManual(first.copy(acceptsIncomingPairing = false), 100) { true }
+        assertEquals(setOf(LanDiscoveryMethod.BROADCAST), rows.live(101).single().methods)
+        assertFalse(rows.isSelectable(cached, 101))
+        assertTrue(rows.live(3_501).isEmpty())
+        assertFalse(rows.isSelectable(cached, 3_501))
+        assertEquals(false, rows.explicitCapability(cached, 3_501))
+        assertNull(rows.explicitCapability(cached, 3_601))
+    }
+
+    @Test fun legacyRefreshRetainsExplicitCapabilityUntilTheLastEndpointProofExpires() {
+        val rows = LanCandidates(4)
+        rows.observe(first, LanDiscoveryMethod.BROADCAST, 0)
+        val cached = rows.live(1).single()
+        rows.observe(first.copy(acceptsIncomingPairing = false), LanDiscoveryMethod.MDNS, 2)
+        rows.observe(first, LanDiscoveryMethod.BROADCAST, 7_000)
+        assertEquals(false, rows.live(8_003).single().acceptsIncomingPairing)
+        assertFalse(rows.isSelectable(cached, 8_003))
+        assertTrue(rows.live(10_501).isEmpty())
+        rows.observe(first, LanDiscoveryMethod.BROADCAST, 10_502)
+        assertNull(rows.live(10_503).single().acceptsIncomingPairing)
+        assertTrue(rows.isSelectable(cached, 10_503))
+    }
+
+    @Test fun explicitFalseBeatsNewerLegacyProofAndBlocksAnAlreadySelectedRow() {
+        val rows = LanCandidates(4)
+        rows.observe(first, LanDiscoveryMethod.BROADCAST, 0)
+        val cached = rows.live(1).single()
+        rows.observe(first.copy(acceptsIncomingPairing = false), LanDiscoveryMethod.MDNS, 2)
+        rows.observe(first.copy(name = "Legacy"), LanDiscoveryMethod.BROADCAST, 3)
+        assertEquals(false, rows.live(4).single().acceptsIncomingPairing)
+        assertFalse(rows.isSelectable(cached, 4))
+
+        val otherLink = first.copy(sourceInterface = "ethernet")
+        rows.observe(otherLink, LanDiscoveryMethod.BROADCAST, 5)
+        assertTrue(rows.isSelectable(otherLink, 6))
+        rows.observe(first.copy(acceptsIncomingPairing = true), LanDiscoveryMethod.BROADCAST, 7)
+        assertEquals(true, rows.live(8).single().acceptsIncomingPairing)
+        assertTrue(rows.isSelectable(cached, 8))
+    }
+
     @Test fun oneIdentityReportsBothLiveProofMethodsForItsSelectedAddress() {
         val rows = LanCandidates(4)
         rows.observe(first, LanDiscoveryMethod.BROADCAST, 0)

@@ -95,7 +95,9 @@ internal sealed class TestPairingView : IPairingView
         foreach (var peer in peers)
         {
             if (!peerRequests.TryGetValue(peer, out var control))
-                peerRequests.Add(peer, control = Add(new TestControl(this, $"Request pairing with {peer.Name}", area, () => request(peer))));
+                peerRequests.Add(peer, control = peer.AcceptsIncomingPairing == false
+                    ? Add(new TestControl(this, $"{peer.Name}: Start pairing on this device", area))
+                    : Add(new TestControl(this, $"Request pairing with {peer.Name}", area, () => request(peer))));
             control.Enabled = canRequest;
         }
     }

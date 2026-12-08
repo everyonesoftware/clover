@@ -17,6 +17,8 @@ class ManualLanDiscoveryTest {
     private val other = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 2))
     private val pin = "A".repeat(64)
     private val known = "B".repeat(64)
+    private fun legacyReply(nonce: UUID, name: String, pin: String) = requireNotNull(PeerLanPackets.answer(
+        PeerLanPackets.Query(nonce, PeerLanPackets.Version.LEGACY), name, pin, true))
 
     @Test fun targetIsCanonicalLanIpv4WithAnIndependentUdpPort() {
         assertEquals(48554, ManualLanTarget.parse("192.168.1.2", "").port)
@@ -37,11 +39,11 @@ class ManualLanDiscoveryTest {
                 DatagramSocket(0, other).use { wrongSource ->
                     DatagramSocket(0, local).use { ephemeral ->
                         serve(listening, { query, nonce ->
-                            send(wrongSource, query, PeerLanPackets.reply(nonce, "Wrong address", pin))
-                            send(ephemeral, query, PeerLanPackets.reply(UUID.randomUUID(), "Wrong nonce", pin))
-                            send(ephemeral, query, PeerLanPackets.reply(nonce, "Oversized", pin) + 0.toByte())
-                            send(ephemeral, query, PeerLanPackets.reply(nonce, "Known identity", known))
-                            send(ephemeral, query, PeerLanPackets.reply(nonce, "Exact peer", pin))
+                            send(wrongSource, query, legacyReply(nonce, "Wrong address", pin))
+                            send(ephemeral, query, legacyReply(UUID.randomUUID(), "Wrong nonce", pin))
+                            send(ephemeral, query, legacyReply(nonce, "Oversized", pin) + 0.toByte())
+                            send(ephemeral, query, legacyReply(nonce, "Known identity", known))
+                            send(ephemeral, query, legacyReply(nonce, "Exact peer", pin))
                         }) {
                             val candidate = probeManualLan(client, InetSocketAddress(local, listening.localPort),
                                 setOf(known), {}, timeoutMs = 1_500)
@@ -57,7 +59,7 @@ class ManualLanDiscoveryTest {
         DatagramSocket(0, local).use { listening ->
             DatagramSocket(0, local).use { client ->
                 serve(listening, { query, _ ->
-                    send(listening, query, PeerLanPackets.reply(UUID.randomUUID(), "Unsolicited", pin))
+                    send(listening, query, legacyReply(UUID.randomUUID(), "Unsolicited", pin))
                 }) {
                     assertNull(probeManualLan(client, InetSocketAddress(local, listening.localPort),
                         emptySet(), {}, timeoutMs = 350))
@@ -72,13 +74,39 @@ class ManualLanDiscoveryTest {
             DatagramSocket(0, local).use { client ->
                 serve(listening, { query, nonce ->
                     live.set(false)
-                    send(listening, query, PeerLanPackets.reply(nonce, "Stale binding", pin))
+                    send(listening, query, legacyReply(nonce, "Stale binding", pin))
                 }) {
                     assertThrows(IOException::class.java) {
                         probeManualLan(client, InetSocketAddress(local, listening.localPort), emptySet(), {
                             if (!live.get()) throw IOException("Binding lost")
                         }, timeoutMs = 1_500)
                     }
+                }
+            }
+        }
+    }
+
+    @Test fun directedProbePrefersExplicitV4OverLegacyReplyAndCorrelatesVersion() {
+        DatagramSocket(0, local).use { listening ->
+            DatagramSocket(0, local).use { client ->
+                serve(listening, { legacy, legacyNonce ->
+                    send(listening, legacy, legacyReply(legacyNonce, "Legacy", pin))
+                    send(listening, legacy, legacyReply(legacyNonce, "Wrong version", pin).also { it[4] = 4 })
+                    val modern = DatagramPacket(ByteArray(119), 119)
+                    listening.receive(modern)
+                    assertEquals(4, modern.data[4].toInt())
+                    assertTrue(modern.data.copyOfRange(22, 119).all { it == 0.toByte() })
+                    val response = modern.data.copyOf()
+                    response[5] = 2
+                    response[22] = 6 // v4 false, length 6
+                    "Modern".toByteArray().copyInto(response, 23)
+                    ByteArray(32) { 0xAA.toByte() }.copyInto(response, 87)
+                    send(listening, modern, response)
+                }) {
+                    val candidate = probeManualLan(client, InetSocketAddress(local, listening.localPort),
+                        emptySet(), {}, timeoutMs = 800)
+                    assertEquals("Modern", candidate?.name)
+                    assertEquals(false, candidate?.acceptsIncomingPairing)
                 }
             }
         }
@@ -91,7 +119,7 @@ class ManualLanDiscoveryTest {
             val served = executor.submit {
                 val packet = DatagramPacket(ByteArray(PeerLanPackets.SIZE + 1), PeerLanPackets.SIZE + 1)
                 socket.receive(packet)
-                reply(packet, requireNotNull(PeerLanPackets.readQuery(packet.data.copyOf(packet.length))))
+                reply(packet, requireNotNull(PeerLanPackets.readQuery(packet.data.copyOf(packet.length))).nonce)
             }
             probe()
             served.get(3, TimeUnit.SECONDS)

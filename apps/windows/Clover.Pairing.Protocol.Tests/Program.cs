@@ -53,6 +53,7 @@ await AddDeviceSession(false, manual: true);
 Console.WriteLine("PASS exact-target custom UDP discovery feeds explicitly selected pinned TLS enrollment on a separate TCP port");
 await AddDeviceSession(false, manual: true, loseManualBinding: true);
 Console.WriteLine("PASS a retired manual discovery binding does not connect, prompt or save trust");
+await LanCapabilitySession();
 await RetiredTailSelection();
 Console.WriteLine("PASS a retired Tailscale candidate cannot fall back to LAN or open approval");
 await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
@@ -320,6 +321,68 @@ async Task SelectedIdentityMismatch()
     }
 }
 
+async Task LanCapabilitySession()
+{
+    using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+    var token = deadline.Token;
+    int index = System.Net.NetworkInformation.NetworkInterface.GetAllNetworkInterfaces().Single(n =>
+        n.NetworkInterfaceType == System.Net.NetworkInformation.NetworkInterfaceType.Loopback).GetIPProperties().GetIPv4Properties().Index;
+    var local = new PairingEndpoint(PairingMode.Lan, "local", "Local", new(IPAddress.Parse("127.0.0.21"), 24, index));
+    var remote = IPAddress.Parse("127.0.0.22");
+    using var destination = new TcpListener(remote, 0);
+    destination.Start();
+    int port = ((IPEndPoint)destination.LocalEndpoint).Port;
+    var scans = System.Threading.Channels.Channel.CreateUnbounded<IReadOnlyList<NearbyDevice>>();
+    var updates = System.Threading.Channels.Channel.CreateUnbounded<IReadOnlyList<PeerCandidate>>();
+    var selections = System.Threading.Channels.Channel.CreateUnbounded<PeerCandidate>();
+    var rearmed = System.Threading.Channels.Channel.CreateUnbounded<bool>();
+    var run = PeerPairingSession.RunAsync(hostIdentity, "Local", new HashSet<string>(), [local], _ => [local],
+        (_, peers) => updates.Writer.TryWrite(peers), ct =>
+        {
+            rearmed.Writer.TryWrite(true);
+            return selections.Reader.ReadAsync(ct).AsTask();
+        }, (_, _) => throw new Exception("A capability check opened approval"),
+        (_, _) => throw new Exception("A capability check saved trust"), token, port,
+        advertise: (_, _, _, _, ct) => Task.Delay(Timeout.InfiniteTimeSpan, ct), scan: (_, ct) => scans.Reader.ReadAsync(ct).AsTask());
+    try
+    {
+        await updates.Reader.ReadAsync(token); // initial empty snapshot
+        await rearmed.Reader.ReadAsync(token);
+        var legacy = new NearbyDevice("Remote", remote, Fingerprint(joinIdentity), DiscoveryScope: local.Scope);
+        scans.Writer.TryWrite([legacy]);
+        var oldSelection = (await updates.Reader.ReadAsync(token)).Single();
+        scans.Writer.TryWrite([legacy with { AcceptsIncomingPairing = false }]);
+        var passive = (await updates.Reader.ReadAsync(token)).Single();
+        Check(passive.AcceptsIncomingPairing == false, "The real session must publish an explicitly non-listening candidate.");
+        scans.Writer.TryWrite([legacy]);
+        Check((await updates.Reader.ReadAsync(token)).Single().AcceptsIncomingPairing == false,
+            "A subsequent legacy response must not downgrade v4 on a live binding.");
+        foreach (var selection in new[] { passive, oldSelection })
+        {
+            selections.Writer.TryWrite(selection);
+            using var check = CancellationTokenSource.CreateLinkedTokenSource(token);
+            var accepted = destination.AcceptTcpClientAsync(check.Token).AsTask();
+            var next = rearmed.Reader.ReadAsync(token).AsTask();
+            var first = await Task.WhenAny(accepted, next, run).WaitAsync(token);
+            Check(first == next && !accepted.IsCompleted, "Neither a passive row nor a stale legacy selection may start TCP.");
+            check.Cancel();
+            try { using var unexpected = await accepted; throw new Exception("TCP started for a passive device"); }
+            catch (OperationCanceledException) when (check.IsCancellationRequested) { }
+        }
+        scans.Writer.TryWrite([]);
+        Check((await updates.Reader.ReadAsync(token)).Count == 0, "An expired discovery proof must remove the row.");
+        scans.Writer.TryWrite([legacy]);
+        Check((await updates.Reader.ReadAsync(token)).Single().AcceptsIncomingPairing is null,
+            "A new legacy observation must not inherit a retired capability.");
+    }
+    finally
+    {
+        await deadline.CancelAsync();
+        try { await run; } catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+    }
+    Console.WriteLine("PASS LAN capability survives a v2 refresh, blocks stale selections, and resets after retirement");
+}
+
 async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false, bool manual = false, bool loseManualBinding = false)
 {
     using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -397,7 +460,8 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false, bool manu
     {
         var probe = await ready.Task.WaitAsync(deadline.Token);
         var candidate = await probe(b.Scope.Address, udpPort, deadline.Token);
-        Check(candidate == new PeerCandidate(b.Name, Fingerprint(joinIdentity), b.Scope.Address, a, Methods: PeerDiscoveryMethod.Manual),
+        Check(candidate == new PeerCandidate(b.Name, Fingerprint(joinIdentity), b.Scope.Address, a, Methods: PeerDiscoveryMethod.Manual,
+            AcceptsIncomingPairing: true),
             "The real unicast reply must carry the selected address, exact binding and peer fingerprint.");
         Check(!promptA.Task.IsCompleted && !promptB.Task.IsCompleted && savedA is null && savedB is null,
             "Discovery must not start TCP enrollment or save any trust without a selection.");

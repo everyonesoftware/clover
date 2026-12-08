@@ -17,6 +17,8 @@ Confirm the same six-digit code on both devices. QR tries scoped LAN first, then
 
 **Local Network** searches with UDP broadcast and Windows DNS-SD (mDNS) on eligible LAN adapters. mDNS only supplies an address for an exact UDP probe; neither a DNS-SD record nor a UDP reply establishes trust. Search and device details list methods with observed replies. If automatic discovery gets no reply, use **Manual** to enter the other device's local IPv4 address while **Add Device** remains open there. **Find device** sends a discovery request to UDP port **48554** by default. A matching device can be selected for pairing; the UDP port does not change the TCP pairing port or bypass the code confirmation.
 
+If a LAN device reports that it cannot receive pairing requests, its row says **Start pairing on this device** instead of offering **Request pairing**. Select this PC on that other device while **Add Device** remains open here. Older devices that do not report this capability remain selectable. The capability is only a discovery hint; it does not change the device identity check or the two confirmations.
+
 **Tailscale** searches for other Windows Clover Services with **Add Device** open. Both PCs must be connected through Tailscale and permit Clover’s UDP **48554** and TCP **48553** on that path. Clover checks the installed Tailscale client and daemon, then probes only known Windows node IPv4 addresses with exact routes on the selected tunnel. No DNS, subnet sweep, firewall changes, or LAN fallback is used by the Tailscale card. A reply is only a hint: select the device and confirm the same six-digit code on both PCs. For Android, or if search is unavailable, use the existing QR workflow.
 
 ## Check a saved connection after enrollment

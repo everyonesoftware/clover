@@ -4,11 +4,13 @@ using System.Text;
 namespace Clover.Service.Pairing;
 
 // A hint protocol, not authentication. Equal-sized requests and replies avoid
-// byte amplification. V2 includes a public certificate digest as a candidate hint; no secrets.
+// byte amplification. Peer packets carry only a public certificate digest as a candidate hint.
 internal static class PairingLanProtocol
 {
     private const int NameOffset = 23;
     private const int MaxNameBytes = 64;
+    private const byte CapabilityVersion = 4;
+    private const byte AcceptsIncomingFlag = 0x80;
     internal const int PacketSize = NameOffset + MaxNameBytes;
     internal const int PeerPacketSize = PacketSize + 32;
     private static readonly UTF8Encoding StrictUtf8 = new(false, true);
@@ -16,9 +18,20 @@ internal static class PairingLanProtocol
     internal static byte[] Query(Guid nonce) => Packet(1, nonce);
 
     internal static byte[] PeerQuery(Guid nonce, bool tailnet = false) => Packet(1, nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static byte[] CapabilityQuery(Guid nonce) => Packet(1, nonce, CapabilityVersion);
     internal static byte[] PeerReply(Guid nonce, string name, string fingerprint, bool tailnet = false)
+        => PeerReply(nonce, name, fingerprint, tailnet ? (byte)3 : (byte)2);
+
+    internal static byte[] CapabilityReply(Guid nonce, string name, string fingerprint, bool acceptsIncomingPairing)
     {
-        var packet = Packet(2, nonce, version: tailnet ? (byte)3 : (byte)2);
+        var packet = PeerReply(nonce, name, fingerprint, CapabilityVersion);
+        if (acceptsIncomingPairing) packet[22] |= AcceptsIncomingFlag;
+        return packet;
+    }
+
+    private static byte[] PeerReply(Guid nonce, string name, string fingerprint, byte version)
+    {
+        var packet = Packet(2, nonce, version);
         packet[22] = (byte)StrictUtf8.GetBytes(name.AsSpan(), packet.AsSpan(NameOffset, MaxNameBytes));
         if (Convert.FromHexString(fingerprint, packet.AsSpan(PacketSize), out _, out int written) !=
             System.Buffers.OperationStatus.Done || written != 32) throw new ArgumentException("Invalid peer digest.", nameof(fingerprint));
@@ -26,10 +39,24 @@ internal static class PairingLanProtocol
     }
     internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce, bool tailnet = false) =>
         TryReadQuery(packet, out nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static bool TryReadCapabilityQuery(ReadOnlySpan<byte> packet, out Guid nonce) =>
+        TryReadQuery(packet, out nonce, CapabilityVersion);
     internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint, bool tailnet = false)
+        => TryReadPeerReply(packet, nonce, out name, out fingerprint, tailnet ? (byte)3 : (byte)2);
+
+    internal static bool TryReadCapabilityReply(ReadOnlySpan<byte> packet, Guid nonce, out string name,
+        out string fingerprint, out bool acceptsIncomingPairing)
+    {
+        acceptsIncomingPairing = false;
+        if (!TryReadPeerReply(packet, nonce, out name, out fingerprint, CapabilityVersion)) return false;
+        acceptsIncomingPairing = (packet[22] & AcceptsIncomingFlag) != 0;
+        return true;
+    }
+
+    private static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint, byte version)
     {
         fingerprint = "";
-        if (!TryReadReply(packet, nonce, out name, version: tailnet ? (byte)3 : (byte)2) || !packet[PacketSize..].ContainsAnyExcept((byte)0)) return false;
+        if (!TryReadReply(packet, nonce, out name, version) || !packet[PacketSize..].ContainsAnyExcept((byte)0)) return false;
         fingerprint = Convert.ToHexString(packet[PacketSize..]);
         return true;
     }
@@ -57,7 +84,7 @@ internal static class PairingLanProtocol
     {
         name = "";
         if (!HasHeader(packet, 2, version) || new Guid(packet.Slice(6, 16), bigEndian: true) != nonce) return false;
-        int length = packet[22];
+        int length = version == CapabilityVersion ? packet[22] & ~AcceptsIncomingFlag : packet[22];
         if (length is < 1 or > MaxNameBytes || packet[(NameOffset + length)..PacketSize].ContainsAnyExcept((byte)0)) return false;
         try
         {

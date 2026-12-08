@@ -37,7 +37,7 @@
     <string name="pairing_manual_address_error">Enter a local IPv4 address, such as 192.168.1.20.</string>
     <string name="pairing_manual_port_error">Enter a UDP port from 1 through 65535.</string>
     <string name="pairing_manual_searching">Looking for this device…</string>
-    <string name="pairing_manual_unavailable">That address isn’t reachable through an open Local Network listener.</string>
+    <string name="pairing_manual_unavailable">That address isn’t reachable through Local Network discovery.</string>
     <string name="pairing_manual_no_reply">No reply from that address and UDP port. Check both and keep Add Device open on the other device.</string>
     <string name="pairing_manual_connection_failed">The device replied, but pairing couldn’t connect.</string>
     <string name="pairing_searching">Looking for new devices… Please wait.</string>
@@ -47,6 +47,10 @@
     <string name="pairing_lan_no_broadcast">Automatic discovery is unavailable. Try a QR code or enter an address.</string>
     <string name="pairing_lan_expired">Local network discovery ended. Reopen Add Device or try a QR code.</string>
     <string name="pairing_tap_peer">A Clover device replied. Select the device to request pairing.</string>
+    <string name="pairing_start_from_phone">This phone can’t receive Local Network pairing requests. Start pairing from this phone.</string>
+    <string name="pairing_peer_start_there">Start pairing from that device.</string>
+    <string name="pairing_peer_initiator_only">Can only start pairing</string>
+    <string name="pairing_no_receiving_peers">No nearby device can receive a pairing request.</string>
     <string name="pairing_lan_selection_stale">That device is no longer nearby. Choose another device or try again.</string>
     <string name="pairing_request_pairing">Request pairing</string>
     <string name="pairing_request_named">Request pairing with %1$s</string>

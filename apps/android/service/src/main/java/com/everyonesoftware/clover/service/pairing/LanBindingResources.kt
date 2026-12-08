@@ -2,7 +2,7 @@ package com.everyonesoftware.clover.service.pairing
 
 import java.io.IOException
 
-/** A binding is no longer discoverable once it cannot accept pairing connections. */
+/** Retiring an established binding closes all its discovery and TCP resources together. */
 internal class LanBindingResources(private val closeListener: () -> Unit, vararg discovery: AutoCloseable) : AutoCloseable {
     private val gate = Any()
     private val owned = discovery.toMutableSet()

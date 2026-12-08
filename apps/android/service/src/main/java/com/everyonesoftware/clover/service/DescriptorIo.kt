@@ -5,4 +5,5 @@ internal object DescriptorIo {
  init { System.loadLibrary("clover_descriptor_io") }
  @JvmStatic external fun makeNonblocking(fd: Int): Int
  @JvmStatic external fun bindIngressInterface(fd: Int, interfaceName: String): Int
+ @JvmStatic external fun filterUdpIngressInterface(fd: Int, index: Int): Int
 }

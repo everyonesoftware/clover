@@ -80,14 +80,17 @@ static async Task TestMdnsHints()
     {
         Check(scope == binding.Scope && address.Equals(target) && port == 48554 && !ct.IsCancellationRequested, "probe scope widened");
         Interlocked.Increment(ref probes);
-        return Task.FromResult<NearbyDevice?>(new("UDP device name", address, pin));
+        return Task.FromResult<NearbyDevice?>(new("UDP device name", address, pin, false));
     }
     var mdns = await PairingLanMdns.FindAsync([binding], Current, Browse, Probe, CancellationToken.None);
     Check(probes == 1 && mdns.Single().Name == "UDP device name" && mdns.Single().DiscoveryBinding == binding &&
-        mdns.Single().Methods == PeerDiscoveryMethod.Mdns, "mDNS must not become identity or skip the exact UDP round");
+        mdns.Single().Methods == PeerDiscoveryMethod.Mdns && mdns.Single().AcceptsIncomingPairing == false,
+        "mDNS must not become identity or skip the exact UDP capability reading");
     var udp = new PeerCandidate("Broadcast device", pin, Ip("192.168.68.52"), Methods: PeerDiscoveryMethod.Broadcast);
     var merged = PairingLanMdns.Merge([udp], mdns).Single();
     Check(merged == udp with { Methods = PeerDiscoveryMethod.Broadcast | PeerDiscoveryMethod.Mdns }, "merge by fingerprint and prefer the broadcast path");
+    Check(PairingLanMdns.Merge([udp with { Address = target, DiscoveryBinding = binding }], mdns)
+        .Single().AcceptsIncomingPairing == false, "unknown broadcast must not erase the v4 answer for the same binding");
     async Task<NearbyDevice?> Retire(PairingLanScope scope, IPAddress address, int port, TimeSpan window, CancellationToken ct)
     {
         var reply = await Probe(scope, address, port, window, ct);
@@ -252,7 +255,8 @@ static async Task TestUdpCore(string? fingerprint)
         var target = OperatingSystem.IsLinux() ? finder.Broadcast! : responder.Address;
         var devices = await PairingDiscovery.FindAsync([finder], _ => target, port, TimeSpan.FromMilliseconds(550), stop.Token,
             peerMode: fingerprint is not null);
-        Check(devices.Count == 1 && devices[0] == new NearbyDevice("Nearby PC", responder.Address, fingerprint),
+        Check(devices.Count == 1 && devices[0] == (fingerprint is null ? new NearbyDevice("Nearby PC", responder.Address)
+            : new NearbyDevice("Nearby PC", responder.Address, fingerprint, true, finder)),
             "discovery did not return the UDP sender address and display name");
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
@@ -317,7 +321,29 @@ static async Task TestManualUdp()
     byte[] oversized = [.. valid, 0];
     await reply.SendToAsync(oversized, SocketFlags.None, query.RemoteEndPoint, stop.Token);
     await reply.SendToAsync(valid, SocketFlags.None, query.RemoteEndPoint, stop.Token);
-    Check(await finding == new NearbyDevice("Exact device", target, pin), "accepted an invalid reply or lost the exact reply");
+    try { query = await destination.ReceiveFromAsync(request, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), receive.Token); }
+    catch (OperationCanceledException) { throw new Exception("Manual discovery did not send a v4 query alongside v2."); }
+    Check(query.ReceivedBytes == 119 && request[4] == 4 && request[5] == 1 && request.AsSpan(22).ToArray().All(b => b == 0),
+        "Manual discovery must send an equal-sized v4 query alongside the v2 query");
+    var capabilityNonce = new Guid(request.AsSpan(6, 16), bigEndian: true);
+    Check(capabilityNonce != Guid.Empty && capabilityNonce != nonce, "v4 must have its own fresh nonce");
+    var wrongVersion = PairingLanProtocol.PeerReply(nonce, "Wrong version", wrongPin);
+    wrongVersion[4] = 4;
+    wrongVersion[22] |= 0x80;
+    await reply.SendToAsync(wrongVersion, SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    var capability = PairingLanProtocol.PeerReply(capabilityNonce, "Exact device", pin);
+    capability[4] = 4; // A clear high bit explicitly says this device cannot receive pairing.
+    await reply.SendToAsync(capability, SocketFlags.None, query.RemoteEndPoint, stop.Token);
+    var found = await finding;
+    Check(found?.Name == "Exact device" && found.Address.Equals(target) && found.Fingerprint == pin &&
+        found.AcceptsIncomingPairing == false,
+        "a v2 reply must not hide the exact valid v4 capability, or accept a wrong-version nonce");
+
+    var legacyOnly = PairingDiscovery.ProbePeerAsync(finder, target, port, TimeSpan.FromMilliseconds(400), stop.Token);
+    var legacyQuery = await destination.ReceiveFromAsync(request, SocketFlags.None, new IPEndPoint(IPAddress.Any, 0), stop.Token);
+    Check(PairingLanProtocol.TryReadPeerQuery(request, out var legacyNonce), "An old device must still receive its original query");
+    await reply.SendToAsync(PairingLanProtocol.PeerReply(legacyNonce, "Old device", pin), SocketFlags.None, legacyQuery.RemoteEndPoint, stop.Token);
+    Check(await legacyOnly == new NearbyDevice("Old device", target, pin), "A v2-only device must remain selectable with unknown capability");
 
     Check(await PairingDiscovery.ProbePeerAsync(finder, target, port, TimeSpan.FromMilliseconds(120), stop.Token) is null,
         "an unanswered probe did not expire without a candidate");

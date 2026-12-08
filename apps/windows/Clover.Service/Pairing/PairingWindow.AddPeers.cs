@@ -103,16 +103,27 @@ internal sealed partial class PairingWindowController
             bool shown = tail ? tailSearch?.Peers?.Contains(candidate) == true :
                 manual ? manualCandidate is { } peer && candidate == WithNearbyMethods(peer) :
                 candidate.Fingerprint != manualCandidate?.Fingerprint && candidates.Contains(candidate);
-            if (!CanRequest() || !shown || !selection!.TrySetResult(candidate)) return;
+            if (candidate.AcceptsIncomingPairing == false || !CanRequest() || !shown || !selection!.TrySetResult(candidate)) return;
             selection = null;
             requestArea = tail ? PairingArea.Tailscale : manual ? PairingArea.Manual : PairingArea.LocalNetwork;
             (tail ? tailStatus! : manual ? manualStatus! : status).Text = "Waiting for a pairing response…";
             UpdateRequest();
         }
 
-        PeerCandidate WithNearbyMethods(PeerCandidate peer) => peer with { Methods = candidates
-            .Where(candidate => candidate.Fingerprint == peer.Fingerprint)
-            .Aggregate(peer.Methods, (methods, candidate) => methods | candidate.Methods) };
+        PeerCandidate WithNearbyMethods(PeerCandidate peer)
+        {
+            var observed = candidates.Where(candidate => candidate.Fingerprint == peer.Fingerprint).ToArray();
+            return peer with
+            {
+                Methods = observed.Aggregate(peer.Methods, (methods, candidate) => methods | candidate.Methods),
+                AcceptsIncomingPairing = observed.FirstOrDefault(candidate => candidate.Address.Equals(peer.Address) &&
+                    candidate.DiscoveryBinding == peer.ManualBinding && candidate.AcceptsIncomingPairing is not null)
+                    ?.AcceptsIncomingPairing ?? peer.AcceptsIncomingPairing
+            };
+        }
+
+        void ShowManualReply() => manualStatus!.Text = manualCandidate is { } peer && WithNearbyMethods(peer).AcceptsIncomingPairing == false
+            ? "The other device is not listening for pairing requests." : "A device replied. Select it to request pairing.";
 
         void FindDevice()
         {
@@ -147,9 +158,9 @@ internal sealed partial class PairingWindowController
                 probing = false;
                 if (requestArea is not null) { manualStatus!.Text = "Manual discovery stopped for the active pairing request."; return; }
                 manualCandidate = found;
-                manualStatus!.Text = errorNotice ?? (found is null
-                    ? "No eligible device replied. Check the address and port, and keep Add Device open on the other device."
-                    : "A device replied. Select it to request pairing.");
+                if (errorNotice is not null || found is null)
+                    manualStatus!.Text = errorNotice ?? "No eligible device replied. Check the address and port, and keep Add Device open on the other device.";
+                else ShowManualReply();
                 ShowDiscoveryStatus();
                 UpdateRequest();
             });
@@ -300,6 +311,12 @@ internal sealed partial class PairingWindowController
                     discoveryFailure = "No LAN pairing address could be opened. Check the local network and whether the pairing port is in use.";
                 }
                 ShowDiscoveryStatus();
+                if (manualCandidate is { } peer)
+                {
+                    // Keep the latest capability on the still-live Manual binding even if an automatic method stops reporting it.
+                    manualCandidate = peer with { AcceptsIncomingPairing = WithNearbyMethods(peer).AcceptsIncomingPairing };
+                    if (requestArea is null && !confirming) ShowManualReply();
+                }
                 UpdateRequest();
             });
         }
@@ -307,7 +324,9 @@ internal sealed partial class PairingWindowController
         void ShowDiscoveryStatus()
         {
             if (requestArea is not null || confirming || listenerAddresses.Length == 0) return;
-            status.Text = candidates.Any(p => p.Fingerprint != manualCandidate?.Fingerprint) ? "A Clover device replied. Select the device to request pairing."
+            var visible = candidates.Where(p => p.Fingerprint != manualCandidate?.Fingerprint).ToArray();
+            status.Text = visible.Any(p => p.AcceptsIncomingPairing != false) ? "A Clover device replied. Select the device to request pairing."
+                : visible.Length != 0 ? "The other devices are not listening for pairing requests."
                 : searchElapsed ? "No devices found yet. Still searching…" : "Looking for new devices… Please wait.";
         }
 
@@ -323,7 +342,7 @@ internal sealed partial class PairingWindowController
                 selection = next;
                 selectionToken = waiting;
                 if (requestArea == PairingArea.Manual && manualCandidate is not null)
-                    manualStatus!.Text = "A device replied. Select it to request pairing.";
+                    ShowManualReply();
                 requestArea = null;
                 ShowDiscoveryStatus();
                 ShowTailStatus();

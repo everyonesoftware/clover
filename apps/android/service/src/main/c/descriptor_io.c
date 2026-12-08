@@ -1,6 +1,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <jni.h>
+#include <linux/filter.h>
 #include <net/if.h>
 #include <string.h>
 #include <sys/socket.h>
@@ -39,4 +40,28 @@ Java_com_everyonesoftware_clover_service_DescriptorIo_bindIngressInterface(
     }
     (*env)->ReleaseStringUTFChars(env, interface_name, name);
     return status;
+}
+
+/* Classic socket filters can scope UDP ingress, but cannot substitute for
+ * SO_BINDTODEVICE on TCP. Lock the datagram filter before use. */
+JNIEXPORT jint JNICALL
+Java_com_everyonesoftware_clover_service_DescriptorIo_filterUdpIngressInterface(
+    JNIEnv *env, jclass klass, jint fd, jint index) {
+    (void)env;
+    (void)klass;
+    if (index <= 0) return EINVAL;
+    int type = 0;
+    socklen_t size = sizeof(type);
+    if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size) == -1) return errno;
+    if (type != SOCK_DGRAM) return EPROTOTYPE;
+    struct sock_filter code[] = {
+        BPF_STMT(BPF_LD | BPF_W | BPF_ABS, (unsigned)(SKF_AD_OFF + SKF_AD_IFINDEX)),
+        BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, (unsigned)index, 0, 1),
+        BPF_STMT(BPF_RET | BPF_K, ~0U),
+        BPF_STMT(BPF_RET | BPF_K, 0),
+    };
+    struct sock_fprog program = { sizeof(code) / sizeof(*code), code };
+    if (setsockopt(fd, SOL_SOCKET, SO_ATTACH_FILTER, &program, sizeof(program)) == -1) return errno;
+    int lock = 1;
+    return setsockopt(fd, SOL_SOCKET, SO_LOCK_FILTER, &lock, sizeof(lock)) == -1 ? errno : 0;
 }

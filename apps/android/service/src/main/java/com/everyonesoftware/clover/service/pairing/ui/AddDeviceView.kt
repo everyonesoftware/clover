@@ -139,17 +139,18 @@ internal class AddDeviceView(
         updateSearchInfo()
         if (locked || ended) return
         val hasSearchError = LanDiscoveryIssue.SCAN in readings.issues ||
-            (!readings.scanning && readings.listening.isEmpty())
+            (!readings.scanning && readings.listening.isEmpty() && !readings.initiatorOnly)
         status(when {
             selectionStale -> R.string.pairing_lan_selection_stale
-            peers.isNotEmpty() -> R.string.pairing_tap_peer
+            peers.any { it.acceptsIncomingPairing != false } -> R.string.pairing_tap_peer
+            peers.isNotEmpty() -> R.string.pairing_no_receiving_peers
             readings.quiet -> R.string.pairing_lan_quiet
             readings.scanning -> R.string.pairing_searching
             hasSearchError && readings.requestsSent > 0 -> R.string.pairing_lan_interrupted
             hasSearchError -> R.string.pairing_lan_start_failed
             MdnsBrowseState.STARTING in readings.mdns -> R.string.pairing_lan_starting
             else -> R.string.pairing_lan_no_broadcast
-        })
+        }, fromThisPhone = readings.initiatorOnly && !selectionStale)
         val ethernet = readings.interfaces.isNotEmpty() && readings.interfaces.all { it.adapter == LanAdapter.ETHERNET }
         searchGlyph.show(if (!readings.scanning && hasSearchError) R.drawable.ic_add_device_warning
             else if (ethernet) R.drawable.ic_add_device_ethernet else R.drawable.ic_add_device_wifi,
@@ -180,7 +181,7 @@ internal class AddDeviceView(
         ended = true
         if (manualBusy) manualUpdate(ManualLanStatus.UNAVAILABLE)
         snapshot = snapshot?.let { value ->
-            value.copy(listening = emptyList(), scanning = false, quiet = false, broadcasting = false,
+            value.copy(listening = emptyList(), scanning = false, quiet = false, broadcasting = false, initiatorOnly = false,
                 mdns = value.mdns.map {
                     if (it == MdnsBrowseState.ACTIVE || it == MdnsBrowseState.STARTING) MdnsBrowseState.STOPPED else it
                 }.toSet())
@@ -226,6 +227,7 @@ internal class AddDeviceView(
         manualMessage(when (result) {
             ManualLanStatus.UNAVAILABLE -> R.string.pairing_manual_unavailable
             ManualLanStatus.NO_REPLY -> R.string.pairing_manual_no_reply
+            ManualLanStatus.PEER_INITIATOR_ONLY -> R.string.pairing_peer_start_there
             ManualLanStatus.CONNECTING -> R.string.pairing_request_sent
             ManualLanStatus.CONNECTION_FAILED -> R.string.pairing_manual_connection_failed
         })
@@ -251,8 +253,8 @@ internal class AddDeviceView(
         manualPort.isEnabled = enabled
     }
 
-    private fun status(res: Int) {
-        val value = string(res)
+    private fun status(res: Int, fromThisPhone: Boolean = false) {
+        val value = if (fromThisPhone) "${string(res)}\n${string(R.string.pairing_start_from_phone)}" else string(res)
         if (progress.text != value) progress.text = value
     }
 
@@ -264,7 +266,12 @@ internal class AddDeviceView(
         for (peer in peers) {
             candidates.addView(row().apply {
                 addView(icon(R.drawable.ic_add_device_peer), LinearLayout.LayoutParams(dp(21), dp(21)))
-                addView(label(peer.name, 14f, bold = true), LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
+                addView(LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    addView(label(peer.name, 14f, bold = true))
+                    if (peer.acceptsIncomingPairing == false)
+                        addView(label(string(R.string.pairing_peer_initiator_only), 13f))
+                }, LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(8) })
                 val details = iconAction(R.drawable.ic_add_device_info, string(R.string.pairing_peer_info, peer.name)) {
                     val methods = peer.methods.sorted().joinToString(", ") {
                         string(when (it) {
@@ -279,12 +286,14 @@ internal class AddDeviceView(
                 }
                 peerActions += details
                 addView(details, touchTarget())
-                val pair = action(R.string.pairing_request_pairing) { request(peer) }.apply {
-                    isActivated = true
-                    contentDescription = string(R.string.pairing_request_named, peer.name)
+                if (peer.acceptsIncomingPairing != false) {
+                    val pair = action(R.string.pairing_request_pairing) { request(peer) }.apply {
+                        isActivated = true
+                        contentDescription = string(R.string.pairing_request_named, peer.name)
+                    }
+                    peerActions += pair
+                    addView(pair, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
                 }
-                peerActions += pair
-                addView(pair, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(4) })
             }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         updateActions()

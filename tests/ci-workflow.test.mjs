@@ -82,6 +82,13 @@ test('Android CI runs Browser unit behavior tests before packaging updates', () 
  assert.ok(android.indexOf(':browser:testDebugUnitTest') < android.indexOf('name: Build signed Android release APK'));
 });
 
+test('Android API 29 release gate requires the scoped LAN socket fixture', () => {
+ const android = job(workflow(), 'android');
+ const emulator = android.split('uses: reactivecircus/android-emulator-runner@')[1]?.split('      - name: Build signed Android release APK')[0] ?? '';
+ assert.match(emulator, /api-level: 29/);
+ assert.match(emulator, /validate-device\.sh emulator-5554\n\s+bash -o pipefail -c 'node apps\/android\/validate-lan-capability\.mjs emulator-5554 false/);
+});
+
 test('Android updater fixtures are built before instrumentation with the code-1 debug baseline', () => {
  const android = job(workflow(), 'android');
  const fixtures = android.indexOf('bash apps/android/build-update-fixtures.sh');

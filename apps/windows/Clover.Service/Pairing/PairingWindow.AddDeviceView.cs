@@ -13,7 +13,7 @@ internal sealed partial class PairingWindow
     private sealed partial class DevicesView
     {
         private readonly Dictionary<PairingArea, StackPanel> addDeviceActions = [];
-        private readonly Dictionary<PeerCandidate, (Border Row, Button Request, Flyout Info)> addDevicePeers = [];
+        private readonly Dictionary<PeerCandidate, (Border Row, Button? Request, Flyout Info)> addDevicePeers = [];
         private Flyout? addDeviceInfo;
         private readonly Dictionary<PairingArea, Border> searchOutlines = [];
         private readonly Dictionary<PairingArea, Storyboard> searchPulses = [];
@@ -80,7 +80,7 @@ internal sealed partial class PairingWindow
                     candidate.ManualBinding is null ? PairingArea.LocalNetwork : PairingArea.Manual) == area).ToArray())
             {
                 var (row, button, info) = addDevicePeers[peer];
-                restoreFocus |= button.FocusState != FocusState.Unfocused || ReferenceEquals(addDeviceInfo, info) ||
+                restoreFocus |= (button is not null && button.FocusState != FocusState.Unfocused) || ReferenceEquals(addDeviceInfo, info) ||
                     row.Child is Grid grid && grid.Children.OfType<Button>().Any(b => b.FocusState != FocusState.Unfocused);
                 if (ReferenceEquals(addDeviceInfo, info)) info.Hide();
                 rows.Children.Remove(row);
@@ -102,18 +102,29 @@ internal sealed partial class PairingWindow
                         (method.Length == 0 ? "" : $"Discovered via: {method}\n") + $"Device IPv4: {candidate.Address}\nIdentity: Not yet verified");
                     Grid.SetColumn(info, 2);
                     line.Children.Add(info);
-                    var pair = new Button { Content = "Request pairing", Style = ServiceStyle("ServicePrimaryButton"),
-                        MinHeight = 38, VerticalAlignment = VerticalAlignment.Center };
-                    AutomationProperties.SetName(pair, $"Request pairing with {candidate.Name}");
-                    pair.Click += (_, _) => request(candidate);
-                    Grid.SetColumn(pair, 3);
-                    line.Children.Add(pair);
+                    Button? pair = null;
+                    if (candidate.AcceptsIncomingPairing == false)
+                    {
+                        var guidance = new TextBlock { Text = "Start pairing on this device", TextWrapping = TextWrapping.Wrap,
+                            MaxWidth = 130, VerticalAlignment = VerticalAlignment.Center, Style = ServiceStyle("AddDeviceStatus") };
+                        Grid.SetColumn(guidance, 3);
+                        line.Children.Add(guidance);
+                    }
+                    else
+                    {
+                        pair = new Button { Content = "Request pairing", Style = ServiceStyle("ServicePrimaryButton"),
+                            MinHeight = 38, VerticalAlignment = VerticalAlignment.Center };
+                        AutomationProperties.SetName(pair, $"Request pairing with {candidate.Name}");
+                        pair.Click += (_, _) => request(candidate);
+                        Grid.SetColumn(pair, 3);
+                        line.Children.Add(pair);
+                    }
                     var row = new Border { Style = ServiceStyle("AddDevicePeer"), Child = line };
                     item = (row, pair, flyout);
                     rows.Children.Add(row);
                     addDevicePeers.Add(candidate, item);
                 }
-                item.Request.IsEnabled = canRequest;
+                if (item.Request is { } requestButton) requestButton.IsEnabled = canRequest;
             }
             if (restoreFocus && C<ContentControl>("WorkflowBack").Content is Button back)
                 back.Focus(FocusState.Programmatic);

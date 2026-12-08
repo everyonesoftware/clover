@@ -36,7 +36,8 @@ internal static class PairingLanMdns
                         var reply = await probe(binding.Scope, ip, PairingDiscovery.UdpPort, TimeSpan.FromMilliseconds(800), ct).ConfigureAwait(false);
                         ct.ThrowIfCancellationRequested();
                         return reply is { Fingerprint: { } pin } && reply.Address.Equals(ip) && Allows(binding, ip, current)
-                            ? new PeerCandidate(reply.Name, pin, ip, DiscoveryBinding: binding, Methods: PeerDiscoveryMethod.Mdns) : null;
+                            ? new PeerCandidate(reply.Name, pin, ip, DiscoveryBinding: binding, Methods: PeerDiscoveryMethod.Mdns,
+                                AcceptsIncomingPairing: reply.AcceptsIncomingPairing) : null;
                     }
                     catch (Exception error) when (OptionalFailure(error)) { return null; }
                 })).ConfigureAwait(false);
@@ -64,7 +65,15 @@ internal static class PairingLanMdns
 
     internal static IReadOnlyList<PeerCandidate> Merge(IReadOnlyList<PeerCandidate> broadcast, IReadOnlyList<PeerCandidate> mdns) =>
         broadcast.Concat(mdns).GroupBy(candidate => candidate.Fingerprint, StringComparer.Ordinal)
-            .Select(group => group.First() with { Methods = group.Aggregate(PeerDiscoveryMethod.None, (methods, peer) => methods | peer.Methods) })
+            .Select(group =>
+            {
+                // Prefer a usable route; keep the original broadcast preference among equally usable routes.
+                var preferred = group.Select(peer => peer with { AcceptsIncomingPairing = group.FirstOrDefault(other =>
+                    other.Address.Equals(peer.Address) && other.DiscoveryBinding == peer.DiscoveryBinding &&
+                    other.AcceptsIncomingPairing is not null)?.AcceptsIncomingPairing })
+                    .OrderBy(peer => peer.AcceptsIncomingPairing == false).First();
+                return preferred with { Methods = group.Aggregate(PeerDiscoveryMethod.None, (methods, peer) => methods | peer.Methods) };
+            })
             .OrderBy(peer => peer.Name, StringComparer.OrdinalIgnoreCase).ThenBy(peer => peer.Fingerprint, StringComparer.Ordinal).ToArray();
 
     internal static string Describe(PeerDiscoveryMethod methods) => string.Join(", ", new[]

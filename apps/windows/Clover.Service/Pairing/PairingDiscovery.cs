@@ -5,11 +5,12 @@ using System.Net.Sockets;
 namespace Clover.Service.Pairing;
 
 // Display-only discovery result. The address and name do not establish identity.
-internal sealed record NearbyDevice(string Name, IPAddress Address, string? Fingerprint = null);
+internal sealed record NearbyDevice(string Name, IPAddress Address, string? Fingerprint = null,
+    bool? AcceptsIncomingPairing = null, PairingLanScope? DiscoveryScope = null);
 [Flags]
 internal enum PeerDiscoveryMethod { None = 0, Broadcast = 1, Mdns = 2, Manual = 4, Tailscale = 8 }
 internal sealed record PeerCandidate(string Name, string Fingerprint, IPAddress Address, PairingEndpoint? ManualBinding = null,
-    PairingEndpoint? DiscoveryBinding = null, PeerDiscoveryMethod Methods = PeerDiscoveryMethod.None)
+    PairingEndpoint? DiscoveryBinding = null, PeerDiscoveryMethod Methods = PeerDiscoveryMethod.None, bool? AcceptsIncomingPairing = null)
 {
     internal PairingMode Mode => DiscoveryBinding?.Mode ?? PairingMode.Lan;
 }
@@ -88,7 +89,7 @@ internal static class PairingDiscovery
 
     internal static async Task AdvertiseAsync(string name, CancellationToken ct, PairingEndpoint? endpoint = null,
         IReadOnlyList<PairingLanScope>? peerScopes = null, string? fingerprint = null, Action? ready = null,
-        Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null)
+        Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null, Func<PairingLanScope, IPAddress, bool>? lanLive = null)
     {
         ct.ThrowIfCancellationRequested();
         var scopes = peerScopes ?? (endpoint is null ? PairingLanScope.Current() : new[] { endpoint.Scope });
@@ -98,11 +99,12 @@ internal static class PairingDiscovery
         socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
         socket.Bind(new IPEndPoint(IPAddress.Any, UdpPort));
         ready?.Invoke();
-        await AdvertiseAsync(name, scopes, socket, ct, fingerprint, tailQuery).ConfigureAwait(false);
+        await AdvertiseAsync(name, scopes, socket, ct, fingerprint, tailQuery, lanLive).ConfigureAwait(false);
     }
 
     internal static async Task AdvertiseAsync(string name, IReadOnlyList<PairingLanScope> scopes, Socket socket,
-        CancellationToken ct, string? fingerprint = null, Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null)
+        CancellationToken ct, string? fingerprint = null, Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null,
+        Func<PairingLanScope, IPAddress, bool>? lanLive = null)
     {
         string label = PairingLanProtocol.DisplayName(name);
         var packet = new byte[(fingerprint is null ? PairingLanProtocol.PacketSize : PairingLanProtocol.PeerPacketSize) + 1];
@@ -127,8 +129,11 @@ internal static class PairingDiscovery
                     }
                     continue;
                 }
-                bool valid = fingerprint is null ? PairingLanProtocol.TryReadQuery(packet.AsSpan(0, query.ReceivedBytes), out Guid nonce)
-                    : PairingLanProtocol.TryReadPeerQuery(packet.AsSpan(0, query.ReceivedBytes), out nonce);
+                Guid nonce = default;
+                bool capability = fingerprint is not null &&
+                    PairingLanProtocol.TryReadCapabilityQuery(packet.AsSpan(0, query.ReceivedBytes), out nonce);
+                bool valid = capability || (fingerprint is null ? PairingLanProtocol.TryReadQuery(packet.AsSpan(0, query.ReceivedBytes), out nonce)
+                    : PairingLanProtocol.TryReadPeerQuery(packet.AsSpan(0, query.ReceivedBytes), out nonce));
                 if (!valid) continue;
 
                 // Check the ingress adapter, destination and source together. A matching
@@ -137,7 +142,7 @@ internal static class PairingDiscovery
                 {
                     if (query.PacketInformation.Interface != scope.InterfaceIndex || !scope.ContainsHost(peer.Address) ||
                         !(scope.Address.Equals(query.PacketInformation.Address) ||
-                          Equals(scope.Broadcast, query.PacketInformation.Address))) continue;
+                          Equals(scope.Broadcast, query.PacketInformation.Address)) || lanLive?.Invoke(scope, peer.Address) == false) continue;
                     try
                     {
                         if (!replies.TryGetValue(scope, out var replySocket))
@@ -146,6 +151,7 @@ internal static class PairingDiscovery
                             replies.Add(scope, replySocket);
                         }
                         byte[] response = fingerprint is null ? PairingLanProtocol.Reply(nonce, label)
+                            : capability ? PairingLanProtocol.CapabilityReply(nonce, label, fingerprint, acceptsIncomingPairing: true)
                             : PairingLanProtocol.PeerReply(nonce, label, fingerprint);
                         await replySocket.SendToAsync(response, SocketFlags.None, peer, ct)
                             .ConfigureAwait(false);
@@ -198,25 +204,37 @@ internal static class PairingDiscovery
         bool tailnet = tailLive is not null;
         using var socket = OpenUdp(scope, broadcast: false, receivePackets: true, mode: tailnet ? PairingMode.Tailscale : PairingMode.Lan);
         Guid nonce = Guid.NewGuid();
+        Guid capabilityNonce = tailnet ? default : Guid.NewGuid();
+        NearbyDevice? legacy = null;
         var packet = new byte[PairingLanProtocol.PeerPacketSize + 1];
         try
         {
             if (tailLive is not null && !tailLive()) return null;
             await socket.SendToAsync(PairingLanProtocol.PeerQuery(nonce, tailnet), SocketFlags.None, new IPEndPoint(target, port), token)
                 .ConfigureAwait(false);
+            if (!tailnet)
+                await socket.SendToAsync(PairingLanProtocol.CapabilityQuery(capabilityNonce), SocketFlags.None, new IPEndPoint(target, port), token)
+                    .ConfigureAwait(false);
             while (true)
             {
                 var received = await ReceiveAsync(socket, packet, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (received is { } reply && reply.RemoteEndPoint is IPEndPoint sender && sender.Address.Equals(target) &&
                     (!tailnet || sender.Port == port) &&
-                    reply.PacketInformation.Interface == scope.InterfaceIndex && scope.Address.Equals(reply.PacketInformation.Address) &&
-                    PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out var name, out var pin, tailnet) &&
-                    (tailLive is null || tailLive()))
-                    return new NearbyDevice(name, target, pin);
+                    reply.PacketInformation.Interface == scope.InterfaceIndex && scope.Address.Equals(reply.PacketInformation.Address))
+                {
+                    if (!tailnet && PairingLanProtocol.TryReadCapabilityReply(packet.AsSpan(0, reply.ReceivedBytes), capabilityNonce,
+                        out var name, out var pin, out var accepts))
+                        return new NearbyDevice(name, target, pin, accepts);
+                    if (PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name, out pin, tailnet))
+                    {
+                        if (tailLive is not null) return tailLive() ? new NearbyDevice(name, target, pin) : null;
+                        legacy ??= new NearbyDevice(name, target, pin);
+                    }
+                }
             }
         }
-        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested) { return null; }
+        catch (OperationCanceledException) when (deadline.IsCancellationRequested && !ct.IsCancellationRequested) { return legacy; }
     }
 
     internal static async Task<IReadOnlyList<NearbyDevice>> FindAsync(IReadOnlyList<PairingLanScope> scopes,
@@ -226,9 +244,7 @@ internal static class PairingDiscovery
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(window);
         var localAddresses = scopes.Select(s => s.Address).ToHashSet();
-        var devices = new Dictionary<IPAddress, NearbyDevice>();
-        Guid nonce = Guid.NewGuid();
-        var solicitation = peerMode ? PairingLanProtocol.PeerQuery(nonce) : PairingLanProtocol.Query(nonce);
+        var devices = new Dictionary<(IPAddress Address, string? Fingerprint, PairingLanScope? Scope), NearbyDevice>();
         var targets = scopes.Select(scope => (Scope: scope, Target: destination(scope)))
             .Where(probe => probe.Target is not null)
             .Distinct()
@@ -244,8 +260,14 @@ internal static class PairingDiscovery
             {
                 deadline.Token.ThrowIfCancellationRequested();
                 using var socket = OpenUdp(scope, broadcast: true);
+                Guid nonce = Guid.NewGuid();
+                Guid capabilityNonce = peerMode ? Guid.NewGuid() : default;
+                var solicitation = peerMode ? PairingLanProtocol.PeerQuery(nonce) : PairingLanProtocol.Query(nonce);
                 await socket.SendToAsync(solicitation, SocketFlags.None, new IPEndPoint(target, port), deadline.Token)
                     .ConfigureAwait(false);
+                if (peerMode)
+                    await socket.SendToAsync(PairingLanProtocol.CapabilityQuery(capabilityNonce), SocketFlags.None,
+                        new IPEndPoint(target, port), deadline.Token).ConfigureAwait(false);
                 var packet = new byte[(peerMode ? PairingLanProtocol.PeerPacketSize : PairingLanProtocol.PacketSize) + 1];
                 while (!deadline.IsCancellationRequested)
                 {
@@ -255,12 +277,23 @@ internal static class PairingDiscovery
                         !scope.Address.Equals(reply.PacketInformation.Address) || localAddresses.Contains(sender.Address) ||
                         !scope.ContainsHost(sender.Address)) continue;
                     string? fingerprint = null;
-                    bool valid = peerMode ? PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out string name, out fingerprint)
-                        : PairingLanProtocol.TryReadReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name);
+                    string name = "";
+                    bool accepts = false;
+                    bool capability = peerMode && PairingLanProtocol.TryReadCapabilityReply(packet.AsSpan(0, reply.ReceivedBytes),
+                        capabilityNonce, out name, out fingerprint, out accepts);
+                    bool valid = capability || (peerMode ? PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name, out fingerprint)
+                        : PairingLanProtocol.TryReadReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name));
                     if (!valid) continue;
                     lock (devices)
                     {
-                        if (devices.Count < MaxResults) devices.TryAdd(sender.Address, new NearbyDevice(name, sender.Address, fingerprint));
+                        PairingLanScope? binding = peerMode ? scope : null;
+                        var key = (sender.Address, fingerprint, binding);
+                        var device = new NearbyDevice(name, sender.Address, fingerprint, capability ? accepts : null, binding);
+                        if (devices.TryGetValue(key, out var previous))
+                        {
+                            if (capability && previous.AcceptsIncomingPairing is null) devices[key] = device;
+                        }
+                        else if (devices.Count < MaxResults) devices.Add(key, device);
                     }
                 }
             }
