@@ -35,9 +35,16 @@ internal static class PairingDiscovery
 
     internal static bool IsLocalPeer(IPAddress address) => FindScope(address, PairingLanScope.Current()) is not null;
 
-    internal static TcpListener ListenManual(PairingEndpoint? endpoint, int port)
+    internal sealed class PairingTcpListener(IPAddress address, int port) : TcpListener(address, port)
     {
-        var listener = new TcpListener(endpoint?.Scope.Address ?? IPAddress.Any, port) { ExclusiveAddressUse = true };
+        // Server is not a read-only accessor on all runtimes: it can reapply
+        // ExclusiveAddressUse, which is illegal once the socket is bound.
+        internal bool IsListening => Active;
+    }
+
+    internal static PairingTcpListener ListenManual(PairingEndpoint? endpoint, int port)
+    {
+        var listener = new PairingTcpListener(endpoint?.Scope.Address ?? IPAddress.Any, port) { ExclusiveAddressUse = true };
         try
         {
             if (endpoint is not null) SetOutgoingInterface(listener.Server, endpoint.Scope.InterfaceIndex);

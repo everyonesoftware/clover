@@ -9,6 +9,41 @@ using Clover.Service.Pairing;
 
 internal static class PeerSessionTransportTests
 {
+    internal static async Task LiveLanResponderAsync(X509Certificate2 identity)
+    {
+        using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var host = Lan(1);
+        var sender = Lan(2);
+        bool current = true;
+        var diagnostics = new AddDeviceDiagnostics();
+        var run = PeerPairingSession.RunAsync(identity, "Fixture", new HashSet<string>(), [host],
+            endpoint => Volatile.Read(ref current) ? [endpoint] : [], (_, _) => { },
+            ct => Signal<PeerCandidate>().Task.WaitAsync(ct), (_, _) => throw new Exception("Unexpected confirmation"),
+            (_, _) => throw new Exception("Unexpected save"), stop.Token, port: Reserve(host),
+            scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]), diagnostics: diagnostics);
+        try
+        {
+            var reply = await Probe();
+            Need(reply is { AcceptsIncomingPairing: true } && reply.Address.Equals(host.Scope.Address) &&
+                reply.Fingerprint == identity.GetCertHashString(HashAlgorithmName.SHA256) && !run.IsCompleted,
+                "A real scoped query must get a reply from the running Add Device session, without stopping it");
+            Volatile.Write(ref current, false);
+            Need(await Probe() is null && !run.IsCompleted,
+                "The responder must not advertise a retired LAN scope or stop the session");
+        }
+        finally
+        {
+            await stop.CancelAsync();
+            try { await run; }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+        }
+        Need(diagnostics.Report().Contains("First session failure: None recorded"), "No responder failure may be recorded");
+        Console.WriteLine("PASS real Add Device responder advertises a live exclusive TCP listener and rejects retired LAN scope");
+
+        Task<NearbyDevice?> Probe() => PairingDiscovery.ProbePeerAsync(sender.Scope, host.Scope.Address,
+            PairingDiscovery.UdpPort, TimeSpan.FromMilliseconds(650), stop.Token);
+    }
+
     internal static async Task DiscoveryDiagnosticsAsync(X509Certificate2 identity)
     {
         using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(8));

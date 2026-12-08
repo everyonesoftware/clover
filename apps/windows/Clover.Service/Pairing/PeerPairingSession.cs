@@ -33,7 +33,7 @@ internal static partial class PeerPairingSession
         PairingTailscaleSearch? tailSearch = null, Action<TailscaleSearchUpdate>? tailUpdate = null,
         AddDeviceDiagnostics? diagnostics = null)
     {
-        var listeners = new List<(PairingEndpoint Endpoint, TcpListener Listener)>();
+        var listeners = new List<(PairingEndpoint Endpoint, PairingDiscovery.PairingTcpListener Listener)>();
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
         var token = lifetime.Token;
@@ -83,7 +83,7 @@ internal static partial class PeerPairingSession
             workers.Add(GuardAsync("LAN UDP responder", () => advertise is null
                 ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: UdpReady, tailQuery: tailQuery,
                     lanLive: (scope, peer) => listeners.Any(bound => bound.Endpoint.Scope == scope &&
-                        bound.Listener.Server.IsBound && PairingLanMdns.Allows(bound.Endpoint, peer, current)),
+                        bound.Listener.IsListening && PairingLanMdns.Allows(bound.Endpoint, peer, current)),
                     reportFault: diagnostics is null ? null : diagnostics.Stop)
                 : advertise(name, scopes, localPin, UdpReady, token)));
             if (listeners.Count != 0) workers.Add(GuardAsync("LAN UDP broadcast scan", ScanAsync));

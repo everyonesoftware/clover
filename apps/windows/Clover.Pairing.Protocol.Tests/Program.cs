@@ -59,6 +59,7 @@ Console.WriteLine("PASS a retired Tailscale candidate cannot fall back to LAN or
 await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
 await PeerSessionTransportTests.RetireInboundAsync(hostIdentity, joinIdentity);
 await PeerSessionTransportTests.DiscoveryDiagnosticsAsync(hostIdentity);
+await PeerSessionTransportTests.LiveLanResponderAsync(hostIdentity);
 await ProtocolFailures.RunAsync(hostIdentity, joinIdentity, network, Connect);
 using (var freshIdentity = CreateIdentity())
 {
