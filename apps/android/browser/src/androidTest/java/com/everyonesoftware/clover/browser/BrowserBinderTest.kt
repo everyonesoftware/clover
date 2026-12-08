@@ -4,6 +4,9 @@ import android.os.ParcelFileDescriptor
 import androidx.compose.ui.test.*
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.platform.app.InstrumentationRegistry
 import com.everyonesoftware.clover.client.CloverConnection
 import org.json.JSONObject
@@ -36,8 +39,15 @@ class BrowserBinderTest {
    bitmap.recycle()
   }
   compose.onNode(itemCard).assertIsDisplayed()
-  assertTrue(InstrumentationRegistry.getInstrumentation().uiAutomation.performGlobalAction(android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_BACK))
-  compose.waitForIdle()
+  val window = compose.activity.window
+  val decor = window.decorView
+  val ime = WindowInsetsCompat.Type.ime()
+  // System Back can finish the Activity when no software keyboard is showing.
+  compose.runOnIdle { WindowCompat.getInsetsController(window, decor).hide(ime) }
+  compose.waitUntil(10_000) {
+   compose.runOnIdle { ViewCompat.getRootWindowInsets(decor)?.isVisible(ime) == false }
+  }
+  compose.onNode(itemCard).assertIsDisplayed()
   snapshot("items-grid")
   compose.onNode(itemCard).performClick()
   compose.waitUntil(30_000) { compose.onAllNodesWithText("Attributes").fetchSemanticsNodes().isNotEmpty() }
