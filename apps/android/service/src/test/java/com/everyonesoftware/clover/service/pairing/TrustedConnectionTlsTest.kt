@@ -61,6 +61,112 @@ class TrustedConnectionTlsTest {
         }
     }
 
+    @Test fun overviewUsesOwnAlpnMutualPinsAndExactFrames() {
+        for (version in listOf("TLSv1.2", "TLSv1.3")) {
+            for (id in listOf(network, UUID(0, 0))) {
+                val request = if (id == network) reply else "0100000000000000000000000000000000".unhex()
+                withOverviewResponder(id, grant = null) { port ->
+                    androidResponderClient(port, host, "clover-device-overview/1", version) { tls ->
+                        tls.outputStream.write(request)
+                        assertArrayEquals("000000".unhex(), tls.inputStream.readNBytes(3))
+                        assertEquals(-1, tls.inputStream.read())
+                    }
+                }
+            }
+        }
+        withOverviewResponder(network, grant = Any()) { port ->
+            Socket(loopback, port).use { raw ->
+                raw.soTimeout = 3_000
+                assertEquals(OverviewReply.Snapshot(DeviceHardware(model = "Fixture")),
+                    TrustedConnection.overview(raw, host.manager, host.certificate, PairingPeer("Android", client.pin, network),
+                        PairingCancellation(), ConnectionVerification()) {})
+            }
+        }
+    }
+
+    @Test fun overviewRejectsWrongUuidPinsAndCheckAlpn() {
+        withOverviewResponder(network, grant = null, reject = true) { port ->
+            androidResponderClient(port, host, DeviceOverview.ALPN, "TLSv1.2") { tls ->
+                tls.outputStream.write("0100000000000000000000000000000000".unhex())
+                assertEquals(-1, tls.inputStream.read())
+            }
+        }
+        for ((identity, protocol) in listOf(client to DeviceOverview.ALPN, host to TrustedConnection.ALPN)) {
+            withOverviewResponder(network, grant = null, reject = true) { port ->
+                assertThrows(IOException::class.java) {
+                    androidResponderClient(port, identity, protocol, "TLSv1.2") { error("Unexpected handshake success") }
+                }
+            }
+        }
+        withOverviewResponder(network, grant = null, reject = true) { port ->
+            rejectsWithoutFallback {
+                Socket(loopback, port).use { raw ->
+                    raw.soTimeout = 3_000
+                    TrustedConnection.overview(raw, host.manager, host.certificate, PairingPeer("Wrong peer", host.pin, network),
+                        PairingCancellation(), ConnectionVerification()) {}
+                }
+            }
+        }
+    }
+
+    @Test fun sharedOverviewListenerUsesAuthenticatedLeafForUuidAndGrant() {
+        val serverIdentity = generate("overview-server")
+        val legacy = PairingPeer("Same display name", host.pin, network)
+        val roleFree = PairingPeer("Same display name", client.pin, emptyNetwork)
+        val peers = listOf(legacy, roleFree).associateBy { it.fingerprint }
+        val token = Any()
+        ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 3_000
+            val task = FutureTask {
+                repeat(3) { index ->
+                    server.accept().use { socket ->
+                        val serve = {
+                            TrustedConnection.serveOverview(socket, serverIdentity.manager, serverIdentity.certificate,
+                                PairingCancellation(), peers::get, { peer -> token.takeIf { peer == roleFree } },
+                                { DeviceHardware(model = "Role-free grant") }) { _, release -> release() }
+                        }
+                        if (index == 2) assertThrows(ConnectionRejected::class.java) { serve() } else serve()
+                    }
+                }
+            }
+            Thread(task).apply { isDaemon = true; start() }
+            fun request(identity: Identity, id: UUID): OverviewReply = Socket(loopback, server.localPort).use { raw ->
+                raw.soTimeout = 3_000
+                TrustedConnection.overview(raw, identity.manager, identity.certificate, PairingPeer("Server", serverIdentity.pin, id),
+                    PairingCancellation(), ConnectionVerification()) {}
+            }
+            try {
+                assertEquals(OverviewReply.SharingOff, request(host, network))
+                assertEquals(OverviewReply.Snapshot(DeviceHardware(model = "Role-free grant")), request(client, emptyNetwork))
+                assertThrows(ConnectionRejected::class.java) { request(host, emptyNetwork) }
+            } finally { task.get(10, TimeUnit.SECONDS) }
+        }
+    }
+
+    private fun withOverviewResponder(id: UUID, grant: Any?, reject: Boolean = false, clientWork: (Int) -> Unit) {
+        val peer = PairingPeer("Peer", host.pin, id)
+        ServerSocket(0, 1, loopback).use { server ->
+            server.soTimeout = 3_000
+            val task = FutureTask {
+                server.accept().use { socket ->
+                    val answer = {
+                        TrustedConnection.serveOverview(socket, client.manager, client.certificate, PairingCancellation(),
+                            { pin -> peer.takeIf { it.fingerprint == pin } }, { grant }, {
+                            check(grant != null)
+                            DeviceHardware(model = "Fixture")
+                        }) { authenticated, respond ->
+                            assertEquals(peer, authenticated)
+                            respond()
+                        }
+                    }
+                    if (reject) assertThrows(IOException::class.java) { answer() } else answer()
+                }
+            }
+            Thread(task).apply { isDaemon = true; start() }
+            try { clientWork(server.localPort) } finally { task.get(4, TimeUnit.SECONDS) }
+        }
+    }
+
     @Test fun androidResponderNeverRepliesToWrongNetworkOrRetiredTrust() {
         val checked = java.util.concurrent.atomic.AtomicInteger()
         val authorization: (() -> Unit) -> Unit = { checked.incrementAndGet(); throw ConnectionRejected() }

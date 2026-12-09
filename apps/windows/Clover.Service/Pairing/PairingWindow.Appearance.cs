@@ -153,7 +153,7 @@ internal sealed partial class PairingWindow
             retiring?.Hide();
             C<TextBlock>("PeerTitle").Text = "";
             C<TextBlock>("PeerTitle").Visibility = Visibility.Collapsed;
-            foreach (string name in new[] { "Details", "DetailActions", "DetailCommands" })
+            foreach (string name in new[] { "Details", "DetailActions", "DetailCommands", "OverviewCommands" })
                 C<StackPanel>(name).Children.Clear();
         }
 
@@ -307,6 +307,7 @@ internal sealed partial class PairingWindow
                 PairingArea.Commands => "WorkflowCommands",
                 PairingArea.Detail => "Details",
                 PairingArea.DetailCommands => "DetailCommands",
+                PairingArea.Overview => "OverviewCommands",
                 PairingArea.DeviceStatus => "DeviceStatus",
                 _ => throw new ArgumentOutOfRangeException(nameof(area))
             });

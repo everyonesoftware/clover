@@ -33,6 +33,26 @@ internal static class DevicesXamlContract
             (string?)heading.Parent?.Element(ui + "Grid.ColumnDefinitions")?.Elements().Last().Attribute("Width") != "Auto")
             throw new Exception("Devices needs its own heading with a trailing slot for Add Device.");
         RequireType("LocalDeviceDetails", "StackPanel");
+        RequireType("DeviceSummary", "Border");
+        RequireType("PeerNetworkCard", "Border");
+        XElement Named(string name) => root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == name);
+        var overview = Named("DeviceSummary");
+        var network = Named("PeerNetworkCard");
+        RequireType("DeviceSnapshotStatus", "TextBlock");
+        RequireType("OverviewCommands", "StackPanel");
+        var hardware = Named("LocalDeviceDetails");
+        foreach (var field in new[] { "LocalQuickSpecs", "LocalSensors", "LocalSystem" })
+            if (!Named(field).Ancestors().Contains(hardware)) throw new Exception("The local and remote views must reuse the hardware cards.");
+        if ((string?)Named("DeviceSnapshotStatus").Attribute("AutomationProperties.LiveSetting") != "Polite" ||
+            !Named("DeviceSnapshotStatus").Ancestors().Contains(overview) || !Named("LocalAddresses").Ancestors().Contains(Named("LocalNetworkCard")))
+            throw new Exception("The remote snapshot status must be announced; addresses belong only to the local network card.");
+        if (overview.Parent != Named("LocalDeviceDetails").Parent || overview.Parent != network.Parent ||
+            !Named("Details").Ancestors().Contains(network) || !Named("DetailCommands").Ancestors().Contains(network))
+            throw new Exception("The shared summary, local readings and peer network card must be separate, with route controls inside the peer card.");
+        RequireType("DetailScroll", "ScrollViewer");
+        var detailScroll = Named("DetailScroll");
+        if (overview.Parent?.Parent != detailScroll || (string?)overview.Parent.Attribute("Margin") != "0,0,20,0")
+            throw new Exception("Reserve a trailing scrollbar gutter inside the shared device details viewport.");
         RequireType("LocalStorageUsed", "ProgressBar");
         RequireType("LocalSensors", "Expander");
         RequireType("LocalSystem", "Expander");

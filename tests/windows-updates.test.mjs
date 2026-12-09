@@ -30,8 +30,8 @@ test('Clover Devices opens a Settings page with the shared current-version panel
   assert.match(settings, /CheckRequested \+= Check/);
   assert.match(settings, /host.Content = panel.View/);
   const window = read('../Clover.Service/Pairing/PairingWindow.cs');
-  assert.match(window, /open\.Click[\s\S]*?devices\.Visibility = Visibility\.Collapsed;\s*settings\.Visibility = Visibility\.Visible/);
-  assert.match(window, /settings\.Visibility = Visibility\.Collapsed;\s*devices\.Visibility = Visibility\.Visible;\s*open\.Focus/);
+  assert.match(window, /open\.Click[\s\S]*?controller\.SuspendDevices\(\);\s*view\.Clear\(\);\s*devices\.Visibility = Visibility\.Collapsed;\s*settings\.Visibility = Visibility\.Visible/);
+  assert.match(window, /settings\.Visibility = Visibility\.Collapsed;\s*devices\.Visibility = Visibility\.Visible;\s*controller\.ResumeDevices\(\);\s*open\.Focus/);
   assert.match(window, /updates\?\.Dispose\(\)/);
 });
 test('Clover deploys its update UI library without the Browser executable', () => {

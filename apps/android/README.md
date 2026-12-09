@@ -155,6 +155,31 @@ system details. The snapshot refreshes when reopened. Unsupported or inaccessibl
 readings are not inferred from the illustration or device model. The inspector
 does not send or save these readings and does not ask for additional permissions.
 
+Select a paired device to request its current hardware details. On a phone its
+overview opens as a separate page; on a wide screen it opens beside the list.
+The **Network** card keeps that device’s saved routes and connection actions
+visible even if the request fails. A hardware snapshot is not live reachability.
+Use **Retry hardware details** after an unavailable or sharing-off result.
+
+Hardware sharing is off by default. **Share with this device** allows only that
+paired device to read your model, OS, architecture, processor, memory, system
+storage totals and sensor names while the Clover Devices screen stays in the
+foreground. Clover never sends these readings during pairing or saves a remote
+snapshot. The requester uses its own saved, verified route and a separate pinned
+TLS endpoint. Saved LAN hostnames are resolved only on eligible Wi-Fi or Ethernet
+networks; Tailscale still requires an IPv4 literal. The receiving device does not
+need a saved route back, but it must authenticate the enrolled requester and
+verify the live path. Android will not accept a request where it cannot enforce
+the required interface binding. The sharing switch stays disabled and off until
+a secure listener is available for the selected peer. Losing the last listener
+revokes the grant; reopening Devices or resuming never restores it.
+
+Pause and switch changes use the same gate as the last consent read and the
+bounded TLS frame write. Revocation that wins the gate prevents a snapshot;
+if the write already won, the frame may finish before revocation takes effect.
+Inventory collection, trust and path checks, and descriptor cleanup do not run
+under this consent gate.
+
 Pairing requires Android 10 or later. Open **Clover** (not Clover Browser) on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. If neither device can receive requests over LAN, try a QR invitation on an available transport. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.

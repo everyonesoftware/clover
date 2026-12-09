@@ -45,6 +45,9 @@ import com.everyonesoftware.clover.service.pairing.AndroidPairing
 import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
+import com.everyonesoftware.clover.service.pairing.ForegroundOverview
+import com.everyonesoftware.clover.service.pairing.OverviewSharing
+import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
@@ -68,14 +71,18 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.io.IOException
 import java.net.SocketTimeoutException
 import java.util.concurrent.CancellationException
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
+import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PairingActivity : ComponentActivity() {
-    private enum class Page { DEVICES, THIS_DEVICE, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
+    private enum class Page { DEVICES, DEVICE_OVERVIEW, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
+    private data class PeerFeedback(val peer: PairingPeer, val message: String)
 
     private lateinit var backend: PairingBackend
     private lateinit var content: LinearLayout
@@ -90,8 +97,12 @@ class PairingActivity : ComponentActivity() {
     private var visibleNotice: Int? = null
     private lateinit var devicesFrame: LinearLayout
     private lateinit var devicesScroll: ScrollView
-    private var localView: ThisDeviceView? = null
-    private var closeLocal: (() -> Unit)? = null
+    private var overview: ThisDeviceView? = null
+    private var closeOverview: (() -> Unit)? = null
+    private var selectedPeer: PairingPeer? = null
+    private var foregroundOverview: ForegroundOverview? = null
+    private var hardwareRequest: PairingCancellation? = null
+    private var resumeHardware: (() -> Unit)? = null
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (isFinishing || isDestroyed) return@registerForActivityResult
@@ -110,8 +121,8 @@ class PairingActivity : ComponentActivity() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 when (page) {
-                    Page.DEVICES -> closeLocal?.invoke() ?: finish()
-                    Page.THIS_DEVICE -> closeLocal?.invoke()
+                    Page.DEVICES -> closeOverview?.invoke() ?: finish()
+                    Page.DEVICE_OVERVIEW -> closeOverview?.invoke()
                     Page.SETTINGS -> devices(visibleNotice)
                     Page.NEARBY -> if (nearbyAttempt == null) devices() else stopNearby()
                     Page.SCAN -> backFromPeerScan()
@@ -131,7 +142,7 @@ class PairingActivity : ComponentActivity() {
         outState.putBoolean(UNCERTAIN,
             nearbyAttempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
             resumeNotice == R.string.pairing_uncertain || visibleNotice == R.string.pairing_uncertain)
-        outState.putBoolean(LOCAL_OPEN, localView != null)
+        outState.putBoolean(LOCAL_OPEN, overview != null && selectedPeer == null)
     }
 
     override fun onResume() {
@@ -141,10 +152,15 @@ class PairingActivity : ComponentActivity() {
             resumeNotice = null
             devices(notice)
         }
+        startServingOverview()
+        resumeHardware?.invoke()
     }
 
     override fun onPause() {
         resumed = false
+        stopServingOverview()
+        cancelHardwareRequest()
+        overview?.takeIf { selectedPeer != null }?.showPeer(R.string.paired_overview_unavailable)
         if (nearbyAttempt != null) stopNearby()
         if (page == Page.SCAN) {
             generation++
@@ -157,6 +173,8 @@ class PairingActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stopServingOverview()
+        cancelHardwareRequest()
         addDeviceView?.close()
         stopScanner()
         nearbyAttempt?.let { stopNearby(render = false) }
@@ -165,9 +183,10 @@ class PairingActivity : ComponentActivity() {
         super.onDestroy()
     }
 
-    private fun devices(notice: Int? = null, detail: String? = null, restoreLocalFocus: Boolean = false,
-        showLocal: Boolean = false) {
+    private fun devices(notice: Int? = null, restoreLocalFocus: Boolean = false, showLocal: Boolean = false,
+        restorePeerFocus: PairingPeer? = null, reopenPeer: PairingPeer? = selectedPeer, feedback: PeerFeedback? = null) {
         layout(Page.DEVICES, R.string.pairing_devices)
+        selectedPeer = null
         val header = row()
         header.addView(label(getString(R.string.pairing_devices), 27f, bold = true).apply {
             ViewCompat.setAccessibilityHeading(this, true)
@@ -182,19 +201,23 @@ class PairingActivity : ComponentActivity() {
             addView(glyph(R.drawable.ic_pairing_chevron, badge = false, size = 18).apply { rotation = -90f })
             contentDescription = getString(R.string.this_device)
             isFocusable = true
-            val selection = StateListDrawable().apply {
-                addState(intArrayOf(android.R.attr.state_selected), shape(12, getColor(R.color.service_detail_card)).apply {
-                    setStroke(dp(1), getColor(R.color.service_action_border))
-                })
-                addState(intArrayOf(), shape(12))
-            }
-            background = RippleDrawable(ColorStateList.valueOf(0x339ECFB6), selection, shape(12, Color.WHITE))
-            setOnClickListener { showThisDevice(this, notice, detail) }
+            background = overviewRowBackground()
         }
         if (restoreLocalFocus) local.requestFocus()
         visibleNotice = notice
         notice?.let { status(it) }
-        detail?.let { text(it).accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        val fallback = feedback?.let {
+            text(getString(R.string.pairing_peer_feedback, it.peer.name, it.message)).apply {
+                accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+            }
+        }
+        var pendingPeer = reopenPeer
+        local.setOnClickListener {
+            // Choosing This Device overrides the automatic reopen, even if Back precedes readback.
+            pendingPeer = null
+            showThisDevice(local, notice, feedback?.takeIf { fallback?.parent != null })
+        }
+
         val paired = text(getString(R.string.pairing_loading)).apply {
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
@@ -205,62 +228,124 @@ class PairingActivity : ComponentActivity() {
             val devices = try { backend.listDevices() } catch (_: Exception) { null }
             val peers = devices?.peers
             val coordinator = peers?.filter { it.networkId != emptyNetwork }?.singleOrNull()
-            val routes = if (supported && coordinator != null) {
-                try { backend.routes(coordinator) } catch (_: Exception) { null }
-            } else null
             runOnUiThread {
                 if (isFinishing || isDestroyed || page != Page.DEVICES || request != generation) return@runOnUiThread
                 content.removeView(paired)
                 add.isEnabled = supported && devices?.peerStoreUnavailable == false
-                if (devices?.peerStoreUnavailable == true) status(R.string.pairing_peer_list_failed)
-                when {
-                    peers == null -> status(R.string.pairing_list_failed)
-                    peers.isNotEmpty() -> {
-                        val peerRoutes = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-                        var selection = 0
-                        for (peer in peers) {
-                            val canRemove = supported && backend.unpair != null && (peer == coordinator || peer.networkId == emptyNetwork)
-                            val selectPeer: (() -> Unit)? = if (supported && peer.networkId == emptyNetwork) ({
-                                closeLocal?.invoke()
-                                val selected = ++selection
-                                showPeerRoutes(peerRoutes, peer, null, loading = true)
-                                io.execute {
-                                    val saved = try { backend.routes(peer) } catch (_: Exception) { null }
-                                    runOnUiThread {
-                                        if (!isFinishing && !isDestroyed && page == Page.DEVICES &&
-                                            request == generation && selected == selection) {
-                                            showPeerRoutes(peerRoutes, peer, saved)
-                                        }
-                                    }
-                                }
-                            }) else null
-                            deviceRow(peer, selectPeer, if (canRemove) ({ anchor ->
-                                menu(anchor, R.string.pairing_remove) { confirmRemovePairing(peer) }
-                            }) else null)
-                        }
-                        content.addView(peerRoutes, LinearLayout.LayoutParams(-1, -2))
-                        if (supported && coordinator != null) showConnections(coordinator, routes)
+                val peerStoreNotice = R.string.pairing_peer_list_failed.takeIf { devices?.peerStoreUnavailable == true }
+                peerStoreNotice?.let { status(it) }
+                var reopenOverview: (() -> Unit)? = null
+                if (peers == null) status(R.string.pairing_list_failed)
+                for (peer in peers.orEmpty()) {
+                    val canRemove = supported && backend.unpair != null && (peer == coordinator || peer.networkId == emptyNetwork)
+                    fun open(row: LinearLayout, detail: String? = null) {
+                        showPairedOverview(row, peer, notice, peerStoreNotice, detail,
+                            canManageRoutes = supported && peer == coordinator,
+                            canReadRoutes = supported && (peer == coordinator || peer.networkId == emptyNetwork),
+                            canRemove = canRemove)
+                    }
+                    val row = deviceRow(peer, {
+                        fallback?.let(content::removeView)
+                        open(it)
+                    }, if (canRemove) ({ anchor ->
+                        menu(anchor, R.string.pairing_remove) { confirmRemovePairing(peer) }
+                    }) else null)
+                    if (peer == restorePeerFocus && !row.isInTouchMode) row.requestFocus()
+                    if (peer == pendingPeer) reopenOverview = {
+                        val detail = feedback?.takeIf { it.peer == peer }?.message
+                        if (detail != null) fallback?.let(content::removeView)
+                        open(row, detail)
                     }
                 }
+                if (overview == null) reopenOverview?.invoke()
             }
         }
         if (showLocal) local.performClick()
     }
 
     @Suppress("DEPRECATION") // The window display on API 26–29.
-    private fun showThisDevice(row: LinearLayout, notice: Int?, detail: String?) {
-        if (localView != null) return
+    private fun showThisDevice(row: LinearLayout, notice: Int?, listFeedback: PeerFeedback?) {
+        if (row.isSelected) return
+        val moveFocus = row.hasFocus()
+        closeOverview?.invoke()
+        selectedPeer = null
+        val width = resources.configuration.screenWidthDp
+        val view = ThisDeviceView(this, columns = width >= 900) { closeOverview?.invoke() }
+        openOverview(row, view, notice, moveFocus) {
+            devices(notice, restoreLocalFocus = !row.isInTouchMode, reopenPeer = null, feedback = listFeedback)
+        }
+        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.mode else windowManager.defaultDisplay.mode
+        localIo.execute {
+            val snapshot = LocalDeviceSpecs.read(applicationContext, mode)
+            runOnUiThread {
+                if (!isFinishing && !isDestroyed && overview === view) view.show(snapshot)
+            }
+        }
+    }
+
+    private fun showPairedOverview(row: LinearLayout, peer: PairingPeer, notice: Int?, peerStoreNotice: Int?, detail: String?,
+        canManageRoutes: Boolean, canReadRoutes: Boolean, canRemove: Boolean) {
+        if (row.isSelected) return
+        val moveFocus = row.hasFocus()
+        closeOverview?.invoke()
         val width = resources.configuration.screenWidthDp
         val wide = width >= 760
-        val moveFocus = row.hasFocus()
+        val view = ThisDeviceView(this, columns = width >= 900, peerTitle = peer.name,
+            peerArt = peerIcon(peer)) { closeOverview?.invoke() }
+        openOverview(row, view, notice, moveFocus) { devices(notice, restorePeerFocus = peer) }
+        selectedPeer = peer
+        if (canReadRoutes) {
+            view.sharing { enabled ->
+                if (overview === view) {
+                    foregroundOverview?.setSharing(peer, enabled)
+                    refreshOverviewSharing()
+                }
+            }
+            refreshOverviewSharing()
+        }
+        resumeHardware = { requestHardware(peer, view) }
+        requestHardware(peer, view)
+
+        if (!wide && canRemove) {
+            val options = LinearLayout(this).apply { gravity = Gravity.END }
+            iconAction(options, R.drawable.ic_pairing_more, getString(R.string.pairing_device_options, peer.name)) { anchor ->
+                menu(anchor, R.string.pairing_remove) { if (overview === view) confirmRemovePairing(peer) }
+            }
+            view.addView(options)
+        }
+        if (!wide || detail != null) {
+            val feedback = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+            if (!wide) {
+                notice?.let { status(it, container = feedback) }
+                peerStoreNotice?.let { status(it, container = feedback) }
+            }
+            detail?.let { text(it, container = feedback).accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+            if (feedback.childCount != 0) view.addView(feedback)
+        }
+        val network = view.pairedNetwork()
+        showPeerRoutes(network, peer, if (canReadRoutes) null else emptyList(), loading = canReadRoutes)
+        if (!canReadRoutes) return
+        io.execute {
+            val saved = try { backend.routes(peer) } catch (_: Exception) { null }
+            runOnUiThread {
+                if (isFinishing || isDestroyed || overview !== view) return@runOnUiThread
+                if (canManageRoutes) {
+                    network.removeAllViews()
+                    showConnections(peer, saved, network) { overview === view }
+                } else showPeerRoutes(network, peer, saved)
+            }
+        }
+    }
+
+    private fun openOverview(row: LinearLayout, view: ThisDeviceView, notice: Int?, moveFocus: Boolean, back: () -> Unit) {
+        val wide = resources.configuration.screenWidthDp >= 760
         if (!wide) {
-            layout(Page.THIS_DEVICE, R.string.this_device)
+            layout(Page.DEVICE_OVERVIEW, R.string.this_device)
             content.setPadding(0, 0, 0, 0)
             visibleNotice = notice
-            closeLocal = { devices(notice, detail, restoreLocalFocus = !content.isInTouchMode) }
+            closeOverview = { selectedPeer = null; back() }
         }
-        val view = ThisDeviceView(this, columns = wide && width >= 900) { closeLocal?.invoke() }
-        localView = view
+        overview = view
         if (wide) {
             val divider = View(this).apply { setBackgroundColor(getColor(R.color.service_divider)) }
             val pane = ScrollView(this).apply { addView(view) }
@@ -268,9 +353,12 @@ class PairingActivity : ComponentActivity() {
             devicesFrame.addView(divider, LinearLayout.LayoutParams(dp(1), -1))
             devicesFrame.addView(pane, LinearLayout.LayoutParams(0, -1, 1f))
             row.isSelected = true
-            closeLocal = {
-                closeLocal = null
-                localView = null
+            closeOverview = {
+                cancelHardwareRequest()
+                resumeHardware = null
+                closeOverview = null
+                overview = null
+                selectedPeer = null
                 devicesFrame.removeView(pane)
                 devicesFrame.removeView(divider)
                 devicesScroll.layoutParams = LinearLayout.LayoutParams(-1, -1)
@@ -279,13 +367,68 @@ class PairingActivity : ComponentActivity() {
             }
         } else content.addView(view, LinearLayout.LayoutParams(-1, -2))
         if (moveFocus) view.backButton.requestFocus()
-        val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.mode else windowManager.defaultDisplay.mode
-        localIo.execute {
-            val snapshot = LocalDeviceSpecs.read(applicationContext, mode)
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed && localView === view) view.show(snapshot)
+    }
+
+    private fun startServingOverview() {
+        if (!resumed || foregroundOverview != null || Build.VERSION.SDK_INT < 29 ||
+            (page != Page.DEVICES && page != Page.DEVICE_OVERVIEW)) return
+        val serving = ForegroundOverview { changed ->
+            runOnUiThread { if (foregroundOverview === changed) refreshOverviewSharing() }
+        }
+        foregroundOverview = serving
+        servingIo.execute {
+            if (!serving.isOpen) return@execute
+            try { backend.serveOverview(serving) } catch (_: Exception) {
+                // A partial startup failure must not leave a grant or an advertised responder.
+                serving.retire()()
+                runOnUiThread { if (foregroundOverview === serving) refreshOverviewSharing() }
             }
         }
+    }
+
+    private fun stopServingOverview() {
+        val serving = foregroundOverview ?: return
+        foregroundOverview = null
+        val release = serving.retire()
+        refreshOverviewSharing()
+        servingIo.execute(release)
+    }
+
+    private fun refreshOverviewSharing() {
+        val peer = selectedPeer ?: return
+        overview?.updateSharing(foregroundOverview?.sharing(peer) ?: OverviewSharing.UNAVAILABLE)
+    }
+
+    private fun cancelHardwareRequest() {
+        hardwareRequest?.cancel()
+        hardwareRequest = null
+    }
+
+    private fun requestHardware(peer: PairingPeer, view: ThisDeviceView) {
+        if (!resumed || overview !== view || hardwareRequest != null) return
+        if (Build.VERSION.SDK_INT < 29) {
+            view.showPeer(R.string.paired_overview_unavailable)
+            return
+        }
+        view.showPeer(R.string.paired_overview_loading)
+        val request = PairingCancellation().also { hardwareRequest = it }
+        val retry = { requestHardware(peer, view) }
+        fun showResult(reply: OverviewReply?) {
+            if (!resumed || isFinishing || isDestroyed || overview !== view || hardwareRequest !== request) return
+            hardwareRequest = null
+            when (reply) {
+                is OverviewReply.Snapshot -> view.showPeer(R.string.paired_overview_snapshot, reply.hardware)
+                OverviewReply.SharingOff -> view.showPeer(R.string.paired_overview_disabled, retry = retry)
+                OverviewReply.InventoryUnavailable -> view.showPeer(R.string.paired_overview_inventory_unavailable, retry = retry)
+                null -> view.showPeer(R.string.paired_overview_unavailable, retry = retry)
+            }
+        }
+        try {
+            overviewIo.execute {
+                val reply = try { request.check(); backend.requestOverview(peer, request) } catch (_: Exception) { null }
+                runOnUiThread { showResult(reply) }
+            }
+        } catch (_: RejectedExecutionException) { showResult(null) }
     }
 
     private fun addNearby() {
@@ -524,55 +667,63 @@ class PairingActivity : ComponentActivity() {
         button(R.string.pairing_back) { devices(visibleNotice) }
     }
 
-    private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?) {
-        divider(top = 10)
-        val header = row().apply { setPadding(0, dp(4), 0, dp(4)) }
+    private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?, container: LinearLayout,
+        current: () -> Boolean) {
+        val header = row(container = container).apply { setPadding(0, dp(4), 0, dp(4)) }
         val heading = label(getString(R.string.connection_list), 14f, bold = true, muted = true).apply {
             ViewCompat.setAccessibilityHeading(this, true)
         }
         header.addView(heading, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(6) })
         if (!routes.isNullOrEmpty()) {
             deviceAction(R.string.connection_test_short, R.drawable.ic_pairing_test, filled = true, header = header) {
-                connectionWork(R.string.connection_testing) { cancel ->
+                if (!current()) return@deviceAction
+                connectionWork(peer, R.string.connection_testing) { cancel ->
                     getString(R.string.connection_verified, routeLabel(backend.check(peer, cancel)))
                 }
             }.contentDescription = getString(R.string.connection_test)
         }
         if (routes != null) {
             deviceAction(R.string.connection_add_short, R.drawable.ic_pairing_plus, filled = routes.isEmpty(), header = header) {
-                manual(peer)
+                if (current()) manual(peer)
             }.contentDescription = getString(R.string.connection_add)
         }
         if (routes == null) {
-            status(R.string.connection_list_failed)
+            status(R.string.connection_list_failed, container)
         } else {
-            if (routes.isEmpty()) status(R.string.connection_none).setTextColor(getColor(R.color.service_muted))
+            if (routes.isEmpty()) status(R.string.connection_none, container).setTextColor(getColor(R.color.service_muted))
             for (route in routes.sortedBy { it.mode.ordinal }) {
                 val row = compactRow(R.drawable.ic_pairing_route, getString(routeMode(route)),
-                    getString(R.string.connection_endpoint, route.host, route.port), endpoint = true)
+                    getString(R.string.connection_endpoint, route.host, route.port), endpoint = true, container = container)
                 val label = if (route.mode == PairingMode.LAN) R.string.connection_remove_lan else R.string.connection_remove_tailscale
                 iconAction(row, R.drawable.ic_pairing_more, label = getString(R.string.connection_options, getString(routeMode(route)))) { anchor ->
-                    menu(anchor, label) { confirmRemoveRoute(peer, route, label) }
+                    menu(anchor, label) { if (current()) confirmRemoveRoute(peer, route, label) }
                 }
-                divider()
+                divider(container = container)
             }
         }
         if (backend.reopen != null || backend.refresh != null) {
-            divider(top = 8)
-            val tools = deviceAction(R.string.connection_tools, R.drawable.ic_pairing_lan, disclosure = true) {}
+            divider(top = 8, container = container)
+            val tools = deviceAction(R.string.connection_tools, R.drawable.ic_pairing_lan, disclosure = true, container = container) {}
             ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_collapsed))
             val actions = mutableListOf<Button>()
             tools.setOnClickListener {
+                if (!current()) return@setOnClickListener
                 if (actions.isEmpty()) {
-                    if (backend.refresh != null) actions += deviceAction(R.string.connection_refresh) { manual(peer, refreshing = true) }
+                    if (backend.refresh != null) actions += deviceAction(R.string.connection_refresh, container = container) {
+                        if (current()) manual(peer, refreshing = true)
+                    }
                     if (backend.reopen != null) {
-                        actions += deviceAction(R.string.connection_listen) { listenerForm(peer, PairingMode.LAN) }
-                        actions += deviceAction(R.string.connection_listen_tailscale) { listenerForm(peer, PairingMode.TAILSCALE) }
+                        actions += deviceAction(R.string.connection_listen, container = container) {
+                            if (current()) listenerForm(peer, PairingMode.LAN)
+                        }
+                        actions += deviceAction(R.string.connection_listen_tailscale, container = container) {
+                            if (current()) listenerForm(peer, PairingMode.TAILSCALE)
+                        }
                     }
                     setDisclosureIcon(tools, expanded = true)
                     ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_expanded))
                 } else {
-                    actions.forEach(content::removeView)
+                    actions.forEach(container::removeView)
                     actions.clear()
                     setDisclosureIcon(tools, expanded = false)
                     ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_collapsed))
@@ -594,7 +745,7 @@ class PairingActivity : ComponentActivity() {
             .setMessage(getString(R.string.connection_remove_description, peer.name))
             .setNegativeButton(R.string.pairing_cancel, null)
             .setPositiveButton(R.string.connection_remove_action) { _, _ ->
-                connectionWork(R.string.connection_removing, cancellable = false) {
+                connectionWork(peer, R.string.connection_removing, cancellable = false) {
                     backend.remove(peer, route)
                     null
                 }
@@ -610,7 +761,7 @@ class PairingActivity : ComponentActivity() {
                 else R.string.pairing_remove_description)
             .setNegativeButton(R.string.pairing_cancel, null)
             .setPositiveButton(R.string.pairing_remove) { _, _ ->
-                connectionWork(R.string.connection_removing, cancellable = false) {
+                connectionWork(peer, R.string.connection_removing, cancellable = false, unpairing = true) {
                     unpair(peer)
                     null
                 }
@@ -645,7 +796,7 @@ class PairingActivity : ComponentActivity() {
                 return
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)
-            connectionWorkWithStatus(R.string.connection_listen_opening) { cancel, update ->
+            connectionWorkWithStatus(peer, R.string.connection_listen_opening) { cancel, update ->
                 try {
                     val result = reopen(peer, mode, host, port, cancel) { route ->
                         update(getString(R.string.connection_listen_ready, getString(routeMode(route)), route.host, route.port))
@@ -672,12 +823,14 @@ class PairingActivity : ComponentActivity() {
         AutomaticRouteSetup.Status.VERIFIED -> R.string.connection_refresh_saved
     })
 
-    private fun connectionWork(title: Int, cancellable: Boolean = true, operation: (PairingCancellation) -> String?) =
-        connectionWorkWithStatus(title, cancellable) { cancel, _ -> operation(cancel) }
+    private fun connectionWork(peer: PairingPeer, title: Int, cancellable: Boolean = true, unpairing: Boolean = false,
+        operation: (PairingCancellation) -> String?) =
+        connectionWorkWithStatus(peer, title, cancellable, unpairing) { cancel, _ -> operation(cancel) }
 
-    private fun connectionWorkWithStatus(title: Int, cancellable: Boolean = true,
+    private fun connectionWorkWithStatus(peer: PairingPeer, title: Int, cancellable: Boolean = true, unpairing: Boolean = false,
         operation: (PairingCancellation, (String) -> Unit) -> String?) {
-        if (page != Page.DEVICES && page != Page.CONNECTION_FORM && page != Page.LISTENER_FORM) return
+        if (page != Page.DEVICES && page != Page.DEVICE_OVERVIEW && page != Page.CONNECTION_FORM && page != Page.LISTENER_FORM) return
+        val reopenPeer = if (unpairing) selectedPeer else peer
         layout(Page.CONNECTION_WORK, title)
         val request = generation
         val cancellation = PairingCancellation()
@@ -711,7 +864,7 @@ class PairingActivity : ComponentActivity() {
             runOnUiThread {
                 if (isDestroyed || request != generation || (cancellable && connectionAttempt !== cancellation)) return@runOnUiThread
                 connectionAttempt = null
-                devices(detail = detail)
+                devices(reopenPeer = reopenPeer, feedback = detail?.let { PeerFeedback(peer, it) })
             }
         }
     }
@@ -823,9 +976,9 @@ class PairingActivity : ComponentActivity() {
                 portField.error = getString(R.string.connection_refresh_port)
                 return
             }
-            if (refreshing) connectionWork(R.string.connection_refreshing) { cancel ->
+            if (refreshing) connectionWork(coordinator, R.string.connection_refreshing) { cancel ->
                 refreshSummary(checkNotNull(backend.refresh)(coordinator, target, cancel))
-            } else connectionWork(R.string.connection_testing) { cancel ->
+            } else connectionWork(coordinator, R.string.connection_testing) { cancel ->
                 getString(R.string.connection_saved, routeLabel(backend.add(coordinator, target, cancel)))
             }
         }
@@ -845,9 +998,13 @@ class PairingActivity : ComponentActivity() {
         addDeviceView?.close()
         addDeviceView = null
         stopScanner()
-        localView = null
-        closeLocal = null
+        cancelHardwareRequest()
+        resumeHardware = null
+        if (next != Page.DEVICES && next != Page.DEVICE_OVERVIEW) stopServingOverview()
+        overview = null
+        closeOverview = null
         page = next
+        startServingOverview()
         visibleNotice = null
         generation++
         content = LinearLayout(this).apply {
@@ -884,16 +1041,16 @@ class PairingActivity : ComponentActivity() {
             bar.addView(label(getString(R.string.pairing_app_name), 16f, bold = true),
                 LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(9) })
             iconAction(bar, R.drawable.ic_pairing_settings, getString(R.string.pairing_settings)) { settings() }
-        } else if (!addDevice && next != Page.THIS_DEVICE) {
+        } else if (!addDevice && next != Page.DEVICE_OVERVIEW) {
             text(getString(R.string.pairing_app_name), size = 18f).setTypeface(null, Typeface.BOLD)
         }
-        if (next != Page.DEVICES && next != Page.THIS_DEVICE && !addDevice) {
+        if (next != Page.DEVICES && next != Page.DEVICE_OVERVIEW && !addDevice) {
             text(getString(title), size = 27f).apply { ViewCompat.setAccessibilityHeading(this, true) }
         }
-        if (next != Page.THIS_DEVICE) ViewCompat.setAccessibilityPaneTitle(content, getString(title))
+        if (next != Page.DEVICE_OVERVIEW) ViewCompat.setAccessibilityPaneTitle(content, getString(title))
     }
 
-    private fun row(action: Boolean = false) = (if (action) object : LinearLayout(this) {
+    private fun row(action: Boolean = false, container: LinearLayout = content) = (if (action) object : LinearLayout(this) {
         override fun onInitializeAccessibilityNodeInfo(info: AccessibilityNodeInfo) {
             super.onInitializeAccessibilityNodeInfo(info)
             info.className = Button::class.java.name
@@ -901,7 +1058,7 @@ class PairingActivity : ComponentActivity() {
     } else LinearLayout(this)).apply {
         orientation = LinearLayout.HORIZONTAL
         gravity = Gravity.CENTER_VERTICAL
-        content.addView(this, LinearLayout.LayoutParams(-1, -2))
+        container.addView(this, LinearLayout.LayoutParams(-1, -2))
     }
 
     private fun label(value: String, size: Float, bold: Boolean = false, muted: Boolean = false) = TextView(this).apply {
@@ -924,8 +1081,8 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun compactRow(icon: Int, title: String, subtitle: String, endpoint: Boolean = false,
-        action: Boolean = false): LinearLayout {
-        val row = row(action).apply { setPadding(0, dp(6), 0, dp(6)) }
+        action: Boolean = false, container: LinearLayout = content): LinearLayout {
+        val row = row(action, container).apply { setPadding(0, dp(6), 0, dp(6)) }
         row.addView(glyph(icon, badge = true, size = if (endpoint) 34 else 42))
         val labels = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -957,24 +1114,35 @@ class PairingActivity : ComponentActivity() {
         }
     }
 
-    private fun deviceRow(peer: PairingPeer, select: (() -> Unit)?, action: ((View) -> Unit)?) {
-        val isNearbyPeer = peer.networkId == emptyNetwork
-        val label = if (isNearbyPeer) R.string.pairing_peer_device else R.string.pairing_paired_pc
-        val row = compactRow(if (isNearbyPeer) R.drawable.ic_pairing_lan else R.drawable.ic_pairing_pc, peer.name, getString(label))
-        if (select != null) row.apply {
+    private fun peerIcon(peer: PairingPeer) = if (peer.networkId == emptyNetwork) R.drawable.ic_pairing_lan else R.drawable.ic_pairing_pc
+
+    private fun deviceRow(peer: PairingPeer, select: (LinearLayout) -> Unit, action: ((View) -> Unit)?): LinearLayout {
+        val label = if (peer.networkId == emptyNetwork) R.string.pairing_peer_device else R.string.pairing_paired_pc
+        val row = compactRow(peerIcon(peer), peer.name, getString(label), action = true).apply {
             contentDescription = peer.name
             isFocusable = true
-            background = RippleDrawable(ColorStateList.valueOf(0x339ECFB6), null, shape(12, Color.WHITE))
-            setOnClickListener { select() }
+            background = overviewRowBackground()
+            setOnClickListener { select(this) }
         }
         if (action != null) {
             iconAction(row, R.drawable.ic_pairing_more, getString(R.string.pairing_device_options, peer.name), action)
         }
+        return row
     }
 
-    private fun divider(top: Int = 0) {
+    private fun overviewRowBackground(): RippleDrawable {
+        val selection = StateListDrawable().apply {
+            addState(intArrayOf(android.R.attr.state_selected), shape(12, getColor(R.color.service_detail_card)).apply {
+                setStroke(dp(1), getColor(R.color.service_action_border))
+            })
+            addState(intArrayOf(), shape(12))
+        }
+        return RippleDrawable(ColorStateList.valueOf(0x339ECFB6), selection, shape(12, Color.WHITE))
+    }
+
+    private fun divider(top: Int = 0, container: LinearLayout = content) {
         val view = View(this).apply { setBackgroundColor(getColor(R.color.service_divider)) }
-        content.addView(view, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(top) })
+        container.addView(view, LinearLayout.LayoutParams(-1, dp(1)).apply { topMargin = dp(top) })
     }
 
     private fun shape(radius: Int, color: Int = Color.TRANSPARENT) = GradientDrawable().apply {
@@ -1005,8 +1173,8 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun deviceAction(res: Int, icon: Int = 0, filled: Boolean = false, disclosure: Boolean = false,
-        header: LinearLayout? = null, action: () -> Unit): Button =
-        deviceAction(getString(res), icon, filled, disclosure, header, action = action)
+        header: LinearLayout? = null, container: LinearLayout = content, action: () -> Unit): Button =
+        deviceAction(getString(res), icon, filled, disclosure, header, container, action)
 
     private fun deviceAction(title: String, icon: Int = 0, filled: Boolean = false, disclosure: Boolean = false,
         header: LinearLayout? = null, container: LinearLayout = content, action: () -> Unit): Button {
@@ -1045,15 +1213,15 @@ class PairingActivity : ComponentActivity() {
         return view
     }
 
-    private fun text(value: String, size: Float = 16f) = TextView(this).apply {
+    private fun text(value: String, size: Float = 16f, container: LinearLayout = content) = TextView(this).apply {
         text = value
         setTextColor(getColor(R.color.service_text))
         textSize = size
         setPadding(0, 0, 0, dp(12))
-        content.addView(this)
+        container.addView(this)
     }
 
-    private fun status(res: Int) = text(getString(res)).apply {
+    private fun status(res: Int, container: LinearLayout = content) = text(getString(res), container = container).apply {
         accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
     }
 
@@ -1090,6 +1258,9 @@ class PairingActivity : ComponentActivity() {
         private const val LOCAL_OPEN = "localDeviceOpen"
         private val io = Executors.newSingleThreadExecutor()
         private val localIo = Executors.newSingleThreadExecutor()
+        private val servingIo = Executors.newSingleThreadExecutor()
+        private val overviewIo = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1))
+            .apply { allowCoreThreadTimeOut(true) }
         private val lanEndedResults = setOf(R.string.pairing_nearby_failed, R.string.pairing_lan_expired)
         private val quietNearbyResults = lanEndedResults + R.string.pairing_cancelled
         internal val productionBackend: (Context) -> PairingBackend = { context ->
@@ -1098,7 +1269,10 @@ class PairingActivity : ComponentActivity() {
                 pairing::removeConnection, pairing::checkConnection, pairing::removePairing,
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
                 listDevices = pairing::listDevices,
-                showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr)
+                showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
+                requestOverview = pairing::requestOverview, serveOverview = { surface ->
+                    pairing.serveOverviews(surface) { runCatching { LocalDeviceSpecs.readShareable(context) }.getOrNull() }
+                })
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
         @Volatile internal var backendFactory = productionBackend
@@ -1123,6 +1297,8 @@ internal class PairingBackend(
 
     val showPeerQr: ((String?) -> Unit, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
     val scanPeerQr: (PeerQr, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
+    val requestOverview: (PairingPeer, PairingCancellation) -> OverviewReply = { _, _ -> throw ConnectionUnavailable() },
+    val serveOverview: (ForegroundOverview) -> Unit = {},
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

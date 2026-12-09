@@ -29,6 +29,9 @@ if (args is ["--terminal-admission", "save" or "decline"])
     await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: args[1] == "save");
     return;
 }
+await DeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
+await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
+if (args is ["--device-overview"]) return;
 var network = Guid.NewGuid();
 await ReciprocalTrust();
 Console.WriteLine("PASS reciprocal trust after matching codes and both approvals");

@@ -28,7 +28,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 /** Both the IPv4 destination and the Linux ingress interface must be bound, or no Ready record is sent. */
 @RequiresApi(29)
 internal class ScopedRouteListener private constructor(
-    private val descriptor: FileDescriptor, private val local: InetAddress, private val remote: InetAddress,
+    private val descriptor: FileDescriptor, private val local: InetAddress, private val admitsRemote: (InetAddress) -> Boolean,
     override val route: SavedConnection, private val live: () -> Boolean,
     private val respond: (Socket, (() -> Unit) -> Unit) -> Unit,
 ) : AutomaticRouteEndpoint {
@@ -52,7 +52,7 @@ internal class ScopedRouteListener private constructor(
                     // API 29 libcore's native accept implementation expects non-null peer storage.
                     val accepted = try { Os.accept(descriptor, InetSocketAddress(0)) }
                     catch (e: ErrnoException) { if (e.errno == EAGAIN || e.errno == EINTR) return@synchronized null; throw e }
-                    adoptLanCheckSocket(accepted, local, route.port, remote)?.also { active = it }
+                    adoptScopedSocket(accepted, local, route.port, admitsRemote)?.also { active = it }
                 } ?: continue
                 try {
                     socket.use {
@@ -97,11 +97,25 @@ internal class ScopedRouteListener private constructor(
             }
         }
 
+        private val overviewWorkers = ThreadPoolExecutor(0, 8, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+            Thread(it, "clover-device-overview-listener").apply { isDaemon = true }
+        }
+
         fun open(mode: PairingMode, local: InetAddress, device: String, remote: InetAddress, port: Int,
             live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)? = null, control: Boolean = false,
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? =
+            if (remote.address.size != 4 || remote.isAnyLocalAddress) null else
+                openScoped(mode, local, device, { it == remote }, port, live, monitor, workers.getValue(control).getValue(mode), respond)
+
+        fun openOverview(mode: PairingMode, local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean,
+            live: () -> Boolean, respond: (Socket, (() -> Unit) -> Unit) -> Unit): OverviewListener? =
+            openScoped(mode, local, device, admitsRemote, DeviceOverview.PORT, live, null, overviewWorkers, respond)
+                ?.let { OverviewListener(it.finished, it::close) }
+
+        private fun openScoped(mode: PairingMode, local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, port: Int,
+            live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)?, executor: ThreadPoolExecutor,
             respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
-            if (local.address.size != 4 || local.isAnyLocalAddress || remote.address.size != 4 ||
-                remote.isAnyLocalAddress || port !in 1..65535) return null
+            if (local.address.size != 4 || local.isAnyLocalAddress || port !in 1..65535) return null
             var fd: FileDescriptor? = null
             var opening: ScopedRouteListener? = null
             try {
@@ -116,7 +130,8 @@ internal class ScopedRouteListener private constructor(
                 if (!live()) return null
                 Os.listen(listener, 2)
                 val route = SavedConnection(mode, checkNotNull(local.hostAddress), port)
-                val endpoint = ScopedRouteListener(listener, local, remote, route, live, respond)
+                val endpoint = ScopedRouteListener(listener, local, { it.address.size == 4 && !it.isAnyLocalAddress && admitsRemote(it) },
+                    route, live, respond)
                 opening = endpoint
                 fd = null
                 val subscription = monitor?.invoke(endpoint::close)
@@ -128,7 +143,7 @@ internal class ScopedRouteListener private constructor(
                     endpoint.watch = subscription
                 }
                 if (endpoint.readyRoute() == null) return null
-                workers.getValue(control).getValue(mode).execute(endpoint::serve)
+                executor.execute(endpoint::serve)
                 opening = null
                 return endpoint
             } catch (_: Exception) {
@@ -145,12 +160,16 @@ internal class ScopedRouteListener private constructor(
 
 /** Adapt only an already accepted descriptor to the public JSSE layered-socket API. */
 @RequiresApi(29)
-internal fun adoptLanCheckSocket(fd: FileDescriptor, local: InetAddress, port: Int, remote: InetAddress): Socket? {
+internal fun adoptLanCheckSocket(fd: FileDescriptor, local: InetAddress, port: Int, remote: InetAddress): Socket? =
+    adoptScopedSocket(fd, local, port) { it == remote }
+
+@RequiresApi(29)
+private fun adoptScopedSocket(fd: FileDescriptor, local: InetAddress, port: Int, admit: (InetAddress) -> Boolean): Socket? {
     var transferred = false
     try {
         val source = Os.getpeername(fd) as? InetSocketAddress ?: return null
         val destination = Os.getsockname(fd) as? InetSocketAddress ?: return null
-        if (source.address != remote || destination.address != local || destination.port != port) return null
+        if (source.address == null || !admit(source.address) || destination.address != local || destination.port != port) return null
         val socket = AcceptedSocket(AcceptedSocketImpl(fd, source, destination), destination.address)
         socket.connect(source) // Marks the Java wrapper connected; the adapter never initiates a connection.
         transferred = true

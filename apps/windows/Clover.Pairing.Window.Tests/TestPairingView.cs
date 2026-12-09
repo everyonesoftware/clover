@@ -8,6 +8,19 @@ internal sealed class TestPairingView : IPairingView
     internal const string PeersName = "Devices", Adapters = "This PC’s adapter and IPv4 address";
     public void AddLocalDeviceRow() => Peers.Add("This Device");
     public void ShowLocalDevice() => Label("This Device", PairingArea.Detail, PairingTextStyle.Heading);
+    public void ShowPairedDevice(string name, string hardwareNotice)
+    {
+        Label(name, PairingArea.Detail, PairingTextStyle.Heading);
+        hardwareStatus = Label(hardwareNotice, PairingArea.Detail);
+    }
+    private IPairingText? hardwareStatus;
+    private IPairingText? hardwareModel;
+    public void SetPairedHardware(string notice, DeviceHardware? hardware)
+    {
+        hardwareStatus!.Text = notice;
+        hardwareModel ??= Label("", PairingArea.Detail);
+        hardwareModel.Text = hardware?.Model ?? "";
+    }
     internal IReadOnlyList<string> DeviceRows => ((TestList)Peers).Labels;
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];
@@ -54,8 +67,9 @@ internal sealed class TestPairingView : IPairingView
 
     public void ClearDetails()
     {
+        hardwareStatus = hardwareModel = null;
         menuOpen = false;
-        controls.RemoveAll(control => control.Area is PairingArea.Detail or PairingArea.DetailCommands);
+        controls.RemoveAll(control => control.Area is PairingArea.Detail or PairingArea.DetailCommands or PairingArea.Overview);
     }
 
     public void Clear() { Reset(); IsOpen = false; }
@@ -63,6 +77,7 @@ internal sealed class TestPairingView : IPairingView
 
     private void Reset()
     {
+        hardwareStatus = hardwareModel = null;
         focused = null;
         menuOpen = false;
         Pending = null; // The old dialog result can still be injected by the test.
@@ -144,6 +159,7 @@ internal sealed class TestPairingView : IPairingView
     }
 
     internal bool HasText(string text) => controls.Any(control => IsVisible(control) && control.Text.Contains(text, StringComparison.Ordinal));
+    internal bool IsEnabled(string text) => controls.Any(control => IsVisible(control) && control.Text == text && control.Enabled);
     internal bool Disabled(string label) => !Find(label).Enabled;
     internal bool Focused(string label) => focused?.Text == label;
     internal string[] Actions() => controls.Where(c => IsVisible(c) && c.Action is not null).Select(c => c.Text).ToArray();

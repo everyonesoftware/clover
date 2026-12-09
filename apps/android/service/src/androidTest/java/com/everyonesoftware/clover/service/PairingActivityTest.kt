@@ -34,6 +34,8 @@ import android.widget.EditText
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.Switch
+import androidx.lifecycle.Lifecycle
 
 import android.widget.TextView
 import androidx.core.view.WindowCompat
@@ -57,6 +59,10 @@ import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionStore
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
 import com.everyonesoftware.clover.service.pairing.DeviceIdentity
+import com.everyonesoftware.clover.service.pairing.DeviceHardware
+import com.everyonesoftware.clover.service.pairing.ForegroundOverview
+import com.everyonesoftware.clover.service.pairing.OverviewListener
+import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
@@ -159,6 +165,252 @@ class PairingActivityTest {
             instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
             scenario.awaitText(peer.name)
             scenario.onActivity { assertFalse(it.window.decorView.hasText("Internal storage")) }
+        }
+    }
+
+    @Test fun pairedDeviceOpensItsOwnOverviewAndRoutes() {
+        val other = PairingPeer("Other device", "B".repeat(64), UUID(0, 0))
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
+        val endpoint = "192.168.20.7:48555"
+        val result = "Verified via Local network (LAN) · $endpoint."
+        fixture(PairingBackend(list = { listOf(peer, other) }, routes = { selected ->
+            listOf(if (selected == peer) route else SavedConnection(PairingMode.LAN, "192.168.20.8", 48555))
+        }, check = { selected, _ ->
+            assertEquals(peer, selected)
+            route
+        }))
+        launch().use { scenario ->
+            scenario.awaitText(peer.name)
+            scenario.tap(peer.name)
+            scenario.awaitText("Couldn’t retrieve hardware details.")
+            scenario.awaitText(endpoint)
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertFalse(root.hasText("Internal storage"))
+                assertFalse(root.hasText("192.168.20.8:48555"))
+            }
+            scenario.click("Test")
+            scenario.awaitText(result)
+            var wide = false
+            var resultInOverview = false
+            scenario.onActivity { activity ->
+                wide = activity.resources.configuration.screenWidthDp >= 760
+                resultInOverview = activity.window.decorView.views<ThisDeviceView>().single().hasText(result)
+            }
+            if (!wide) scenario.tap("Back to devices")
+            scenario.awaitText(other.name)
+            scenario.tap(other.name)
+            scenario.awaitText("192.168.20.8:48555")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertFalse("The previous peer’s check result survived the switch", root.hasText(result))
+                assertFalse("The previous peer’s endpoint survived the switch",
+                    root.views<TextView>().any { endpoint in it.text.toString() })
+            }
+            assertTrue("The check result belongs in the selected peer’s overview", resultInOverview)
+            scenario.tap("Back to devices")
+            scenario.awaitText(peer.name)
+            scenario.tap(peer.name)
+            scenario.awaitText(endpoint)
+            scenario.onActivity { assertFalse(it.window.decorView.hasText(result)) }
+        }
+    }
+
+    @Test fun hardwareSharingCannotBeEnabledWhenResponderStartupFails() {
+        val attempted = CountDownLatch(1)
+        fixture(PairingBackend(list = { listOf(peer) }, serveOverview = {
+            attempted.countDown()
+            throw IOException("Fixture responder failed to open")
+        }))
+        launch().use { scenario ->
+            assertTrue(attempted.await(10, TimeUnit.SECONDS))
+            scenario.awaitText(peer.name)
+            scenario.tap(peer.name)
+            scenario.awaitText("Couldn’t retrieve hardware details.")
+            scenario.onActivity { activity ->
+                val control = activity.window.decorView.views<Switch>().single()
+                assertFalse("No responder opened, so sharing must not be offered", control.isEnabled)
+                assertFalse(control.isChecked)
+            }
+        }
+    }
+
+    @Test fun peerHardwareIsFreshScopedToSelectionAndSharingExpires() {
+        val other = PairingPeer("Other device", "B".repeat(64), emptyNetwork)
+        val entered = LinkedBlockingQueue<PairingCancellation>()
+        val serves = LinkedBlockingQueue<Pair<ForegroundOverview, List<OverviewListener>>>()
+        val startListeners = CountDownLatch(1)
+        fun listener(): OverviewListener {
+            val closed = java.util.concurrent.CompletableFuture<Unit>()
+            return OverviewListener(closed) { closed.complete(Unit) }
+        }
+        val late = CountDownLatch(1)
+        val replies = LinkedBlockingQueue<OverviewReply>().apply {
+            add(OverviewReply.SharingOff)
+            add(OverviewReply.Snapshot(DeviceHardware(model = "Fixture model", processor = "Fixture CPU",
+                logicalProcessors = 5, storageTotal = 4_000_000, storageFree = 2_000_000, ramBytes = 8_000_000,
+                sensors = listOf("Fixture sensor"))))
+        }
+        fixture(PairingBackend(list = { listOf(peer, other) },
+            routes = { listOf(SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)) },
+            serveOverview = { session ->
+                val listeners = List(2) { listener() }
+                serves.add(session to listeners)
+                check(startListeners.await(10, TimeUnit.SECONDS))
+                listeners.forEach { session.own(it, setOf(peer, other)) }
+            }, requestOverview = { selected, cancel ->
+                if (selected == other) throw ConnectionUnavailable()
+                entered.add(cancel)
+                replies.poll() ?: run {
+                    check(late.await(15, TimeUnit.SECONDS))
+                    OverviewReply.Snapshot(DeviceHardware(model = "Retired model"))
+                }
+            }))
+        launch().use { scenario ->
+            try {
+                val (session, listeners) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
+                fun awaitSwitch(enabled: Boolean, checked: Boolean) = waitFor {
+                    var matches = false
+                    scenario.onActivity {
+                        val control = it.window.decorView.views<Switch>().single()
+                        matches = control.isEnabled == enabled && control.isChecked == checked
+                    }
+                    matches
+                }
+                scenario.awaitText(peer.name)
+                scenario.tap(peer.name)
+                scenario.awaitText("Hardware sharing is off on this device.")
+                assertNotNull(entered.poll(10, TimeUnit.SECONDS))
+                awaitSwitch(enabled = false, checked = false)
+                startListeners.countDown()
+                awaitSwitch(enabled = true, checked = false)
+                scenario.onActivity { activity ->
+                    val control = activity.window.decorView.views<Switch>().single()
+                    assertFalse(control.isChecked)
+                    control.performClick()
+                }
+                assertNotNull(session.token(peer))
+                assertNull(session.token(other))
+                listeners.first().close()
+                awaitSwitch(enabled = true, checked = true)
+                listeners.last().close()
+                awaitSwitch(enabled = false, checked = false)
+                assertNull(session.token(peer))
+                session.own(listener(), setOf(peer, other))
+                awaitSwitch(enabled = true, checked = false)
+                scenario.onActivity { it.window.decorView.views<Switch>().single().performClick() }
+                assertNotNull(session.token(peer))
+                scenario.click("Retry hardware details")
+                scenario.awaitText("Hardware details read just now")
+                scenario.awaitText("Fixture CPU")
+                scenario.awaitText("Internal storage")
+                scenario.click("Sensors\n1 reported sensor")
+                scenario.awaitText("Fixture sensor")
+                assertNotNull(entered.poll(10, TimeUnit.SECONDS))
+                scenario.tap("Back to devices")
+                scenario.awaitText(peer.name)
+                scenario.tap(peer.name)
+                scenario.awaitText("Getting current hardware details…")
+                val request = checkNotNull(entered.poll(10, TimeUnit.SECONDS))
+                scenario.tap("Back to devices")
+                waitFor {
+                    var closed = false
+                    scenario.onActivity { closed = it.window.decorView.views<ThisDeviceView>().isEmpty() }
+                    closed
+                }
+                assertThrows(java.util.concurrent.CancellationException::class.java) { request.check() }
+                scenario.awaitText(other.name)
+                scenario.tap(other.name)
+                scenario.awaitText("Couldn’t retrieve hardware details.")
+                scenario.awaitText("192.168.20.7:48555")
+                late.countDown()
+                scenario.onActivity { activity ->
+                    val root = activity.window.decorView
+                    assertFalse(root.hasText("Retired model"))
+                    assertFalse(root.hasText("Fixture CPU"))
+                    assertFalse(root.views<Switch>().single().isChecked)
+                }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                assertFalse(session.isOpen)
+                assertNull(session.token(peer))
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                val (reopened) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
+                assertNull(reopened.token(peer))
+                awaitSwitch(enabled = true, checked = false)
+            } finally {
+                startListeners.countDown()
+                late.countDown()
+            }
+        }
+    }
+
+    @Test fun routeResultStaysOnDevicesWhenOriginOverviewCannotReopen() {
+        val other = PairingPeer("Other device", "B".repeat(64), UUID(0, 0))
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
+        val result = "Verified via Local network (LAN) · 192.168.20.7:48555."
+        val fallback = "${peer.name}: $result"
+        // Exercise a failed read, a successful read without the peer, and a local tap before readback.
+        for (readback in listOf("failed", "missing", "local")) {
+            val checked = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            fixture(PairingBackend(list = {
+                if (checked.count != 0L) listOf(peer, other) else when (readback) {
+                    "failed" -> throw IOException("Fixture list failure")
+                    "missing" -> listOf(other)
+                    else -> {
+                        check(release.await(15, TimeUnit.SECONDS))
+                        listOf(peer, other)
+                    }
+                }
+            }, routes = { selected -> if (selected == peer) listOf(route) else emptyList() }, check = { selected, _ ->
+                assertEquals(peer, selected)
+                checked.countDown()
+                route
+            }))
+            launch().use { scenario ->
+                try {
+                    scenario.awaitText(peer.name)
+                    scenario.tap(peer.name)
+                    scenario.awaitText("192.168.20.7:48555")
+                    scenario.click("Test")
+                    when (readback) {
+                        "failed" -> scenario.awaitText(instrumentation.targetContext.getString(R.string.pairing_list_failed))
+                        "missing" -> scenario.awaitText(other.name)
+                        else -> {
+                            scenario.awaitText("Checking paired devices…")
+                            scenario.awaitText(fallback)
+                            scenario.tap("This Device")
+                            scenario.awaitText("Internal storage")
+                            scenario.onActivity { activity ->
+                                val local = activity.window.decorView.views<ThisDeviceView>().single()
+                                assertFalse(local.hasText(fallback))
+                                assertFalse(local.hasText(result))
+                            }
+                            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+                            scenario.awaitText("Checking paired devices…")
+                            scenario.awaitText(fallback)
+                            release.countDown()
+                            scenario.awaitText(peer.name)
+                        }
+                    }
+                    scenario.onActivity { activity ->
+                        val root = activity.window.decorView
+                        assertTrue("Missing peer-labeled result after $readback readback", root.hasText(fallback))
+                        assertFalse("Unexpected overview after $readback readback", root.views<ThisDeviceView>().any())
+                    }
+                    if (readback != "failed") {
+                        scenario.tap(other.name)
+                        scenario.awaitText("Couldn’t retrieve hardware details.")
+                        scenario.onActivity { activity ->
+                            val root = activity.window.decorView
+                            assertFalse(root.hasText(fallback))
+                            assertFalse(root.hasText(result))
+                        }
+                    }
+                } finally {
+                    release.countDown()
+                }
+            }
         }
     }
 
@@ -314,6 +566,11 @@ class PairingActivityTest {
                 }
                 val title = root.views<TextView>().single { it.text.toString() == "Devices" }
                 assertEquals(Color.parseColor("#EAF3F8"), title.currentTextColor)
+            }
+            scenario.click(peer.name)
+            scenario.awaitText("Saved connections")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
                 val add = root.views<Button>().single { it.contentDescription == "Add connection" }
                 assertFalse(root.hasText("Test"))
                 assertSame(root.views<TextView>().single { it.text.toString() == "Saved connections" }.parent, add.parent)
@@ -342,6 +599,7 @@ class PairingActivityTest {
                 assertFalse(activity.window.decorView.hasText("Enter address manually"))
                 assertFalse(activity.window.decorView.hasText("Scan QR code"))
             }
+            scenario.click(peer.name)
             scenario.click("Add connection")
             scenario.awaitText("Local network (LAN)")
             scenario.awaitText("Tailscale")
@@ -354,11 +612,14 @@ class PairingActivityTest {
         fixture(PairingBackend(list = { listOf(peer) }, routes = { assertEquals(peer, it); listOf(route) },
             listDevices = { PairingDevices(listOf(peer), peerStoreUnavailable = true) }))
         launch().use { scenario ->
-            scenario.awaitText("192.168.20.7:48555")
             scenario.awaitText("Couldn’t read nearby pairings. Previously saved connections are still available.")
             scenario.onActivity { activity ->
-                val buttons = activity.window.decorView.views<Button>()
                 assertFalse(activity.window.decorView.views<ImageButton>().single { it.contentDescription == "Add device" }.isEnabled)
+            }
+            scenario.click(peer.name)
+            scenario.awaitText("192.168.20.7:48555")
+            scenario.onActivity { activity ->
+                val buttons = activity.window.decorView.views<Button>()
                 assertTrue(buttons.single { it.contentDescription == "Add connection" }.isEnabled)
             }
         }
@@ -537,7 +798,9 @@ class PairingActivityTest {
                 cancel.markEnrollmentConfirmed()
             }))
         launch().use { scenario ->
+            scenario.click(peer.name)
             scenario.awaitText("192.168.20.7:48555")
+            scenario.click("Back to devices")
             scenario.click("Add device")
             scenario.awaitText("Discovery name")
             scenario.onActivity { assertEquals(1, it.window.decorView.views<Button>().count { b -> b.text == "Request pairing" }) }
@@ -561,6 +824,9 @@ class PairingActivityTest {
             scenario.awaitText(enrolled.name)
             scenario.click(enrolled.name)
             scenario.awaitText("192.168.20.8:48555")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("192.168.20.7:48555")) }
+            scenario.click("Back to devices")
+            scenario.click(peer.name)
             scenario.awaitText("192.168.20.7:48555")
             scenario.onActivity { activity ->
                 assertEquals(1, activity.window.decorView.views<Button>().count { it.contentDescription == "Add connection" })
@@ -690,7 +956,8 @@ class PairingActivityTest {
             cancellation.await(java.util.concurrent.CompletableFuture())
         }))
         launch().use { scenario ->
-            scenario.awaitText("Saved connections")
+            scenario.click(peer.name)
+            scenario.awaitText("Connection tools")
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
                 assertFalse(root.hasText("Open LAN listener"))
@@ -735,6 +1002,7 @@ class PairingActivityTest {
                 AutomaticRouteSetup.Exchange(listOf(route to AutomaticRouteSetup.Status.VERIFIED))
             }))
         launch().use { scenario ->
+            scenario.click(peer.name)
             scenario.awaitText("No saved connections.")
             scenario.click("Connection tools")
             scenario.click("Open Tailscale listener")
@@ -789,7 +1057,7 @@ class PairingActivityTest {
                 saved.get().single()
             }))
         launch().use { scenario ->
-            scenario.awaitText("Fixture PC")
+            scenario.click(peer.name)
             scenario.click("Add connection")
             scenario.click("Tailscale")
             scenario.onActivity { activity ->
@@ -798,6 +1066,7 @@ class PairingActivityTest {
             scenario.click("Save connection")
             scenario.awaitText("100.64.10.2:48888")
             scenario.recreate()
+            scenario.click(peer.name)
             scenario.awaitText("100.64.10.2:48888")
             scenario.click("Test")
             scenario.awaitText("Couldn’t verify the paired PC and Clover network. No further routes were tried.")
@@ -825,11 +1094,12 @@ class PairingActivityTest {
             unpair = { selected -> assertEquals(peer, selected); peers.set(emptyList()) },
             reopen = { _, _, _, _, _, _ -> error("Unexpected listener") }))
         launch().use { scenario ->
+            scenario.awaitText("Paired Windows PC")
+            scenario.click(peer.name)
             scenario.awaitText("100.64.0.24:48553")
             instrumentation.waitForIdleSync()
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
-                assertTrue(root.hasText("Paired Windows PC"))
                 assertFalse(root.hasText("Test connections"))
                 assertFalse(root.hasText("Add connection"))
                 val heading = root.views<TextView>().single { it.text.toString() == "Saved connections" }
@@ -862,12 +1132,6 @@ class PairingActivityTest {
                     image.recycle()
                 }
             }
-            scenario.click("Add device")
-            scenario.awaitText("Local Network")
-            scenario.onActivity { it.window.decorView.assertAddDeviceActions() }
-            scenario.click("Back to devices")
-            scenario.awaitText("100.64.0.24:48553")
-            instrumentation.waitForIdleSync()
             scenario.tap("Options for Fixture PC")
             clickPopup("Remove pairing")
             waitFor { popupNode("Remove pairing with Fixture PC?") != null }
@@ -876,7 +1140,10 @@ class PairingActivityTest {
             waitFor { popupNode("Remove pairing with Fixture PC?") == null }
         }
         launch().use { scenario ->
-            scenario.awaitText("100.64.0.24:48553")
+            scenario.click("Add device")
+            scenario.awaitText("Local Network")
+            scenario.onActivity { it.window.decorView.assertAddDeviceActions() }
+            scenario.click("Back to devices")
             scenario.tap("Options for Fixture PC")
             clickPopup("Remove pairing")
             waitFor { popupNode("Remove pairing with Fixture PC?") != null }
@@ -1062,6 +1329,7 @@ class PairingActivityTest {
             }))
         try {
             launch().use { scenario ->
+                scenario.click(peer.name)
                 scenario.awaitText("old-pc.local:48553")
                 scenario.click("Add connection")
                 scenario.onActivity { it.window.decorView.views<EditText>().first().setText(replacement.host) }

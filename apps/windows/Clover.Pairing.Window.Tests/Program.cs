@@ -3,6 +3,7 @@ using System.Net;
 using Clover.Service.Pairing;
 
 LocalSystemVolumeTests.Run();
+DeviceOverviewWindowTests.Run();
 
 // Execute the real controller and posted callbacks through a portable semantic view.
 foreach (string outcome in new[] { "Peer", "Empty", "Failed read" })
@@ -89,6 +90,8 @@ const string Warning = "Pairing could not be confirmed. Check the paired-device 
         !view.HasText("Add Device"))
         throw new Exception("Devices should start with an local detail panel and only the host pairing action.");
     view.Select(TestPairingView.PeersName, 2);
+    if (!view.HasText("Hardware details unavailable.") || view.HasText("This Device"))
+        throw new Exception("Selecting a paired device must show its own overview without local hardware details.");
     if (!view.HasText($"Routes from {Environment.MachineName} to Travel PC") ||
         view.HasText("Routes from " + Environment.MachineName + " to Studio PC"))
         throw new Exception("Only the selected device should own the route panel.");

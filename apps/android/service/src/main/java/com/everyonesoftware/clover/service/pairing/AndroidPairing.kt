@@ -3,6 +3,7 @@ package com.everyonesoftware.clover.service.pairing
 import android.annotation.TargetApi
 import android.content.Context
 import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.SystemClock
 import java.io.IOException
@@ -31,6 +32,9 @@ import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509TrustManager
 
+internal typealias OpenOverviewListener = (PairingMode, InetAddress, String, (InetAddress) -> Boolean,
+    () -> Boolean, (Socket, (() -> Unit) -> Unit) -> Unit) -> OverviewListener?
+
 /** Blocking, service-private enrollment and connections. Call from a background executor. */
 internal class AndroidPairing(context: Context) {
     private val appContext = context.applicationContext
@@ -54,6 +58,115 @@ internal class AndroidPairing(context: Context) {
         val enrollment = peerTrust.enrollment(peer, ::currentPin)
         if (enrollment.generation == null) return emptyList()
         return peerTrust.withCurrent(enrollment, ::currentPin) { connections.readPeer(enrollment) }
+    }
+
+    @TargetApi(29)
+    fun requestOverview(peer: PairingPeer, cancellation: PairingCancellation): OverviewReply {
+        if (Build.VERSION.SDK_INT < 29) throw ConnectionUnavailable()
+        val identity = currentIdentity()
+        val enrollment = overviewEnrollment(peer, identity)
+        val saved = withOverviewEnrollment(enrollment, identity) { overviewRoutes(enrollment) }
+        var reply: OverviewReply? = null
+        TrustedConnection.check(saved, cancellation) { route, attempt ->
+            val target = overviewTarget(route) ?: throw ConnectionUnavailable()
+            val tunnel = if (route.mode == PairingMode.TAILSCALE) {
+                vpn.ingress(checkNotNull(target.address)) ?: throw ConnectionUnavailable()
+            } else null
+            connectTrusted(target, attempt, DeviceOverview.DEADLINE_MS, automatic = true, exactVpn = tunnel,
+                scopedLanDns = true) { socket, _, path, verification ->
+                fun recheck() = withOverviewEnrollment(enrollment, identity) {
+                    if (route !in overviewRoutes(enrollment)) throw ConnectionRejected()
+                    attempt.check()
+                    path()
+                }
+                reply = TrustedConnection.overview(socket, identity.keyManager(), identity.certificate, enrollment.peer,
+                    attempt, verification, ::recheck)
+            }
+        }
+        return checkNotNull(reply)
+    }
+
+    private fun overviewEnrollment(peer: PairingPeer, identity: DeviceIdentity): PairingEnrollment =
+        if (peer.isRoleFree) peerTrust.enrollment(peer) { identity.fingerprint }.also {
+            if (it.generation == null) throw ConnectionRejected()
+        } else knownCoordinator(peer).first
+
+    private fun <T> withOverviewEnrollment(enrollment: PairingEnrollment, identity: DeviceIdentity, body: () -> T): T =
+        if (enrollment.peer.isRoleFree) peerTrust.withCurrent(enrollment, { requireSessionIdentity(identity).fingerprint }, body)
+        else trust.withCurrent(enrollment, { requireSessionIdentity(identity) }, body)
+
+    private fun overviewRoutes(enrollment: PairingEnrollment): List<SavedConnection> =
+        if (enrollment.peer.isRoleFree) connections.readPeer(enrollment) else connections.read(enrollment)
+
+    internal fun overviewTarget(route: SavedConnection): PairingTarget? = route.copy(port = DeviceOverview.PORT)
+        .target().takeIf { it.mode == PairingMode.LAN || it.address?.hostAddress == route.host }
+
+    private data class OverviewIngress(val live: () -> Boolean,
+        val monitor: (() -> Unit) -> AutoCloseable)
+
+    @TargetApi(29)
+    fun serveOverviews(session: ForegroundOverview, open: OpenOverviewListener = ScopedRouteListener::openOverview,
+        collect: () -> DeviceHardware?) {
+        if (Build.VERSION.SDK_INT < 29 || !session.isOpen) return
+        val peers = listDevices().peers
+        if (peers.isEmpty() || !session.isOpen) return
+        val identity = currentIdentity()
+        val enrolled = peers.mapNotNull { peer ->
+            if (!session.isOpen) return
+            runCatching {
+                val enrollment = overviewEnrollment(peer, identity)
+                withOverviewEnrollment(enrollment, identity) { enrollment }
+            }.getOrNull()
+        }.groupBy { it.peer.fingerprint }.mapNotNull { (pin, matches) ->
+            matches.singleOrNull()?.let { pin to it }
+        }.toMap()
+        if (enrolled.isEmpty()) return
+        val key = identity.keyManager(serveChecks = true)
+        val shareablePeers = enrolled.values.mapTo(mutableSetOf()) { it.peer }
+        // Queue other workers before trust/path validation, not inside the UI's short consent gate.
+        val replyGate = Any()
+        // Incoming reachability is independent of any route this device saved to the caller.
+        // Admit a source only on the accepted socket's exact link, then identify it by its TLS leaf.
+        fun listen(mode: PairingMode, local: InetAddress, device: String, live: () -> Boolean,
+            ingress: (InetAddress) -> OverviewIngress?) {
+            if (!session.isOpen) return
+            val listener = open(mode, local, device, { remote -> session.isOpen && ingress(remote) != null },
+                { session.isOpen && live() }) respond@{ socket, withPath ->
+                val path = ingress(socket.inetAddress)?.takeIf { it.live() } ?: return@respond
+                val cancellation = PairingCancellation()
+                val watch = path.monitor { cancellation.networkLost(ConnectionRejected()) }
+                watch.use {
+                    TrustedConnection.serveOverview(socket, key, identity.certificate, cancellation,
+                        peerForPin = { pin ->
+                            enrolled[pin]?.takeIf { session.isOpen }?.let { enrollment ->
+                                runCatching { withOverviewEnrollment(enrollment, identity) { enrollment.peer } }.getOrNull()
+                            }
+                        }, grant = session::token, collect = collect) { peer, answer ->
+                        synchronized(replyGate) {
+                            withOverviewEnrollment(enrolled.getValue(peer.fingerprint), identity) {
+                                withPath {
+                                    if (!path.live()) throw ConnectionRejected()
+                                    session.publish(answer)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (listener != null) session.own(listener, shareablePeers)
+        }
+        for (binding in automaticLan.bindings()) {
+            listen(PairingMode.LAN, binding.local, binding.device, { binding in automaticLan.bindings() }) { remote ->
+                val scope = automaticLan.select(remote)?.takeIf(binding::matches) ?: return@listen null
+                OverviewIngress({ automaticLan.select(remote) == scope }, { lost -> automaticLan.monitorIngress(scope, remote, lost) })
+            }
+        }
+        vpn.binding()?.let { binding ->
+            listen(PairingMode.TAILSCALE, binding.local, binding.device, { vpn.binding() == binding }) { remote ->
+                val scope = vpn.ingress(remote)?.takeIf(binding::matches) ?: return@listen null
+                OverviewIngress({ vpn.ingress(remote) == scope }, { lost -> vpn.monitorIngress(scope, remote, lost) })
+            }
+        }
     }
 
     @TargetApi(29)
@@ -224,7 +337,7 @@ internal class AndroidPairing(context: Context) {
                                 }
                             }
                             when (endpoint.mode) {
-                                PairingMode.LAN -> automaticLan.bind(endpoint.address, socket, path, verification, ::exchange)
+                                PairingMode.LAN -> automaticLan.bind(endpoint.address, socket, path, verification, exchange = ::exchange)
                                 PairingMode.TAILSCALE -> {
                                     val exact = vpn.ingress(endpoint.address) ?: throw ConnectionUnavailable()
                                     vpn.bindExact(exact, endpoint.address, socket, path, verification) { check ->
@@ -518,7 +631,7 @@ internal class AndroidPairing(context: Context) {
 
     @TargetApi(29)
     private fun <T> connectTrusted(target: PairingTarget, cancellation: PairingCancellation, timeout: Long, automatic: Boolean,
-        exactVpn: PairingVpn.Ingress? = null,
+        exactVpn: PairingVpn.Ingress? = null, scopedLanDns: Boolean = false,
         operation: (Socket, InetAddress, () -> Unit, ConnectionVerification) -> T): T {
         val verification = ConnectionVerification()
         return Socket(Proxy.NO_PROXY).use { socket ->
@@ -541,8 +654,15 @@ internal class AndroidPairing(context: Context) {
                     }
                 }
                 if (automatic && target.mode == PairingMode.LAN) {
-                    val remote = target.address ?: resolveLan(target, cancellation, checking = true).first
-                    automaticLan.bind(remote, socket, cancellation, verification) { local, check -> exchange(remote, local, check) }
+                    val named = if (scopedLanDns && target.address == null) resolveOverviewLan(target, cancellation) else null
+                    val remote = when {
+                        named != null -> named.first
+                        target.address != null -> target.address
+                        else -> resolveLan(target, cancellation, checking = true).first
+                    }
+                    automaticLan.bind(remote, socket, cancellation, verification, named?.second) { local, check ->
+                        exchange(remote, local, check)
+                    }
                 } else withTrustedPairingPath(legacy = { scoped(socket, target, cancellation, verification, ::exchange) },
                     exact = exactVpn?.let { selected ->
                         {
@@ -733,7 +853,9 @@ internal class AndroidPairing(context: Context) {
         }
 
     private fun resolveLan(target: PairingTarget, cancellation: PairingCancellation, checking: Boolean): Pair<InetAddress, InetAddress> {
-        val candidates = target.address?.let { arrayOf(it) } ?: resolveLanName(target.host, cancellation, checking)
+        val candidates = target.address?.let { arrayOf(it) } ?: resolveLanName(cancellation, checking) {
+            InetAddress.getAllByName(target.host)
+        }
         for (peer in candidates) {
             cancellation.check()
             val local = PairingLan.permittedLocalAddress(peer)
@@ -742,8 +864,30 @@ internal class AndroidPairing(context: Context) {
         throw if (checking) ConnectionUnavailable() else IOException("The pairing host must be on the same private IPv4 LAN.")
     }
 
-    private fun resolveLanName(host: String, cancellation: PairingCancellation, checking: Boolean): Array<InetAddress> = try {
-        PairingWork("pairing-lan-dns", resolver) { InetAddress.getAllByName(host) }.use { cancellation.await(it.result) }
+    @TargetApi(29)
+    internal fun resolveOverviewLan(target: PairingTarget, cancellation: PairingCancellation,
+        lookup: (Network, String) -> Array<InetAddress> = Network::getAllByName): Pair<InetAddress, AutomaticLanPath.Scope> {
+        if (target.mode != PairingMode.LAN || target.address != null) throw ConnectionUnavailable()
+        for ((network, bindings) in automaticLan.bindings().groupBy { it.network }) {
+            cancellation.check()
+            val answers = try {
+                resolveLanName(cancellation, checking = true) { lookup(network, target.host) }
+            } catch (_: ConnectionUnavailable) {
+                cancellation.check()
+                continue
+            }
+            for (remote in answers) {
+                cancellation.check()
+                val scope = automaticLan.select(remote) ?: continue
+                if (bindings.any { it.matches(scope) }) return remote to scope
+            }
+        }
+        throw ConnectionUnavailable()
+    }
+
+    private fun resolveLanName(cancellation: PairingCancellation, checking: Boolean,
+        lookup: () -> Array<InetAddress>): Array<InetAddress> = try {
+        PairingWork("pairing-lan-dns", resolver, lookup).use { cancellation.await(it.result) }
     } catch (_: RejectedExecutionException) {
         throw if (checking) ConnectionUnavailable() else IOException("Another pairing address lookup is still finishing.")
     } catch (_: java.net.UnknownHostException) {

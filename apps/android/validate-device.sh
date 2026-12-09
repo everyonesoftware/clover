@@ -20,7 +20,12 @@ run_test() {
 const fs = require('node:fs');
 const text = fs.readFileSync(process.argv[2], 'utf8');
 const match = text.match(/OK \((\d+) tests?\)/);
-if (!match || Number(match[1]) !== Number(process.argv[3]) || /FAILURES!!!|shortMsg=|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE:\s*-\d+/.test(text)) {
+const expected = Number(process.argv[3]);
+const passed = Array.from(text.matchAll(/([\s\S]*?)^INSTRUMENTATION_STATUS_CODE: (-?\d+)\r?$/gm)).flatMap(([, block, code]) => {
+ return code === '0' ? [`${block.match(/^INSTRUMENTATION_STATUS: class=(.+)$/m)?.[1]}#${block.match(/^INSTRUMENTATION_STATUS: test=(.+)$/m)?.[1]}`] : [];
+});
+if (!match || Number(match[1]) !== expected || passed.length !== expected || new Set(passed).size !== expected ||
+ passed.some(method => method.includes('undefined')) || /FAILURES!!!|shortMsg=|INSTRUMENTATION_FAILED|INSTRUMENTATION_STATUS_CODE:\s*-\d+/.test(text)) {
  console.error('Instrumentation did not complete the exact expected passing tests'); process.exit(1);
 }
 JS
@@ -55,7 +60,8 @@ fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 34
+run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 38
+run_test service-overview-routes com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.OverviewRouteTest 3
 sdk=$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')
 if [[ ! "$sdk" =~ ^[0-9]+$ ]]; then
  printf 'Invalid Android API level: %s\n' "$sdk" >&2

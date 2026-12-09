@@ -91,15 +91,44 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
 
     @RequiresApi(29)
     fun <T> bind(remote: InetAddress, socket: Socket, cancellation: PairingCancellation,
-        verification: ConnectionVerification, exchange: (InetAddress, () -> Unit) -> T): T {
-        val selected = select(remote) ?: throw verification.interrupted()
+        verification: ConnectionVerification, expected: Scope? = null,
+        exchange: (InetAddress, () -> Unit) -> T): T {
+        val selected = select(remote)?.takeIf { expected == null || expected == it } ?: throw verification.interrupted()
         val callbackReady = CompletableFuture<Unit>()
         fun pathLost() = cancellation.networkLost(verification.interrupted())
+        val subscription = try { monitor(selected, remote, { callbackReady.complete(Unit) }, ::pathLost) }
+        catch (_: RuntimeException) { cancellation.check(); throw verification.interrupted() }
+        subscription.use {
+            // Wait for initial capabilities, link properties and blocked status before egress.
+            // If the selected network cannot be observed, the probe deadline omits the route.
+            cancellation.await(callbackReady)
+            return withAutomaticLanPath(socket, selected, { select(remote) }, { scope, raw -> scope.network.bindSocket(raw) },
+                cancellation, verification) { check -> exchange(selected.local, check) }
+        }
+    }
+
+    @RequiresApi(29)
+    fun monitorIngress(selected: Scope, remote: InetAddress, lost: () -> Unit): AutoCloseable {
+        val ready = CompletableFuture<Boolean>()
+        val subscription = try {
+            monitor(selected, remote, { ready.complete(true) }, { ready.complete(false); lost() })
+        } catch (_: RuntimeException) { throw ConnectionRejected() }
+        try {
+            if (!awaitInitialVpnPath(ready, 1_000) || select(remote) != selected) throw ConnectionRejected()
+            return subscription
+        } catch (failure: Exception) {
+            runCatching { subscription.close() }
+            throw ConnectionRejected()
+        }
+    }
+
+    @RequiresApi(29)
+    private fun monitor(selected: Scope, remote: InetAddress, ready: () -> Unit, pathLost: () -> Unit): AutoCloseable {
         val callback = object : ConnectivityManager.NetworkCallback() {
             override fun onLost(network: Network) { if (network == selected.network) pathLost() }
             override fun onBlockedStatusChanged(network: Network, blocked: Boolean) {
                 if (network == selected.network) {
-                    if (blocked) pathLost() else callbackReady.complete(Unit)
+                    if (blocked) pathLost() else ready()
                 }
             }
             override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
@@ -114,17 +143,8 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
             .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
             .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
             .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-        try { connectivity.registerNetworkCallback(request, callback) }
-        catch (_: RuntimeException) { cancellation.check(); throw verification.interrupted() }
-        try {
-            // Wait for initial capabilities, link properties and blocked status before egress.
-            // If the selected network cannot be observed, the probe deadline omits the route.
-            cancellation.await(callbackReady)
-            return withAutomaticLanPath(socket, selected, { select(remote) }, { scope, raw -> scope.network.bindSocket(raw) },
-                cancellation, verification) { check -> exchange(selected.local, check) }
-        } finally {
-            connectivity.unregisterNetworkCallback(callback)
-        }
+        connectivity.registerNetworkCallback(request, callback)
+        return AutoCloseable { connectivity.unregisterNetworkCallback(callback) }
     }
 
     private fun NetworkCapabilities.eligible() = hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) &&

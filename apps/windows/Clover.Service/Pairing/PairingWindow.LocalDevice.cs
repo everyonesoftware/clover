@@ -11,13 +11,45 @@ internal sealed partial class PairingWindow
 
         public void AddLocalDeviceRow() => peers!.AddDeviceRow("This Device", "\uE7F8", Environment.MachineName);
 
+        private void ShowDeviceSummary(string name, string info, bool local)
+        {
+            C<TextBlock>("DeviceSummaryName").Text = name;
+            C<TextBlock>("DeviceSummaryInfo").Text = info;
+            C<Viewbox>("LocalDeviceArt").Visibility = local ? Visibility.Visible : Visibility.Collapsed;
+            C<FontIcon>("PairedDeviceArt").Visibility = local ? Visibility.Collapsed : Visibility.Visible;
+            C<Border>("DeviceSummary").Visibility = Visibility.Visible;
+        }
+
+        public void ShowPairedDevice(string name, string hardwareNotice)
+        {
+            Label(name, PairingArea.Detail, PairingTextStyle.Heading);
+            ShowDeviceSummary(name, "", local: false);
+            SetPairedHardware(hardwareNotice, null);
+            C<StackPanel>("OverviewCommands").Visibility = Visibility.Visible;
+            C<Border>("PeerNetworkCard").Visibility = Visibility.Visible;
+        }
+
+        public void SetPairedHardware(string notice, DeviceHardware? hardware)
+        {
+            var status = C<TextBlock>("DeviceSnapshotStatus");
+            status.Visibility = Visibility.Visible;
+            status.Text = notice;
+            C<TextBlock>("DeviceSummaryInfo").Visibility = hardware is null ? Visibility.Collapsed : Visibility.Visible;
+            C<Border>("LocalNetworkCard").Visibility = Visibility.Collapsed;
+            C<TextBlock>("LocalInventoryNote").Visibility = Visibility.Collapsed;
+            C<StackPanel>("LocalDeviceDetails").Visibility = hardware is null ? Visibility.Collapsed : Visibility.Visible;
+            RenderHardware(hardware, null);
+        }
+
         public void ShowLocalDevice()
         {
             Label("This Device", PairingArea.Detail, PairingTextStyle.Heading);
             var host = C<StackPanel>("LocalDeviceDetails");
             int version = ++localDetailsVersion;
-            C<TextBlock>("LocalComputerName").Text = Environment.MachineName;
-            C<TextBlock>("LocalComputerModel").Text = "Reading PC model…";
+            ShowDeviceSummary(Environment.MachineName, "Reading PC model…", local: true);
+            C<TextBlock>("DeviceSummaryInfo").Visibility = Visibility.Visible;
+            C<Border>("LocalNetworkCard").Visibility = Visibility.Visible;
+            C<TextBlock>("LocalInventoryNote").Visibility = Visibility.Visible;
             C<TextBlock>("LocalStorageFree").Text = "Reading system volume…";
             C<TextBlock>("LocalStorageTotal").Text = "";
             C<ProgressBar>("LocalStorageUsed").Visibility = Visibility.Collapsed;
@@ -36,30 +68,52 @@ internal sealed partial class PairingWindow
             // Capture the UI context; retired views must never overwrite the active pane.
             var info = await Task.Run(LocalPcInventory.Read);
             if (root is null || version != localDetailsVersion) return;
-            C<TextBlock>("LocalComputerModel").Text = info.Model ?? "PC model not reported by Windows";
-            if (info.Storage is { } disk)
-            {
-                var meter = C<ProgressBar>("LocalStorageUsed");
-                meter.Maximum = disk.TotalBytes;
-                meter.Value = disk.TotalBytes - disk.FreeBytes;
-                meter.Visibility = Visibility.Visible;
-                C<TextBlock>("LocalStorageFree").Text = $"{FormatSize(disk.FreeBytes)} free";
-                C<TextBlock>("LocalStorageTotal").Text = $"{FormatSize(disk.TotalBytes - disk.FreeBytes)} used · {FormatSize(disk.TotalBytes)} total ({disk.Name})";
-            }
-            else C<TextBlock>("LocalStorageFree").Text = LocalPcInventory.Unavailable;
-            C<TextBlock>("LocalProcessor").Text = info.Processor ?? $"Processor: {LocalPcInventory.Unavailable}";
-            C<TextBlock>("LocalMemory").Text = info.MemoryKiB is { } kib
-                ? $"Installed RAM: {FormatSize(kib * 1024.0)}" : $"Installed RAM: {LocalPcInventory.Unavailable}";
+            RenderHardware(info.Hardware, info.VolumeLabel);
             C<TextBlock>("LocalAddresses").Text = info.Addresses;
             C<TextBlock>("LocalWiFi").Text = info.WiFi;
-            C<TextBlock>("LocalSensorList").Text = info.Sensors;
-            C<TextBlock>("LocalSystemSpecs").Text = info.SystemSpecs;
+        }
+
+        private void RenderHardware(DeviceHardware? info, string? volumeLabel)
+        {
+            const string unavailable = LocalPcInventory.Unavailable;
+            C<TextBlock>("DeviceSummaryInfo").Text = info is null ? "" : info.Model ?? "Model not reported";
+            var meter = C<ProgressBar>("LocalStorageUsed");
+            meter.Visibility = Visibility.Collapsed;
+            meter.Value = 0;
+            C<TextBlock>("LocalStorageFree").Text = info is null ? "" : unavailable;
+            C<TextBlock>("LocalStorageTotal").Text = "";
+            if (info is { StorageTotal: > 0 })
+            {
+                var used = info.StorageTotal - info.StorageFree;
+                meter.Maximum = info.StorageTotal;
+                meter.Value = used;
+                meter.Visibility = Visibility.Visible;
+                C<TextBlock>("LocalStorageFree").Text = $"{FormatSize(info.StorageFree)} free";
+                C<TextBlock>("LocalStorageTotal").Text = $"{FormatSize(used)} used · {FormatSize(info.StorageTotal)} total" +
+                    (volumeLabel is null ? "" : $" ({volumeLabel})");
+            }
+            C<TextBlock>("LocalProcessor").Text = info is null ? "" : info.Processor ?? $"Processor: {unavailable}";
+            C<TextBlock>("LocalMemory").Text = info is null ? "" : info.Ram > 0 ? $"RAM: {FormatSize(info.Ram)}" : $"RAM: {unavailable}";
+            C<TextBlock>("LocalSensorList").Text = info is null ? "" : info.Sensors switch
+            {
+                null => unavailable, { Count: 0 } => "No sensors reported", _ => string.Join("\n", info.Sensors)
+            };
+            C<TextBlock>("LocalSystemSpecs").Text = info is null ? "" : $"Operating system: {info.Os ?? unavailable}\n" +
+                $"System architecture: {info.Architecture ?? unavailable}\n" +
+                $"Logical processors: {(info.LogicalProcessors == 0 ? unavailable : info.LogicalProcessors.ToString())}";
         }
 
         private void ClearLocalDevice()
         {
             ++localDetailsVersion;
+            C<Border>("DeviceSummary").Visibility = Visibility.Collapsed;
+            C<Border>("PeerNetworkCard").Visibility = Visibility.Collapsed;
             C<StackPanel>("LocalDeviceDetails").Visibility = Visibility.Collapsed;
+            C<StackPanel>("OverviewCommands").Visibility = Visibility.Collapsed;
+            var status = C<TextBlock>("DeviceSnapshotStatus");
+            status.Visibility = Visibility.Collapsed;
+            status.Text = "";
+            RenderHardware(null, null);
             C<Expander>("LocalSensors").IsExpanded = false;
             C<Expander>("LocalSystem").IsExpanded = false;
         }

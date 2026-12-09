@@ -1,6 +1,17 @@
 <resources>
     <string name="this_device">This Device</string>
     <string name="this_device_unknown">Unavailable</string>
+    <string name="paired_overview_loading">Getting current hardware details…</string>
+    <string name="paired_overview_unavailable">Couldn’t retrieve hardware details.</string>
+    <string name="paired_overview_inventory_unavailable">This device couldn’t read its hardware details.</string>
+    <string name="paired_overview_disabled">Hardware sharing is off on this device.</string>
+    <string name="paired_overview_snapshot">Hardware details read just now</string>
+    <string name="paired_overview_retry">Retry hardware details</string>
+    <string name="paired_overview_your_hardware">Your hardware</string>
+    <string name="paired_overview_sharing">Share with this device</string>
+    <string name="paired_overview_sharing_note">Allow this peer to request your hardware details while Clover Devices is open. A verified incoming connection is required.</string>
+    <string name="paired_overview_sharing_unavailable">Sharing is unavailable without a secure listening connection on this device.</string>
+    <string name="paired_device_saved_routes_note">Saved routes don’t indicate whether this device is online.</string>
     <string name="this_device_loading">Reading device details…</string>
     <string name="this_device_android">Android</string>
     <string name="this_device_platform">%1$s · Android</string>

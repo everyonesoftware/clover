@@ -8,19 +8,33 @@ using Windows.Devices.Sensors;
 
 namespace Clover.Service.Pairing;
 
-// Display-only. No discovery, DNS lookups, device identifiers, storage writes, or sharing of inventory.
-internal sealed record LocalPcInventory(string? Model, LocalSystemVolume? Storage, string? Processor, ulong? MemoryKiB,
-    string Addresses, string WiFi, string Sensors, string SystemSpecs)
+// The hardware subset is deliberately separate from local-only network and volume-label details.
+internal sealed record LocalPcInventory(DeviceHardware Hardware, string? VolumeLabel, string Addresses, string WiFi)
 {
     internal const string Unavailable = "Not available";
 
     internal static LocalPcInventory Read()
     {
         var adapters = Try(NetworkInterface.GetAllNetworkInterfaces, Array.Empty<NetworkInterface>());
-        return new(ReadModel(), Try(LocalSystemVolume.Read, null), ReadRegistry(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString"),
-            Try<ulong?>(() => GetPhysicallyInstalledSystemMemory(out var kib) && kib > 0 ? kib : null, null),
-            ReadAddresses(adapters), Try(() => ReadWiFi(adapters), $"Wi-Fi capability: {Unavailable}"), ReadSensors(),
-            $"Windows build: {Environment.OSVersion.Version}\nSystem architecture: {RuntimeInformation.OSArchitecture}\nLogical processors available to Clover: {Environment.ProcessorCount}");
+        var (hardware, label) = ReadHardware();
+        return new(hardware, label, ReadAddresses(adapters), Try(() => ReadWiFi(adapters), $"Wi-Fi capability: {Unavailable}"));
+    }
+
+    internal static (DeviceHardware Hardware, string? VolumeLabel) ReadHardware()
+    {
+        var storage = Try(LocalSystemVolume.Read, null);
+        int processors = Environment.ProcessorCount;
+        return (new(DeviceOverviewWire.SafeLocalText(ReadModel()), $"Windows (build {Environment.OSVersion.Version})",
+            RuntimeInformation.OSArchitecture.ToString(),
+            DeviceOverviewWire.SafeLocalText(ReadRegistry(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0", "ProcessorNameString")),
+            processors is > 0 and <= ushort.MaxValue ? (ushort)processors : (ushort)0,
+            storage?.TotalBytes ?? 0, storage?.FreeBytes ?? 0, Try(ReadVisibleRam, 0L), ReadSensors()), storage?.Name);
+    }
+
+    private static long ReadVisibleRam()
+    {
+        var status = new MemoryStatus { Length = (uint)Marshal.SizeOf<MemoryStatus>() };
+        return GlobalMemoryStatusEx(ref status) && status.TotalPhysical <= long.MaxValue ? (long)status.TotalPhysical : 0;
     }
 
     private static string? ReadModel()
@@ -92,18 +106,24 @@ internal sealed record LocalPcInventory(string? Model, LocalSystemVolume? Storag
         6 => "802.11g", 5 or 2 => "802.11b", 4 => "802.11a", _ => null
     };
 
-    private static string ReadSensors()
+    private static IReadOnlyList<string>? ReadSensors()
     {
         var sensors = new List<string>();
+        bool complete = true;
         Add("Accelerometer", () => Accelerometer.GetDefault() is not null);
         Add("Gyroscope", () => Gyrometer.GetDefault() is not null);
         Add("Magnetometer", () => Magnetometer.GetDefault() is not null);
         Add("Barometer", () => Barometer.GetDefault() is not null);
         Add("Ambient light", () => LightSensor.GetDefault() is not null);
 
-        return sensors.Count == 0 ? "Windows did not expose any supported sensors to Clover." : string.Join("\n", sensors);
+        return sensors.Count == 0 && !complete ? null : sensors.ToArray();
 
-        void Add(string label, Func<bool> exposed) { if (Try(exposed, false)) sensors.Add(label); }
+        void Add(string label, Func<bool> exposed)
+        {
+            bool? available = Try<bool?>(() => exposed(), null);
+            if (available is true) sensors.Add(label);
+            else if (available is null) complete = false;
+        }
     }
 
     private static T Try<T>(Func<T> read, T fallback)
@@ -114,9 +134,15 @@ internal sealed record LocalPcInventory(string? Model, LocalSystemVolume? Storag
             EntryPointNotFoundException or DllNotFoundException) { return fallback; }
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct MemoryStatus
+    {
+        internal uint Length, Load;
+        internal ulong TotalPhysical, AvailablePhysical, TotalPageFile, AvailablePageFile, TotalVirtual, AvailableVirtual, ExtendedVirtual;
+    }
     [DllImport("kernel32.dll", ExactSpelling = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool GetPhysicallyInstalledSystemMemory(out ulong totalMemoryKiB);
+    private static extern bool GlobalMemoryStatusEx(ref MemoryStatus status);
     [DllImport("wlanapi.dll", ExactSpelling = true)]
     private static extern uint WlanOpenHandle(uint version, nint reserved, out uint negotiatedVersion, out nint handle);
     [DllImport("wlanapi.dll", ExactSpelling = true)]

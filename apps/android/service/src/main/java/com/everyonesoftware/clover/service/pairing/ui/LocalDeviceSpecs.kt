@@ -15,6 +15,8 @@ import android.os.Build
 import android.os.StatFs
 import android.provider.Settings
 import android.view.Display
+import com.everyonesoftware.clover.service.pairing.DeviceHardware
+import com.everyonesoftware.clover.service.pairing.DeviceOverview
 import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
@@ -46,32 +48,15 @@ internal object LocalDeviceSpecs {
 
     fun read(context: Context, display: Display.Mode?): Snapshot {
         val packages = context.packageManager
-        val ram = readOrNull {
-            val manager = context.getSystemService(ActivityManager::class.java) ?: return@readOrNull null
-            ActivityManager.MemoryInfo().also(manager::getMemoryInfo).totalMem.takeIf { it > 0 }
-        }
         return Snapshot(
             name = readOrNull { known(Settings.Global.getString(context.contentResolver, Settings.Global.DEVICE_NAME)) },
-            storage = readOrNull {
-                val stat = StatFs(context.filesDir.absolutePath)
-                if (stat.totalBytes > 0 && stat.availableBytes in 0..stat.totalBytes) {
-                    Storage(stat.availableBytes, stat.totalBytes)
-                } else null
-            },
-            processor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                known(Build.SOC_MODEL)?.let { model ->
-                    listOfNotNull(known(Build.SOC_MANUFACTURER)?.takeUnless { model.startsWith(it, ignoreCase = true) }, model)
-                        .joinToString(" ")
-                }
-            } else null,
+            storage = storage(context),
+            processor = processor(),
             logicalProcessors = Runtime.getRuntime().availableProcessors(),
-            ramBytes = ram,
+            ramBytes = ram(context),
             wifi = wifi(context),
             links = links(context),
-            sensors = readOrNull {
-                context.getSystemService(SensorManager::class.java)?.getSensorList(Sensor.TYPE_ALL)
-                    ?.mapNotNull { known(it.name) }?.distinct()?.sorted()
-            },
+            sensors = sensors(context),
             display = display,
             batteryPercent = readOrNull {
                 context.getSystemService(BatteryManager::class.java)?.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
@@ -82,6 +67,37 @@ internal object LocalDeviceSpecs {
             nfc = packages.hasSystemFeature(PackageManager.FEATURE_NFC),
             usbHost = packages.hasSystemFeature(PackageManager.FEATURE_USB_HOST),
         )
+    }
+
+    /** Fresh inventory, limited at collection to the explicit remote wire fields. */
+    fun readShareable(context: Context): DeviceHardware {
+        val storage = storage(context)
+        val names = DeviceOverview.sensorNames(sensors(context))
+        return DeviceHardware(DeviceOverview.safeText(model), DeviceOverview.safeText(Build.VERSION.RELEASE?.let { "Android $it" }),
+            DeviceOverview.safeText(Build.SUPPORTED_ABIS.firstOrNull()), DeviceOverview.safeText(processor()),
+            Runtime.getRuntime().availableProcessors().takeIf { it in 1..65535 }, storage?.total, storage?.available,
+            ram(context), names)
+    }
+
+    private fun ram(context: Context) = readOrNull {
+        val manager = context.getSystemService(ActivityManager::class.java) ?: return@readOrNull null
+        ActivityManager.MemoryInfo().also(manager::getMemoryInfo).totalMem.takeIf { it > 0 }
+    }
+
+    private fun storage(context: Context) = readOrNull {
+        val stat = StatFs(context.filesDir.absolutePath)
+        val total = stat.totalBytes
+        val available = stat.availableBytes
+        if (total > 0 && available in 0..total) Storage(available, total) else null
+    }
+
+    private fun processor() = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) known(Build.SOC_MODEL)?.let { model ->
+        listOfNotNull(known(Build.SOC_MANUFACTURER)?.takeUnless { model.startsWith(it, ignoreCase = true) }, model).joinToString(" ")
+    } else null
+
+    private fun sensors(context: Context) = readOrNull {
+        context.getSystemService(SensorManager::class.java)?.getSensorList(Sensor.TYPE_ALL)
+            ?.mapNotNull { known(it.name) }?.distinct()?.sorted()
     }
 
     private fun wifi(context: Context): Wifi {

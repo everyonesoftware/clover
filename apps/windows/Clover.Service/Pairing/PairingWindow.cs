@@ -25,7 +25,7 @@ internal sealed partial class PairingWindow : IDisposable
         this.running = running;
         this.quit = quit;
         view = new DevicesView(() => window is { } owner ? WindowNative.GetWindowHandle(owner) : 0);
-        controller = new(pairing, view, post, running);
+        controller = new(pairing, view, post, running, overviewFactory: pairing.OpenDeviceOverview);
     }
 
     internal void Show(TrayWin32.Point anchor)
@@ -36,12 +36,16 @@ internal sealed partial class PairingWindow : IDisposable
             if (existing.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized } presenter)
                 presenter.Restore();
             existing.Activate();
+            SyncMinimized(existing);
             return;
         }
 
         var next = window = new Window { Title = "Clover" };
+        var appWindow = next.AppWindow;
+        appWindow.Changed += WindowChanged;
         next.Closed += (_, _) =>
         {
+            appWindow.Changed -= WindowChanged;
             if (!ReferenceEquals(window, next)) return;
             window = null;
             ReleaseSettings();
@@ -77,6 +81,15 @@ internal sealed partial class PairingWindow : IDisposable
             next.Activate();
         }
         catch { Close(); throw; }
+
+        // Minimize/restore changes the state of the existing presenter, not necessarily the presenter object.
+        void WindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => SyncMinimized(next);
+    }
+
+    private void SyncMinimized(Window owner)
+    {
+        if (ReferenceEquals(window, owner))
+            controller.SetMinimized(owner.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized });
     }
 
     private void BindSettings(FrameworkElement root)
@@ -91,12 +104,15 @@ internal sealed partial class PairingWindow : IDisposable
             if (settings.Visibility != Visibility.Visible) return false;
             settings.Visibility = Visibility.Collapsed;
             devices.Visibility = Visibility.Visible;
+            controller.ResumeDevices();
             open.Focus(FocusState.Programmatic);
             return true;
         };
         open.Click += (_, _) =>
         {
             updates ??= new CloverUpdateSettings(host, running, quit);
+            controller.SuspendDevices();
+            view.Clear();
             devices.Visibility = Visibility.Collapsed;
             settings.Visibility = Visibility.Visible;
             back.Focus(FocusState.Programmatic);

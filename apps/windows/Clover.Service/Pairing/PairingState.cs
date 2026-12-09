@@ -78,13 +78,13 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     }
 
     internal IReadOnlyList<ConnectionRoute> ListPeerRoutes(string fingerprint) =>
-        WithPeerEnrollment<IReadOnlyList<ConnectionRoute>>(fingerprint, (local, generation) =>
+        WithPeerEnrollment<IReadOnlyList<ConnectionRoute>>(fingerprint, (identity, generation) =>
         {
             if (generation is not { } id) return [];
             try
             {
                 var saved = JsonSerializer.Deserialize<SavedPeerRoutes>(PairingFiles.Read(PeerRoutePath(id), 8 * 1024), PeerJson);
-                if (saved is null || saved.LocalFingerprint != local || saved.PeerFingerprint != fingerprint ||
+                if (saved is null || saved.LocalFingerprint != identity.GetCertHashString(HashAlgorithmName.SHA256) || saved.PeerFingerprint != fingerprint ||
                     saved.Generation != id || !AutomaticRouteSetup.ValidRoutes(saved.Routes))
                     throw new IOException("Saved routes do not match this peer enrollment.");
                 return saved.Routes;
@@ -95,13 +95,14 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         });
 
     internal bool IsCurrentPeerEnrollment(PairingPeer peer, X509Certificate2 identity, Guid generation) =>
-        WithPeerEnrollment(peer.Fingerprint, (local, active) =>
-            active == generation && local == identity.GetCertHashString(HashAlgorithmName.SHA256));
+        WithPeerEnrollment(peer.Fingerprint, (persisted, active) =>
+            active == generation && persisted.GetCertHashString(HashAlgorithmName.SHA256) == identity.GetCertHashString(HashAlgorithmName.SHA256));
 
     internal void PublishPeerRoutes(PairingPeer peer, X509Certificate2 identity, Guid generation,
         IReadOnlyCollection<ConnectionRoute> routes, CancellationToken ct, Action requireScope) =>
-        WithPeerEnrollment(peer.Fingerprint, (local, active) =>
+        WithPeerEnrollment(peer.Fingerprint, (persisted, active) =>
         {
+            string local = persisted.GetCertHashString(HashAlgorithmName.SHA256);
             if (active != generation || local != identity.GetCertHashString(HashAlgorithmName.SHA256))
                 throw new IOException("The peer enrollment changed during route verification.");
             ct.ThrowIfCancellationRequested();
@@ -115,7 +116,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
 
     private string PeerRoutePath(Guid generation) => Path.Combine(directory, $"role-free-routes-{generation:N}.json");
 
-    private T WithPeerEnrollment<T>(string fingerprint, Func<string, Guid?, T> use)
+    internal T WithPeerEnrollment<T>(string fingerprint, Func<X509Certificate2, Guid?, T> use)
     {
         lock (gate)
         {
@@ -128,7 +129,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
                 ValidateBinding(legacy, identity);
                 ValidateSeparateTrust(legacy.Peers, saved.Peers);
             }
-            return use(saved.LocalFingerprint, saved.RouteGenerations?.TryGetValue(fingerprint, out var id) == true ? id : null);
+            return use(identity, saved.RouteGenerations?.TryGetValue(fingerprint, out var id) == true ? id : null);
         }
     }
 

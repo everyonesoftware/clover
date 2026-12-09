@@ -15,6 +15,23 @@ internal sealed partial class PairingWindowController
         internal PairedDevice? Selected { get; set; }
         internal bool Confirming { get; set; }
         internal int DetailVersion { get; set; }
+        internal CancellationTokenSource? OverviewRead { get; set; }
+        internal Action? UpdateSharing { get; set; }
+        internal Action? PauseOverview { get; set; }
+        internal bool OverviewReady { get; set; }
+
+        internal void RetireRead()
+        {
+            CancelOverviewRead();
+            UpdateSharing = PauseOverview = null;
+        }
+
+        internal void CancelOverviewRead()
+        {
+            var pending = OverviewRead;
+            OverviewRead = null;
+            pending?.Cancel();
+        }
     }
 
     private void ShowDevices(string? notice = null, PairedDevice? select = null)
@@ -27,6 +44,7 @@ internal sealed partial class PairingWindowController
         list.Enabled = attempt is null;
         var status = view.Label(notice ?? "Loading paired devices…", PairingArea.DeviceStatus);
         var page = devicesPage = new DevicesPage(generation, status, list);
+
 
         list.SelectionChanged += () =>
         {
@@ -58,6 +76,7 @@ internal sealed partial class PairingWindowController
                 page.Peers = devices;
                 foreach (var device in devices) page.List.Add(device.Name);
                 if (attempt is not null) return;
+                EnsureOverview(page);
                 view.PairAction(OnCurrentPage(() => ShowAddPeers()));
                 const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
                 page.Status.Text = peerStoreUnavailable ? (notice is null ? peerStoreNotice : $"{notice}\r\n{peerStoreNotice}")
@@ -90,6 +109,7 @@ internal sealed partial class PairingWindowController
 
     private void RenderDevice(DevicesPage page, PairedDevice? peer)
     {
+        page.RetireRead();
         page.DetailVersion++;
         page.Selected = peer;
         view.ClearDetails();
@@ -100,8 +120,10 @@ internal sealed partial class PairingWindowController
         }
 
         int version = page.DetailVersion;
-        view.Label(peer.Name, PairingArea.Detail, PairingTextStyle.Heading);
+        view.ShowPairedDevice(peer.Name, overview is null ? "Hardware details unavailable." : "Reading hardware details…");
+        if (overviewFactory is not null) ShowOverview(page, peer, version);
         view.Label($"Routes from {Environment.MachineName} to {peer.Name}", PairingArea.Detail);
+        view.Label("Saved routes don’t indicate whether this device is online.", PairingArea.Detail);
         IPairingControl? more = null;
         more = view.DeviceActions(() =>
         {
@@ -117,6 +139,99 @@ internal sealed partial class PairingWindowController
         if (IsCoordinatorFree(peer))
             _ = ShowVerifiedPeerRoutesAsync(page, peer, version);
         else ShowDeviceRoutes(page, peer, version);
+    }
+
+    private void EnsureOverview(DevicesPage page)
+    {
+        if (minimized || devicesSuspended || !Current(page.Generation) || attempt is not null ||
+            page.Peers.Count == 0 || overview is not null || overviewFactory is null) return;
+        var surface = overview = overviewFactory();
+        page.UpdateSharing?.Invoke();
+        _ = StartOverviewAsync(page, surface);
+    }
+
+    private async Task StartOverviewAsync(DevicesPage page, IDeviceOverviewSurface surface)
+    {
+        try { await surface.StartAsync(page.Peers).ConfigureAwait(false); }
+        catch { /* An absent scoped listener is unavailable, never proof of sharing being off remotely. */ }
+        post(() =>
+        {
+            if (!Current(page.Generation) || !ReferenceEquals(overview, surface)) return;
+            page.OverviewReady = true;
+            page.UpdateSharing?.Invoke();
+        });
+    }
+
+    private void ShowOverview(DevicesPage page, PairedDevice peer, int version)
+    {
+        bool CurrentOverview() => CurrentDetail(page, peer, version) && !minimized;
+        var status = view.Label("Sharing defaults to off and ends when you leave Devices.", PairingArea.Overview);
+        IPairingControl enable = null!, disable = null!, retry = null!;
+        enable = Button("Share this PC’s hardware", () => SetSharing(true), PairingArea.Overview);
+        disable = Button("Stop sharing this PC’s hardware", () => SetSharing(false), PairingArea.Overview);
+        retry = Button("Retry hardware overview", Request, PairingArea.Overview);
+        page.UpdateSharing = UpdateSharing;
+        page.PauseOverview = () =>
+        {
+            view.SetPairedHardware("Hardware details paused. Use Retry for a new snapshot.", null);
+            UpdateSharing();
+        };
+        UpdateSharing();
+        Request();
+
+        void UpdateSharing()
+        {
+            bool possible = overview?.CanShare(peer) == true, enabled = overview?.IsSharing(peer) == true;
+            retry.Enabled = overview is not null && page.OverviewRead is null;
+            enable.Enabled = possible;
+            enable.Visible = !enabled;
+            disable.Visible = enabled;
+            status.Text = enabled
+                ? "Sharing this PC’s hardware with this device while Devices is open."
+                : possible ? "This PC’s hardware isn’t shared with this device. Sharing ends when you leave Devices."
+                : minimized ? "Sharing is off while Clover is minimized."
+                : !page.OverviewReady ? "Preparing this PC’s hardware sharing. Sharing is off."
+                : "Sharing is off. No scoped listener is available; reopen Devices to try again.";
+        }
+
+        void SetSharing(bool enabled)
+        {
+            if (!CurrentOverview() || page.Confirming || overview is not { } surface) return;
+            surface.SetSharing(peer, enabled);
+            UpdateSharing();
+            (surface.IsSharing(peer) ? disable : enable).Focus();
+        }
+
+        void Request()
+        {
+            if (!CurrentOverview() || page.Confirming || page.OverviewRead is not null || overview is not { } surface) return;
+            var request = page.OverviewRead = new CancellationTokenSource();
+            retry.Enabled = false;
+            view.SetPairedHardware("Reading hardware details…", null);
+            _ = ReadAsync(surface, request);
+        }
+
+        async Task ReadAsync(IDeviceOverviewSurface surface, CancellationTokenSource request)
+        {
+            DeviceOverviewReply? reply = null;
+            try { reply = await surface.RequestAsync(peer, request.Token).ConfigureAwait(false); }
+            catch { /* Unreachable, unauthenticated, or invalid peers are never presented as declining. */ }
+            post(() =>
+            {
+                request.Dispose();
+                if (!CurrentOverview() || !ReferenceEquals(overview, surface) || !ReferenceEquals(page.OverviewRead, request)) return;
+                page.OverviewRead = null;
+                string notice = reply?.Status switch
+                {
+                    DeviceOverviewStatus.Snapshot when reply.Hardware is not null => "Snapshot read just now",
+                    DeviceOverviewStatus.SharingOff => "Hardware sharing is off on this device.",
+                    DeviceOverviewStatus.InventoryUnavailable => "This device couldn’t read its hardware inventory. Try again.",
+                    _ => "Couldn’t read hardware details over a saved route. Check Network below and keep Clover’s Devices screen open on the other device, then retry."
+                };
+                view.SetPairedHardware(notice, reply?.Status == DeviceOverviewStatus.Snapshot ? reply.Hardware : null);
+                retry.Enabled = true;
+            });
+        }
     }
 
     private async Task ShowVerifiedPeerRoutesAsync(DevicesPage page, PairedDevice peer, int version)

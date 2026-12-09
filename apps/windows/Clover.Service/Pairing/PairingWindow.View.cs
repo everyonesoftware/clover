@@ -10,6 +10,8 @@ internal interface IPairingView
     void ClearDetails();
     void AddLocalDeviceRow();
     void ShowLocalDevice();
+    void ShowPairedDevice(string name, string hardwareNotice);
+    void SetPairedHardware(string notice, DeviceHardware? hardware);
     void Clear();
     void ShowQr(BitMatrix? modules);
     Task<string?> PickQrImageAsync(CancellationToken ct);
@@ -30,7 +32,7 @@ internal interface IPairingView
     void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork);
 }
 
-internal enum PairingArea { Body, Commands, Detail, DetailCommands, DeviceStatus, LocalNetwork, Tailscale, QrCode, Manual }
+internal enum PairingArea { Body, Commands, Detail, DetailCommands, Overview, DeviceStatus, LocalNetwork, Tailscale, QrCode, Manual }
 internal enum PairingTextStyle { Normal, Heading }
 internal interface IPairingControl
 {

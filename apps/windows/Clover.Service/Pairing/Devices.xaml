@@ -32,7 +32,7 @@
     <Border Grid.Column="1" Background="{ThemeResource TrayDivider}" />
     <ScrollViewer x:Name="DetailScroll" Grid.Column="2" HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled"
                   HorizontalContentAlignment="Stretch">
-      <StackPanel Spacing="10">
+      <StackPanel Spacing="10" Margin="0,0,20,0">
         <Grid ColumnSpacing="8">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
@@ -43,14 +43,13 @@
                      VerticalAlignment="Center" AutomationProperties.HeadingLevel="Level2" Visibility="Collapsed" />
           <StackPanel x:Name="DetailActions" Grid.Column="1" Orientation="Horizontal" Spacing="4" />
         </Grid>
-        <StackPanel x:Name="LocalDeviceDetails" Spacing="10" Visibility="Collapsed">
-          <Border Style="{StaticResource AddDeviceCard}">
+          <Border x:Name="DeviceSummary" Style="{StaticResource AddDeviceCard}" Visibility="Collapsed">
             <Grid ColumnSpacing="14">
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
               </Grid.ColumnDefinitions>
-              <Viewbox Width="94" Height="83" AutomationProperties.AccessibilityView="Raw" IsHitTestVisible="False">
+              <Viewbox x:Name="LocalDeviceArt" Width="94" Height="83" AutomationProperties.AccessibilityView="Raw" IsHitTestVisible="False">
                 <Canvas Width="106" Height="84">
                   <Rectangle Canvas.Left="17" Canvas.Top="6" Width="80" Height="53" RadiusX="5" RadiusY="5"
                              Fill="{ThemeResource AddDeviceGlyphFill}" Stroke="{ThemeResource AddDeviceAccent}" StrokeThickness="1.5" />
@@ -58,12 +57,18 @@
                   <Path Stroke="{ThemeResource AddDeviceAccent}" StrokeThickness="1.5" Data="M 10,67 L 45,67 L 49,70 L 66,70 L 70,67 L 104,67 L 99,74 L 16,74 Z" />
                 </Canvas>
               </Viewbox>
+              <FontIcon x:Name="PairedDeviceArt" Glyph="&#xE772;" FontSize="42" Width="94" Height="83"
+                        Foreground="{ThemeResource AddDeviceAccent}" Visibility="Collapsed"
+                        AutomationProperties.AccessibilityView="Raw" IsHitTestVisible="False" />
               <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
-                <TextBlock x:Name="LocalComputerName" Style="{StaticResource ServiceLabel}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
-                <TextBlock x:Name="LocalComputerModel" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
+                <TextBlock x:Name="DeviceSummaryName" Style="{StaticResource ServiceLabel}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <TextBlock x:Name="DeviceSummaryInfo" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
+                <TextBlock x:Name="DeviceSnapshotStatus" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite" Visibility="Collapsed" />
               </StackPanel>
             </Grid>
           </Border>
+        <StackPanel x:Name="LocalDeviceDetails" Spacing="10" Visibility="Collapsed">
           <Grid x:Name="LocalQuickSpecs">
             <Grid.RowDefinitions>
               <RowDefinition Height="Auto" />
@@ -89,7 +94,7 @@
               </StackPanel>
             </Border>
           </Grid>
-          <Border Style="{StaticResource AddDeviceCard}">
+          <Border x:Name="LocalNetworkCard" Style="{StaticResource AddDeviceCard}">
             <StackPanel Spacing="7">
               <TextBlock Text="Network" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
               <Grid x:Name="LocalNetworkReadings" RowSpacing="7">
@@ -112,10 +117,16 @@
           <Expander x:Name="LocalSystem" Header="More system specs" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch">
             <TextBlock x:Name="LocalSystemSpecs" Style="{StaticResource ServiceLabel}" TextWrapping="Wrap" />
           </Expander>
-          <TextBlock Text="Read from this PC. These details aren’t shared with paired devices." Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
+          <TextBlock x:Name="LocalInventoryNote" Text="Read from this PC. Network and volume labels stay on this PC." Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
         </StackPanel>
-        <StackPanel x:Name="Details" Spacing="8" />
-        <StackPanel x:Name="DetailCommands" Spacing="6" />
+        <StackPanel x:Name="OverviewCommands" Spacing="6" Visibility="Collapsed" />
+        <Border x:Name="PeerNetworkCard" Style="{StaticResource AddDeviceCard}" Visibility="Collapsed">
+          <StackPanel Spacing="8">
+            <TextBlock Text="Network" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
+            <StackPanel x:Name="Details" Spacing="8" />
+            <StackPanel x:Name="DetailCommands" Spacing="6" />
+          </StackPanel>
+        </Border>
       </StackPanel>
     </ScrollViewer>
     <StackPanel x:Name="DeviceStatus" Grid.Row="1" Grid.ColumnSpan="3" AutomationProperties.LiveSetting="Polite" />

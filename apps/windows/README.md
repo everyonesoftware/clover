@@ -23,6 +23,26 @@ If a LAN device reports that it cannot receive pairing requests, its row says **
 
 ## Check a saved connection after enrollment
 
+Select a paired device in **Devices** to request a fresh hardware snapshot. The
+same cards as **This Device** show the model, system storage, CPU, RAM, sensors
+and system specs reported by the peer. The **Network** card always shows local
+saved routes, not live reachability. An unavailable peer is different from a
+peer that authenticated and said sharing was off. Use **Retry hardware overview**
+to request another snapshot; Clover does not poll or keep a snapshot on disk.
+
+To serve an overview, keep **Devices** open on the other device and enable
+**Share this PC’s hardware** for the requester. Sharing defaults to off, ends
+when leaving Devices, and never sends IP addresses, Wi-Fi details or volume
+paths. Requests use TCP **48556** on an existing verified route (LAN first, with
+a separately saved Tailscale route eligible only on pre-authentication transport
+failure). There is no pairing-time hardware exchange. Windows only opens an
+isolated listener on an exact eligible adapter address with an unambiguous
+route to a retained reciprocal peer IPv4 address. Hostname-only reciprocal
+routes, absent or generation-unbound legacy routes, changed adapter scope, and
+unavailable isolation or binding fail closed. Reopen Devices after a route or
+adapter change to rebuild the listeners. Legacy scoped requests still require
+their original network UUID and both enrolled certificates.
+
 1. On the coordinator, open **Devices → Trusted listener**. Choose **Manual LAN**, **Tailscale**, or **LAN and Tailscale**, select one adapter/address per chosen transport and enter a shared TCP port (default **48553**), then choose **Open listener**. In dual mode neither listener stays open if either address fails to bind. Once the screen shows that the listeners are open, use the displayed addresses and port on the already paired device. This is separate from **Add device** and does not advertise nearby, show pairing codes or enroll devices. Both listeners expire together after three minutes, or close together when you close them, close Devices or stop Service.
 2. On a joined Windows PC, open **Devices → Saved connections → Add connection**. Choose the same transport, then select the local adapter and enter the coordinator's address and port. **Verify and save** authenticates against the existing pairing and saves one endpoint per transport. Replacing an endpoint requires a successful check; **Remove route** only removes the selected local preference.
 3. **Test connections** prefers LAN and tries a saved Tailscale route only after LAN transport unavailability or a timeout before the peer certificate is received. It stops on cancellation, invalid Tailscale input, identity/network mismatch, or an invalid authenticated reply. If a saved Tailscale route uses a hostname, remove it or verify and save the coordinator's Tailscale IPv4 address to replace it. The reported transport is a check result, not live status. Saved routes are local and do not enable replication or Browser access.
