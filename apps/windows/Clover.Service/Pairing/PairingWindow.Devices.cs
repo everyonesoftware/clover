@@ -18,11 +18,13 @@ internal sealed partial class PairingWindowController
         internal CancellationTokenSource? OverviewRead { get; set; }
         internal Action? UpdateOverviewRetry { get; set; }
         internal Action? PauseOverview { get; set; }
+        internal Action? RefreshOverviewRoutes { get; set; }
+        internal Action? RefreshOverviewForNetworkChange { get; set; }
 
         internal void RetireRead()
         {
             CancelOverviewRead();
-            UpdateOverviewRetry = PauseOverview = null;
+            UpdateOverviewRetry = PauseOverview = RefreshOverviewRoutes = RefreshOverviewForNetworkChange = null;
         }
 
         internal void CancelOverviewRead()
@@ -135,9 +137,9 @@ internal sealed partial class PairingWindowController
             page.List.SelectedIndex = LocalDeviceIndex;
             page.List.Focus();
         });
-        if (IsCoordinatorFree(peer))
+        if (IsCoordinatorFree(peer) && overviewFactory is null)
             _ = ShowVerifiedPeerRoutesAsync(page, peer, version);
-        else ShowDeviceRoutes(page, peer, version);
+        else if (!IsCoordinatorFree(peer)) ShowDeviceRoutes(page, peer, version);
     }
 
     private void EnsureOverview(DevicesPage page)
@@ -145,7 +147,17 @@ internal sealed partial class PairingWindowController
         if (minimized || devicesSuspended || !Current(page.Generation) || attempt is not null ||
             page.Peers.Count == 0 || overview is not null || overviewFactory is null) return;
         var surface = overview = overviewFactory();
+        surface.RoutesChanged += peer => post(() =>
+        {
+            if (Current(page.Generation) && ReferenceEquals(overview, surface) && page.Selected is { } selected && SameDevice(peer, selected))
+                page.RefreshOverviewRoutes?.Invoke();
+        });
+        surface.NetworkChanged += () => post(() =>
+        {
+            if (Current(page.Generation) && ReferenceEquals(overview, surface)) page.RefreshOverviewForNetworkChange?.Invoke();
+        });
         page.UpdateOverviewRetry?.Invoke();
+        page.RefreshOverviewRoutes?.Invoke();
         _ = StartOverviewAsync(surface, page.Peers);
     }
 
@@ -158,16 +170,25 @@ internal sealed partial class PairingWindowController
     private void ShowOverview(DevicesPage page, PairedDevice peer, int version)
     {
         bool CurrentOverview() => CurrentDetail(page, peer, version) && !minimized;
+        bool readingRoutes = false, routesDirty = false;
         IPairingControl retry = null!;
-        retry = Button("Retry hardware overview", Request, PairingArea.Overview);
+        retry = Button("Retry routes", Request, PairingArea.Overview);
+        page.RefreshOverviewRoutes = RefreshRoutes;
+        page.RefreshOverviewForNetworkChange = () =>
+        {
+            page.CancelOverviewRead();
+            Request();
+        };
         page.UpdateOverviewRetry = UpdateRetry;
         page.PauseOverview = () =>
         {
-            view.SetPairedHardware("Hardware details paused. Use Retry for a new snapshot.", null);
+            view.SetPairedHardware("Hardware details paused. Use Retry routes for a new snapshot.", null);
             UpdateRetry();
+            RefreshRoutes();
         };
         UpdateRetry();
         Request();
+        RefreshRoutes();
 
         void UpdateRetry() => retry.Enabled = overview is not null && page.OverviewRead is null;
 
@@ -177,6 +198,7 @@ internal sealed partial class PairingWindowController
             var request = page.OverviewRead = new CancellationTokenSource();
             retry.Enabled = false;
             view.SetPairedHardware("Reading hardware details…", null);
+            RefreshRoutes();
             _ = ReadAsync(surface, request);
         }
 
@@ -190,18 +212,70 @@ internal sealed partial class PairingWindowController
                 request.Dispose();
                 if (!CurrentOverview() || !ReferenceEquals(overview, surface) || !ReferenceEquals(page.OverviewRead, request)) return;
                 page.OverviewRead = null;
+                var used = reply?.Status == DeviceOverviewStatus.Snapshot ? reply.RouteUsed : null;
                 string notice = reply?.Status switch
                 {
-                    DeviceOverviewStatus.Snapshot when reply.Hardware is not null => "Snapshot read just now",
+                    DeviceOverviewStatus.Snapshot when reply.Hardware is not null => used is null
+                        ? "Snapshot read just now" : $"Snapshot read just now over {RouteMode(used.Mode)}",
                     DeviceOverviewStatus.SharingOff => "Hardware sharing is off on this device.",
                     DeviceOverviewStatus.InventoryUnavailable => "This device couldn’t read its hardware inventory. Try again.",
-                    _ => "Couldn’t read hardware details over a saved route. Check Network below and keep Clover’s Devices screen open on the other device, then retry."
+                    _ => "Couldn’t read hardware details. Your pairing is unchanged. Keep Devices open on both devices and retry routes."
                 };
                 view.SetPairedHardware(notice, reply?.Status == DeviceOverviewStatus.Snapshot ? reply.Hardware : null);
                 retry.Enabled = true;
+                RefreshRoutes();
+            });
+        }
+
+        void RefreshRoutes()
+        {
+            if (!CurrentDetail(page, peer, version)) return;
+            if (readingRoutes) { routesDirty = true; return; }
+            readingRoutes = true;
+            _ = ReadRoutes();
+        }
+
+        async Task ReadRoutes()
+        {
+            PeerRoutes? saved = null;
+            try { saved = await Task.Run(() => pairing.ListRoutes(peer)).ConfigureAwait(false); }
+            catch { }
+            post(() =>
+            {
+                if (!CurrentDetail(page, peer, version)) return;
+                readingRoutes = false;
+                var health = overview?.Health(peer) ?? RouteHealth.Empty;
+                var rows = new List<RouteRow>();
+                if (saved is not null)
+                {
+                    foreach (var mode in Enum.GetValues<PairingMode>())
+                    {
+                        var routes = saved.Routes.Where(r => r.Mode == mode).DistinctBy(r => r.Host).ToArray();
+                        if (routes.Length == 0) rows.Add(new(RouteMode(mode), null, "Never verified", RouteEvidence.NeverVerified));
+                        foreach (var route in routes)
+                        {
+                            var evidence = health.Observed.GetValueOrDefault((mode, route.Host));
+                            var status = evidence switch
+                            {
+                                RouteEvidence.Verified => "Verified this session",
+                                RouteEvidence.Unavailable => health.Searching ? "Unavailable · Looking for a new address" : "Unavailable at last check",
+                                RouteEvidence.Rejected => "Couldn’t verify at last check",
+                                RouteEvidence.LegacySharingOff => "Legacy reply · Hardware sharing off",
+                                _ => "Saved · Not checked this session",
+                            };
+                            rows.Add(new(RouteMode(mode), route.Host, status, evidence));
+                        }
+                    }
+                }
+                string? note = saved is null ? "Couldn’t read routes for this device." : health.Searching
+                    ? "Looking for verified routes…" : null;
+                view.SetConnectionRoutes(rows, note);
+                if (routesDirty) { routesDirty = false; RefreshRoutes(); }
             });
         }
     }
+
+    private static string RouteMode(PairingMode mode) => mode == PairingMode.Lan ? "LAN" : "Tailscale";
 
     private async Task ShowVerifiedPeerRoutesAsync(DevicesPage page, PairedDevice peer, int version)
     {
@@ -322,7 +396,7 @@ internal sealed partial class PairingWindowController
                     status.Text = "Couldn't read routes for this device. Refresh to try again.";
                     return;
                 }
-                foreach (var route in saved.Routes.OrderBy(route => route.Mode))
+                foreach (var route in saved.Routes.Where(route => !route.OverviewOnly).OrderBy(route => route.Mode))
                 {
                     list.Add($"{ModeLabel(route.Mode)} · {route.Host}:{route.Port}");
                     displayed.Add(route);

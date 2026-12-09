@@ -6,4 +6,7 @@ internal object DescriptorIo {
  @JvmStatic external fun makeNonblocking(fd: Int): Int
  @JvmStatic external fun bindIngressInterface(fd: Int, interfaceName: String): Int
  @JvmStatic external fun filterUdpIngressInterface(fd: Int, index: Int): Int
+ @JvmStatic external fun enableRecoveryPacketInfo(fd: Int): Int
+ @JvmStatic external fun receiveRecoveryDatagram(fd: Int, timeout: Int, index: Int, local: Int, broadcast: Int,
+     payload: ByteArray, endpoint: ByteArray): Int
 }

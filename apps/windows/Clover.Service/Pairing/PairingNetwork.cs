@@ -43,11 +43,13 @@ internal static partial class PairingNetwork
 
     internal static bool IsTailscaleDevice(IPAddress address)
     {
-        bool eligible = address.GetAddressBytes() is
-            [100, >= 64 and <= 127, _, _] and not ([100, 100, 0 or 100, _] or [100, 115, 92 or 93, _] or [100, 101, 102, 103]);
+        bool eligible = IsCanonicalTailscaleDevice(address);
         AllowFixtureTailAddress(address, ref eligible);
         return eligible;
     }
+
+    internal static bool IsCanonicalTailscaleDevice(IPAddress address) => address.GetAddressBytes() is
+        [100, >= 64 and <= 127, _, _] and not ([100, 100, 0 or 100, _] or [100, 115, 92 or 93, _] or [100, 101, 102, 103]);
 
     static partial void AllowFixtureTailAddress(IPAddress address, ref bool eligible);
 

@@ -8,27 +8,34 @@ using System.Security.Cryptography.X509Certificates;
 namespace Clover.Service.Pairing;
 
 // One foreground Devices lifetime; this does not participate in pairing or Browser IPC.
-internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevice, PeerRoutes> listRoutes,
-    Func<DeviceHardware?> readHardware, WindowsDeviceOverview.Network? fixtureNetwork = null) : IDeviceOverviewSurface
+internal sealed partial class WindowsDeviceOverview(PairingState state, Func<PairedDevice, PeerRoutes> listRoutes,
+    Func<DeviceHardware?> readHardware, WindowsDeviceOverview.Network? fixtureNetwork = null,
+    WindowsDeviceOverview.RoutePublication? publishRoute = null) : IDeviceOverviewSurface
 {
     internal sealed record Network(Func<PairingMode, IReadOnlyList<PairingEndpoint>> Current, Func<int, bool> IsIsolated,
         Func<int, IPAddress, bool> UsesBestInterface, Func<PairingLanScope, IPAddress, bool> UsesExactRoute);
 
     private readonly Network network = fixtureNetwork ?? new(PairingNetwork.Current, WindowsPairingIngress.IsIsolated,
-        WindowsPairingIngress.UsesBestIPv4Interface, WindowsPairingIngress.UsesExactIPv4Route);
+        WindowsPairingIngress.UsesBestIPv4Interface, WindowsPairingIngress.UsesOnLinkIPv4Route);
     private const int MaxListeners = 8;
     private static readonly SemaphoreSlim InventorySlot = new(1, 1);
     private readonly object gate = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<PairingEndpoint, PairingDiscovery.PairingTcpListener> listeners = [];
-    private readonly HashSet<TcpClient> activeClients = [];
+    private readonly Dictionary<TcpClient, PairingDiscovery.PairingTcpListener> activeClients = [];
     private IReadOnlyDictionary<string, Admission> admissions = new Dictionary<string, Admission>();
+    private Task starting = Task.CompletedTask;
     private bool closed;
 
     private sealed record Enrollment(Guid? Generation, string LocalPin);
     private sealed record Admission(PairedDevice Peer, Enrollment Enrollment);
 
-    public Task StartAsync(IReadOnlyList<PairedDevice> peers) => Task.Run(() =>
+    public Task StartAsync(IReadOnlyList<PairedDevice> peers)
+    {
+        lock (gate) return closed ? Task.CompletedTask : starting = Task.Run(() => Start(peers));
+    }
+
+    private void Start(IReadOnlyList<PairedDevice> peers)
     {
         var candidates = new Dictionary<string, Admission>(StringComparer.Ordinal);
         foreach (var peer in peers)
@@ -41,44 +48,70 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
             }
             catch (Exception error) when (Expected(error)) { /* No reliable enrollment. */ }
         }
-        if (candidates.Count == 0) return;
+        if (fixtureNetwork is not null) BeforeTestAdmission();
         lock (gate)
         {
             if (closed) return;
             admissions = candidates;
-            // Outbound verification is directional. Bind isolated local endpoints here;
-            // an inbound peer must prove a live source scope and an enrolled TLS leaf.
-            foreach (var mode in new[] { PairingMode.Tailscale, PairingMode.Lan })
-            {
-                IReadOnlyList<PairingEndpoint> endpoints;
-                try { endpoints = network.Current(mode); }
-                catch (Exception error) when (Expected(error)) { continue; }
-                foreach (var endpoint in endpoints)
-                {
-                    if (listeners.Count == MaxListeners) return;
-                    Bind(endpoint);
-                }
-            }
-
-            void Bind(PairingEndpoint endpoint)
-            {
-                try
-                {
-                    if (listeners.ContainsKey(endpoint) || !network.IsIsolated(endpoint.Scope.InterfaceIndex) ||
-                        !network.Current(endpoint.Mode).Any(e => PairingNetwork.SameEndpoint(e, endpoint))) return;
-                    var listener = PairingDiscovery.ListenManual(endpoint, DeviceOverviewWire.Port);
-                    listeners.Add(endpoint, listener);
-                    var token = lifetime.Token;
-                    _ = Task.Run(() => ListenAsync(endpoint, listener, token));
-                }
-                catch (Exception error) when (Expected(error)) { /* Another usable mode can still bind independently. */ }
-            }
+            ReconcileListeners();
+            StartRecovery();
         }
-    });
+    }
+
+    static partial void BeforeTestAdmission();
+
+    // gate held. Compare address, prefix, adapter id and interface index, not the display name.
+    private void ReconcileListeners()
+    {
+        PairingEndpoint[] desired = admissions.Count == 0 ? [] :
+            Current(PairingMode.Tailscale).Concat(Current(PairingMode.Lan)).Where(Isolated).Take(MaxListeners).ToArray();
+        foreach (var (endpoint, listener) in listeners.ToArray())
+        {
+            if (listener.IsListening && desired.Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
+            listeners.Remove(endpoint);
+            foreach (var (socket, owner) in activeClients)
+                if (ReferenceEquals(owner, listener)) socket.Dispose();
+            listener.Dispose();
+        }
+        foreach (var endpoint in desired)
+        {
+            if (listeners.Keys.Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
+            try
+            {
+                if (!Isolated(endpoint) || !Current(endpoint.Mode).Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
+                var listener = PairingDiscovery.ListenManual(endpoint, DeviceOverviewWire.Port);
+                listeners.Add(endpoint, listener);
+                var token = lifetime.Token;
+                _ = Task.Run(() => ListenAsync(endpoint, listener, token));
+            }
+            catch (Exception error) when (Expected(error)) { /* Bind other usable addresses independently. */ }
+        }
+    }
+
+    private IReadOnlyList<PairingEndpoint> Current(PairingMode mode)
+    {
+        try { return network.Current(mode); }
+        catch (Exception error) when (Expected(error)) { return []; }
+    }
+
+    private bool Isolated(PairingEndpoint endpoint)
+    {
+        try { return network.IsIsolated(endpoint.Scope.InterfaceIndex); }
+        catch (Exception error) when (Expected(error)) { return false; }
+    }
+
+    private bool Owns(PairingEndpoint endpoint, PairingDiscovery.PairingTcpListener listener) =>
+        !closed && listeners.TryGetValue(endpoint, out var current) && ReferenceEquals(current, listener);
+
+    private IReadOnlyList<DeviceRouteOffer> LiveOffers() => listeners.Where(item => item.Value.IsListening)
+        .Select(item => (item.Key, Offer: new DeviceRouteOffer(item.Key.Mode, item.Key.Scope.Address)))
+        .Where(item => item.Offer.Eligible && Isolated(item.Key) && Current(item.Key.Mode)
+            .Any(e => PairingNetwork.SameEndpoint(e, item.Key)))
+        .Select(item => item.Offer).Distinct().ToArray();
 
     public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken cancellation) => Task.Run(async () =>
     {
-        using var request = LinkRequest(cancellation);
+        using var request = LinkRequest(cancellation, out var scope);
         var ct = request.Token;
         ct.ThrowIfCancellationRequested();
         var (certificate, enrollment, routes) = WithEnrollment(peer, (identity, enrolled) =>
@@ -87,63 +120,137 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
             return (new X509Certificate2(identity), enrolled, saved);
         });
         using var identity = certificate;
-        foreach (var route in routes.OrderBy(r => r.Mode == PairingMode.Lan ? 0 : 1))
+        var unavailable = new List<ConnectionRoute>();
+        var attempted = new HashSet<(PairingMode, string)>();
+        var reply = await ReadSaved(routes).ConfigureAwait(false);
+        if (reply is not null)
         {
+            var offers = reply.Status == DeviceOverviewStatus.SharingOff ? [] : reply.Offers ?? [];
             ct.ThrowIfCancellationRequested();
-            try
-            {
-                var candidates = network.Current(route.Mode);
-                using var socket = await ConnectAsync(route, candidates, ct).ConfigureAwait(false);
-                RequireCurrent(beforeTls: true);
-                return await DeviceOverviewTls.FetchAsync(socket, identity, peer.Fingerprint, peer.NetworkId,
-                    () => RequireCurrent(beforeTls: false), ct).ConfigureAwait(false);
+            _ = RecoverAfterStartupAsync(peer, enrollment, offers, scan: reply.Status != DeviceOverviewStatus.SharingOff, scope);
+            ct.ThrowIfCancellationRequested();
+            return reply;
+        }
+        // An immediate selection can race the foreground listener startup. Don't
+        // declare no route until its bounded recovery round can accept this peer.
+        Task ready;
+        lock (gate) ready = starting;
+        await ready.WaitAsync(ct).ConfigureAwait(false);
+        await QueueRecovery(peer, enrollment, [], scan: true, trigger: ct).WaitAsync(ct).ConfigureAwait(false);
+        var refreshed = WithEnrollment(peer, (_, active) => active == enrollment ? listRoutes(peer).Routes
+            : throw new IOException("The overview enrollment was retired."));
+        reply = await ReadSaved(refreshed, allowReverified: true).ConfigureAwait(false)
+            ?? throw new ConnectionUnavailableException("No saved route could reach the device overview.");
+        if (reply.Status != DeviceOverviewStatus.SharingOff && reply.Offers is { Count: > 0 } refreshedOffers)
+            _ = RecoverAfterStartupAsync(peer, enrollment, refreshedOffers, scan: false, scope);
+        return reply;
 
-                void RequireCurrent(bool beforeTls)
+        async Task<DeviceOverviewReply?> ReadSaved(IReadOnlyList<ConnectionRoute> candidates, bool allowReverified = false)
+        {
+            var phase = new HashSet<(PairingMode, string)>();
+            foreach (var route in candidates.OrderBy(r => r.Mode).ThenByDescending(r => r.OverviewOnly))
+            {
+                ct.ThrowIfCancellationRequested();
+                var target = (route.Mode, route.Host);
+                if (!phase.Add(target) || (!attempted.Add(target) && !(allowReverified && route.OverviewOnly && IsVerified(peer, route)))) continue;
+                try
                 {
-                    ct.ThrowIfCancellationRequested();
-                    const string retired = "The selected overview transport was retired.";
-                    if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
-                        remote.Port != DeviceOverviewWire.Port)
-                        throw new IOException(retired);
-                    var bound = candidates.FirstOrDefault(endpoint => endpoint.Scope.Address.Equals(local.Address))
-                        ?? throw new IOException(retired);
-                    bool scoped = InScope(bound, remote.Address, network.Current(route.Mode));
-                    if (!scoped && !beforeTls) throw new IOException(retired);
-                    // Scope loss must not mask a retired enrollment or saved route.
-                    WithEnrollment(peer, (_, active) => active == enrollment && listRoutes(peer).Routes.Contains(route)
-                        ? true : throw new IOException("The overview enrollment or route was retired."));
-                    ct.ThrowIfCancellationRequested();
-                    if (!scoped) throw new ConnectionUnavailableException(retired);
+                    var observation = await FetchRouteAsync(peer, enrollment, route, identity, ct, requireStored: true).ConfigureAwait(false);
+                    Observe(peer, route, observation.Reply.Status == DeviceOverviewStatus.SharingOff
+                        ? RouteEvidence.LegacySharingOff : RouteEvidence.Verified, ct);
+                    return observation.Reply with { RouteUsed = route, Unavailable = unavailable.AsReadOnly() };
+                }
+                catch (ConnectionUnavailableException) { unavailable.Add(route); Observe(peer, route, RouteEvidence.Unavailable, ct); }
+                catch (Exception error) when (Expected(error) && !ct.IsCancellationRequested)
+                {
+                    Observe(peer, route, RouteEvidence.Rejected, ct);
+                    throw;
                 }
             }
-            catch (ConnectionUnavailableException) { /* Only pre-identity unavailability can fall back to another saved mode. */ }
+            ct.ThrowIfCancellationRequested();
+            return null;
         }
-        ct.ThrowIfCancellationRequested();
-        throw new ConnectionUnavailableException("No saved route could reach the device overview.");
     }, cancellation);
 
-    private CancellationTokenSource LinkRequest(CancellationToken cancellation)
+    private async Task RecoverAfterStartupAsync(PairedDevice peer, Enrollment enrollment, IReadOnlyList<DeviceRouteOffer> offers,
+        bool scan, CancellationToken scope)
+    {
+        Task ready;
+        lock (gate)
+        {
+            if (closed) return;
+            ready = starting;
+        }
+        try
+        {
+            await ready.WaitAsync(scope).ConfigureAwait(false);
+            _ = QueueRecovery(peer, enrollment, offers, scan, trigger: scope);
+        }
+        catch (Exception error) when (Expected(error)) { /* Startup or the network scope was retired. */ }
+    }
+
+    private async Task<(DeviceOverviewReply Reply, Action RequireLiveScope)> FetchRouteAsync(PairedDevice peer,
+        Enrollment enrollment, ConnectionRoute route, X509Certificate2 identity, CancellationToken ct,
+        bool requireStored, PairingLanScope? source = null)
+    {
+        var candidates = network.Current(route.Mode);
+        if (source is { } exact) candidates = candidates.Where(e => e.Scope == exact).ToArray();
+        var destination = route;
+        // The partial call has no production implementation and is erased in the shipping assembly.
+        if (fixtureNetwork is not null) TranslateTestDestination(route, ref destination);
+        bool strict = !requireStored || route.OverviewOnly;
+        using var socket = await ConnectAsync(destination, candidates, ct, strict).ConfigureAwait(false);
+        const string retired = "The selected overview transport was retired.";
+        if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
+            remote.Port != DeviceOverviewWire.Port)
+            throw new IOException(retired);
+        var bound = candidates.FirstOrDefault(endpoint => endpoint.Scope.Address.Equals(local.Address)) ?? throw new IOException(retired);
+        bool ScopeLive() => InScope(bound, remote.Address, network.Current(route.Mode), strict);
+        RequireCurrent(beforeTls: true);
+        var reply = await DeviceOverviewTls.FetchAsync(socket, identity, peer.Fingerprint, peer.NetworkId,
+            () => RequireCurrent(beforeTls: false), ct, requireV2: !requireStored).ConfigureAwait(false);
+        return (reply, () => { ct.ThrowIfCancellationRequested(); if (!ScopeLive()) throw new IOException(retired); });
+
+        void RequireCurrent(bool beforeTls)
+        {
+            ct.ThrowIfCancellationRequested();
+            bool scoped = ScopeLive();
+            if (!scoped && !beforeTls) throw new IOException(retired);
+            // Transport loss must not mask revoked enrollment or an explicitly retired saved route.
+            WithEnrollment(peer, (_, active) => active == enrollment && (!requireStored || listRoutes(peer).Routes.Contains(route))
+                ? true : throw new IOException("The overview enrollment or route was retired."));
+            ct.ThrowIfCancellationRequested();
+            if (!scoped) throw new ConnectionUnavailableException(retired);
+        }
+    }
+
+    static partial void TranslateTestDestination(ConnectionRoute route, ref ConnectionRoute destination);
+
+    private CancellationTokenSource LinkRequest(CancellationToken cancellation, out CancellationToken scope)
     {
         lock (gate)
         {
             if (closed) throw new OperationCanceledException(cancellation);
-            return CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime.Token);
+            scope = scopeWork.Token;
+            return CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime.Token, scope);
         }
     }
 
-    private async Task<TcpClient> ConnectAsync(ConnectionRoute route, IReadOnlyList<PairingEndpoint> candidates, CancellationToken ct)
+    private async Task<TcpClient> ConnectAsync(ConnectionRoute route, IReadOnlyList<PairingEndpoint> candidates, CancellationToken ct, bool strict)
     {
         try
         {
             IReadOnlyList<PairingLanScope> Scopes()
             {
                 var current = network.Current(route.Mode).Where(e => candidates.Any(o => PairingNetwork.SameEndpoint(o, e))).ToArray();
-                if (route.Mode == PairingMode.Tailscale && (current.Length != 1 || !IPAddress.TryParse(route.Host, out var tail) ||
-                    !InScope(current[0], tail, current))) return [];
+                if (route.Mode == PairingMode.Tailscale && current.Length != 1) return [];
+                if (strict || route.Mode == PairingMode.Tailscale)
+                    return IPAddress.TryParse(route.Host, out var target)
+                        ? current.Where(e => InScope(e, target, current, strict)).Select(e => e.Scope).ToArray() : [];
                 return current.Select(e => e.Scope).ToArray();
             }
             return await PairingDiscovery.ConnectAsync(route.Host, Scopes, DeviceOverviewWire.Port,
-                TimeSpan.FromSeconds(4), ct, route.Mode).ConfigureAwait(false);
+                TimeSpan.FromSeconds(4), ct, route.Mode, beforeConnect: strict ? scope => Scopes().Contains(scope) : null).ConfigureAwait(false);
         }
         catch (Exception error) when (error is NoScopedPairingRouteException or SocketException or TimeoutException)
         {
@@ -154,16 +261,22 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
 
     public void Dispose()
     {
+        WindowsPairingIngress.RouteWatch? watch;
         lock (gate)
         {
             if (closed) return;
             closed = true;
-            foreach (var socket in activeClients) socket.Dispose();
+            watch = routeWatch;
+            routeWatch = null;
+            RetireRecovery();
+            foreach (var socket in activeClients.Keys) socket.Dispose();
             activeClients.Clear();
             foreach (var listener in listeners.Values) listener.Dispose();
             listeners.Clear();
             admissions = new Dictionary<string, Admission>();
         }
+        // Windows drains native callbacks during cancellation; they must not wait on a held gate.
+        watch?.Dispose();
         lifetime.Cancel();
         lifetime.Dispose();
     }
@@ -183,7 +296,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
                     var connection = socket.Client ?? throw Rejected();
                     PairingDiscovery.SetOutgoingInterface(connection, endpoint.Scope.InterfaceIndex);
                     if (endpoint.Mode == PairingMode.Lan) connection.Ttl = 1;
-                    await ServeAsync(socket, connection, endpoint, deadline.Token).ConfigureAwait(false);
+                    await ServeAsync(socket, connection, endpoint, listener, deadline.Token).ConfigureAwait(false);
                 }
                 catch (Exception error) when (Expected(error)) { /* Rejected peers do not retire a working listener. */ }
             }
@@ -193,7 +306,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
         {
             lock (gate)
             {
-                listeners.Remove(endpoint);
+                if (Owns(endpoint, listener)) listeners.Remove(endpoint);
                 listener.Dispose();
             }
         }
@@ -202,14 +315,15 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
             ? network.Current(endpoint.Mode) : throw new PairingEndpointException("Device overview ingress lost isolation.");
     }
 
-    private async Task ServeAsync(TcpClient socket, Socket connection, PairingEndpoint endpoint, CancellationToken ct)
+    private async Task ServeAsync(TcpClient socket, Socket connection, PairingEndpoint endpoint,
+        PairingDiscovery.PairingTcpListener listener, CancellationToken ct)
     {
         IReadOnlyDictionary<string, Admission> candidates;
         lock (gate)
         {
-            if (closed || !listeners.ContainsKey(endpoint)) return;
+            if (!Owns(endpoint, listener)) return;
             candidates = admissions;
-            activeClients.Add(socket);
+            activeClients.Add(socket, listener);
         }
         string localPin;
         Admission? selected = null;
@@ -229,7 +343,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
                     {
                         lock (gate)
                         {
-                            if (closed || !listeners.ContainsKey(endpoint)) throw Rejected();
+                            if (!Owns(endpoint, listener)) throw Rejected();
                             RequireIngress();
                             ct.ThrowIfCancellationRequested();
                             // Serialize write initiation with enrollment and Devices retirement.
@@ -237,7 +351,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
                             return write();
                         }
                     });
-                }, ct).ConfigureAwait(false);
+                }, ct, LiveOffers).ConfigureAwait(false);
         }
         finally { lock (gate) activeClients.Remove(socket); }
 
@@ -251,7 +365,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
                     RequireIngress();
                     lock (gate)
                     {
-                        if (closed || !listeners.ContainsKey(endpoint)) return null;
+                        if (!Owns(endpoint, listener)) return null;
                         selected = match;
                         return match.Peer.NetworkId;
                     }
@@ -271,8 +385,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
             ct.ThrowIfCancellationRequested();
             if (connection.LocalEndPoint is not IPEndPoint local || !local.Address.Equals(endpoint.Scope.Address) ||
                 connection.RemoteEndPoint is not IPEndPoint remote || !network.IsIsolated(endpoint.Scope.InterfaceIndex) ||
-                !InScope(endpoint, remote.Address, network.Current(endpoint.Mode)) ||
-                (endpoint.Mode == PairingMode.Tailscale && !network.UsesExactRoute(endpoint.Scope, remote.Address))) throw Rejected();
+                !InScope(endpoint, remote.Address, network.Current(endpoint.Mode))) throw Rejected();
         }
     }
 
@@ -308,9 +421,10 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
         }
     }
 
-    private bool InScope(PairingEndpoint endpoint, IPAddress peer, IReadOnlyList<PairingEndpoint> current) =>
+    private bool InScope(PairingEndpoint endpoint, IPAddress peer, IReadOnlyList<PairingEndpoint> current, bool strict = false) =>
         PairingNetwork.AllowsPeer(endpoint, endpoint.Scope.Address, peer, current) &&
-        network.UsesBestInterface(endpoint.Scope.InterfaceIndex, peer);
+        network.UsesBestInterface(endpoint.Scope.InterfaceIndex, peer) &&
+        (!strict && endpoint.Mode != PairingMode.Tailscale || network.UsesExactRoute(endpoint.Scope, peer));
 
     private DeviceHardware? Collect()
     {

@@ -85,6 +85,29 @@ class TrustedConnectionTlsTest {
         }
     }
 
+    @Test fun overviewResponderNegotiatesV2WithTheSameRequestAndAnOfferCount() {
+        withOverviewResponder(network) { port ->
+            androidResponderClient(port, host, DeviceOverview.RECOVERY_ALPN, "TLSv1.3") { tls ->
+                tls.outputStream.write(reply)
+                val (hardware, offers) = DeviceOverview.receiveRecovery(tls.inputStream)
+                assertEquals(OverviewReply.Snapshot(DeviceHardware(model = "Fixture")), hardware)
+                assertEquals(emptyList<SavedConnection>(), offers)
+            }
+        }
+    }
+
+    @Test fun overviewClientReadsV1OnTheSameTlsConnection() = withCoordinator(true, byteArrayOf(2, 0, 0),
+        protocol = "clover-device-overview/1") { port ->
+        Socket(loopback, port).use { raw ->
+            raw.soTimeout = 3_000
+            val result = TrustedConnection.overviewWithOffers(raw, client.manager, client.certificate,
+                PairingPeer("Legacy", host.pin, network), PairingCancellation(), ConnectionVerification()) {}
+            assertEquals(OverviewReply.InventoryUnavailable, result.reply)
+            assertFalse(result.recovery)
+            assertEquals(emptyList<SavedConnection>(), result.offers)
+        }
+    }
+
     @Test fun overviewRejectsWrongUuidPinsAndCheckAlpn() {
         withOverviewResponder(network, reject = true) { port ->
             androidResponderClient(port, host, DeviceOverview.ALPN, "TLSv1.2") { tls ->
@@ -374,7 +397,8 @@ class TrustedConnectionTlsTest {
         }
     }
 
-    private fun withCoordinator(enrolled: Boolean, response: ByteArray, expectRequest: Boolean = true, action: (Int) -> Unit) {
+    private fun withCoordinator(enrolled: Boolean, response: ByteArray, expectRequest: Boolean = true,
+        protocol: String = "storage-connection/1", action: (Int) -> Unit) {
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) {
@@ -391,10 +415,10 @@ class TrustedConnectionTlsTest {
                     tls.soTimeout = 4_000
                     tls.enabledProtocols = arrayOf("TLSv1.2")
                     tls.needClientAuth = true
-                    tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf("storage-connection/1") }
+                    tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(protocol) }
                     if (expectRequest) {
                         tls.startHandshake()
-                        assertEquals("storage-connection/1", tls.applicationProtocol)
+                        assertEquals(protocol, tls.applicationProtocol)
                         assertArrayEquals(reply, tls.inputStream.readNBytes(17))
                         tls.outputStream.write(response)
                     } else {

@@ -135,11 +135,18 @@ internal class PairingCancellation {
     private val activeChildren = AtomicReference<List<PairingCancellation>?>()
     private val started = AtomicBoolean()
     private val stopped = CompletableFuture<Throwable>()
+    private val lostNetwork = AtomicReference<IOException?>()
     private val publicationGate = Any()
     private var publicationStarted = false
 
     fun cancel() = stop(CancellationException("Pairing was cancelled."))
-    fun networkLost(reason: IOException? = null) = stop(reason ?: IOException("The selected pairing VPN path changed or was lost."))
+    fun networkLost(reason: IOException? = null) {
+        val loss = reason ?: IOException("The selected pairing VPN path changed or was lost.")
+        // A live path can disappear and return while an irrevocable write is waiting at its final gate.
+        lostNetwork.compareAndSet(null, loss)
+        stop(loss)
+    }
+    fun checkNetwork() { lostNetwork.get()?.let { throw it } }
     private fun stop(reason: Throwable) {
         val accepted = synchronized(publicationGate) { !publicationStarted && stopped.complete(reason) }
         if (accepted) {

@@ -2,6 +2,8 @@
 
 Selecting a paired device in the Clover Service is a request for the remote device’s current hardware snapshot. It does not exchange details during enrollment, change trust or routes, grant file access, or run periodic polling. Use the same overview structure as **This Device**. The local inspector always reads locally and never depends on sharing.
 
+This page specifies the v1 exchange retained for interoperability. See [foreground route recovery](route-recovery.md) for v2 route offers, verification, and persistence.
+
 ## Reachability and access
 
 - Use only a previously verified saved route for the selected peer. Use its host with the dedicated hardware endpoint (TCP 48556), never the saved check or enrollment port. Prefer LAN; try a separately saved Tailscale route only after pre-authentication transport unavailability. No scanning, route repair, unscoped fallback or changes to the saved routes. A saved route does not mean the device is online. If no scoped path exists, the app explains that it could not retrieve hardware details and keeps the saved-route section visible.

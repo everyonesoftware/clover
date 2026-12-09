@@ -1,0 +1,211 @@
+package com.everyonesoftware.clover.service.pairing
+
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
+import android.net.Network
+import android.system.OsConstants.EACCES
+import android.system.OsConstants.EPERM
+import androidx.annotation.RequiresApi
+import com.everyonesoftware.clover.service.DescriptorIo
+import java.io.IOException
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.SynchronousQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+
+/** Shared interface binding for enrollment and recovery datagrams (not usable for TCP). */
+internal fun scopedUdpIngress(fd: Int, device: String, index: Int, allowFilter: Boolean): Pair<Int, Int?> {
+    val status = DescriptorIo.bindIngressInterface(fd, device)
+    val filter = if (allowFilter && (status == EPERM || status == EACCES)) DescriptorIo.filterUdpIngressInterface(fd, index) else null
+    return status to filter
+}
+
+internal object RecoveryPackets {
+    const val PORT = 48557
+    private val version = PeerLanPackets.Version.CAPABILITY
+    fun query() = PeerLanPackets.Query(UUID.randomUUID(), version)
+    fun answer(bytes: ByteArray, pin: String): ByteArray? = PeerLanPackets.readQuery(bytes)
+        ?.takeIf { it.version == version }?.let { PeerLanPackets.answer(it, "Clover", pin, true) }
+    fun hint(bytes: ByteArray, query: PeerLanPackets.Query, allowed: (String) -> Boolean): String? =
+        PeerLanPackets.readReply(bytes, mapOf(version to query))?.takeIf {
+            it.name == "Clover" && it.acceptsIncomingPairing == true && allowed(it.fingerprint)
+        }?.fingerprint
+}
+
+internal fun enableRecoveryPacketInfo(fd: Int) {
+    if (DescriptorIo.enableRecoveryPacketInfo(fd) != 0) throw ConnectionUnavailable()
+}
+
+internal fun receiveRecoveryDatagram(socket: DatagramSocket, bytes: ByteArray, index: Int,
+    local: InetAddress, broadcast: InetAddress? = null): DatagramPacket? {
+    val endpoint = ByteArray(6)
+    val timeout = socket.soTimeout
+    val localAddress = ByteBuffer.wrap(local.address).int
+    val broadcastAddress = broadcast?.let { ByteBuffer.wrap(it.address).int } ?: 0
+    val size = ParcelFileDescriptor.fromDatagramSocket(socket).use {
+        DescriptorIo.receiveRecoveryDatagram(it.fd, timeout, index, localAddress, broadcastAddress, bytes, endpoint)
+    }
+    if (size < 0) throw IOException("Scoped recovery UDP receive failed.")
+    if (size == 0) return null
+    val port = ByteBuffer.wrap(endpoint, 4, 2).short.toInt() and 0xffff
+    return DatagramPacket(bytes, size, InetAddress.getByAddress(endpoint.copyOf(4)), port)
+}
+
+/** One bounded LAN discovery cache per resumed Devices surface. Hints never trigger a TCP dial by themselves. */
+@RequiresApi(29)
+internal class LanRecovery(private val session: ForegroundOverview, private val path: AutomaticLanPath,
+    private val vpn: PairingVpn, private val localPin: String, private val allowedNetwork: (Network) -> Boolean,
+    private val allowed: (String) -> Boolean) : AutoCloseable {
+    private val sockets = mutableSetOf<DatagramSocket>()
+    private val scanGate = Any()
+    private var closed = false
+    private data class Hint(val pin: String, val address: InetAddress, val binding: AutomaticLanPath.Binding)
+    data class Candidate(val route: SavedConnection, val path: AutomaticLanPath.Scope)
+    private var hints = emptySet<Hint>()
+    private var expires = 0L
+
+    private fun bindings() = path.bindings().groupBy { it.device }.values.mapNotNull { it.singleOrNull() }.take(MAX_BINDINGS)
+    private fun live(binding: AutomaticLanPath.Binding) = session.isOpen && allowedNetwork(binding.network) && binding in bindings()
+
+    private fun openSocket(binding: AutomaticLanPath.Binding, receiver: Boolean): DatagramSocket {
+        val socket = DatagramSocket(null)
+        synchronized(sockets) {
+            if (closed) { socket.close(); throw ConnectionUnavailable() }
+            sockets.add(socket)
+        }
+        try {
+            if (!live(binding)) throw ConnectionUnavailable()
+            // Always use the selected physical Network for egress; never fall back on bind refusal.
+            if (!receiver) binding.network.bindSocket(socket)
+            // A wildcard receiver must support device-specific demultiplexing. An exact-source scanner
+            // can use the existing locked UDP filter if the kernel refuses device binding.
+            ParcelFileDescriptor.fromDatagramSocket(socket).use {
+                val (status, filter) = scopedUdpIngress(it.fd, binding.device, binding.index, allowFilter = !receiver)
+                if (status != 0 && filter != 0) throw ConnectionUnavailable()
+                enableRecoveryPacketInfo(it.fd)
+            }
+            socket.soTimeout = if (receiver) 200 else 30
+            if (receiver) socket.reuseAddress = true else socket.broadcast = true
+            socket.bind(if (receiver) InetSocketAddress(RecoveryPackets.PORT) else InetSocketAddress(binding.local, 0))
+            return socket
+        } catch (failure: Throwable) {
+            release(socket)
+            throw failure
+        }
+    }
+
+    private fun release(socket: DatagramSocket) {
+        synchronized(sockets) { sockets.remove(socket) }
+        socket.close()
+    }
+
+    fun respond(binding: AutomaticLanPath.Binding, listener: OverviewListener) {
+        if (!live(binding) || listener.finished.isDone) return
+        val receiver = runCatching { openSocket(binding, true) }.getOrNull() ?: return
+        val sender = runCatching { openSocket(binding, false) }.getOrElse { release(receiver); return }
+        val stop = { release(receiver); release(sender) }
+        listener.finished.whenComplete { _, _ -> stop() }
+        try {
+            responders.execute {
+                val bytes = ByteArray(PeerLanPackets.SIZE + 1)
+                var window = 0L
+                var sent = 0
+                val broadcast = broadcast(binding)
+                try {
+                    while (live(binding) && !listener.finished.isDone) {
+                        val packet = receiveRecoveryDatagram(receiver, bytes, binding.index, binding.local, broadcast) ?: continue
+                        if (packet.length != PeerLanPackets.SIZE) continue
+                        val reply = RecoveryPackets.answer(bytes.copyOf(packet.length), localPin) ?: continue
+                        val now = SystemClock.elapsedRealtime()
+                        if (now - window >= 1000) { window = now; sent = 0 }
+                        if (sent >= 8 || !binding.matches(path.select(packet.address))) continue
+                        if (!listener.finished.isDone && live(binding)) {
+                            sender.send(DatagramPacket(reply, reply.size, packet.address, packet.port))
+                            sent++
+                        }
+                    }
+                } catch (_: IOException) {
+                    // A UDP failure cannot enable enrollment or retire a still-live overview listener.
+                } finally { stop() }
+            }
+        } catch (_: java.util.concurrent.RejectedExecutionException) { stop() }
+    }
+
+    /** Per-surface coalescing. No address sweep; target only existing literal routes and link broadcasts. */
+    fun find(pin: String, previous: List<SavedConnection>, cancel: PairingCancellation,
+        scan: () -> Boolean): List<Candidate> = synchronized(scanGate) {
+        cancel.check()
+        if (!session.isOpen) throw ConnectionRejected()
+        val now = SystemClock.elapsedRealtime()
+        if (now > expires) hints = emptySet()
+        if (scan() && session.allowScan(now)) {
+            val scanners = mutableListOf<Triple<AutomaticLanPath.Binding, DatagramSocket, PeerLanPackets.Query>>()
+            val found = linkedSetOf<Hint>()
+            try {
+                for (binding in bindings()) {
+                    cancel.check()
+                    val socket = runCatching { openSocket(binding, false) }.getOrNull() ?: continue
+                    val query = RecoveryPackets.query()
+                    scanners.add(Triple(binding, socket, query))
+                    val broadcast = broadcast(binding)?.takeUnless(vpn::lanDestinationCaptured)
+                    val targets = previous.asSequence().filter { it.mode == PairingMode.LAN }
+                        .mapNotNull { canonicalIpv4Literal(it.host) }.distinct()
+                        .filter { binding.matches(path.select(it)) }.take(2).toList()
+                    val payload = query.encode()
+                    for (target in listOfNotNull(broadcast) + targets) {
+                        cancel.check()
+                        if (live(binding) && !vpn.lanDestinationCaptured(target)) runCatching {
+                            socket.send(DatagramPacket(payload, payload.size, target, RecoveryPackets.PORT))
+                        }
+                    }
+                }
+                val deadline = SystemClock.elapsedRealtime() + 500
+                val bytes = ByteArray(PeerLanPackets.SIZE + 1)
+                var budget = 64
+                while (scanners.isNotEmpty() && SystemClock.elapsedRealtime() < deadline && session.isOpen && found.size < 32 && budget > 0) {
+                    cancel.check()
+                    for ((binding, socket, query) in scanners) {
+                        val packet = try {
+                            receiveRecoveryDatagram(socket, bytes, binding.index, binding.local)
+                        } catch (_: IOException) { null } ?: continue
+                        if (--budget < 0) break
+                        if (packet.length != PeerLanPackets.SIZE) continue
+                        val peer = RecoveryPackets.hint(bytes.copyOf(packet.length), query, allowed) ?: continue
+                        if (live(binding) && binding.matches(path.select(packet.address))) found.add(Hint(peer, packet.address, binding))
+                    }
+                }
+                if (session.isOpen) {
+                    // A new nonce never renews a hint that only answered a previous query.
+                    hints = found.take(32).toSet()
+                    expires = SystemClock.elapsedRealtime() + 3000
+                }
+            } finally { scanners.forEach { release(it.second) } }
+        }
+        return@synchronized hints.asSequence().filter { it.pin == pin && session.isOpen && allowed(it.pin) && live(it.binding) }
+            .mapNotNull { hint ->
+                val scope = path.select(hint.address)?.takeIf(hint.binding::matches) ?: return@mapNotNull null
+                Candidate(SavedConnection(PairingMode.LAN, checkNotNull(hint.address.hostAddress), DeviceOverview.PORT), scope)
+            }.distinctBy { it.route }.take(3).toList()
+    }
+
+
+    private fun broadcast(binding: AutomaticLanPath.Binding): InetAddress? = if (binding.prefix >= 31) null else
+        InetAddress.getByAddress(ByteBuffer.allocate(4).putInt(ByteBuffer.wrap(binding.local.address).int or (-1 ushr binding.prefix)).array())
+
+    override fun close() {
+        val retired = synchronized(sockets) { closed = true; sockets.toList().also { sockets.clear() } }
+        retired.forEach(DatagramSocket::close)
+    }
+
+    companion object {
+        private const val MAX_BINDINGS = 4
+        private val responders = ThreadPoolExecutor(0, 8, 10, TimeUnit.SECONDS, SynchronousQueue()) { work ->
+            Thread(work, "clover-route-recovery-lan").apply { isDaemon = true }
+        }
+    }
+}

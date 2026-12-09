@@ -119,11 +119,19 @@
           </Expander>
           <TextBlock x:Name="LocalInventoryNote" Text="Read from this PC. Network and volume labels stay on this PC." Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
         </StackPanel>
-        <StackPanel x:Name="OverviewCommands" Spacing="6" Visibility="Collapsed" />
         <Border x:Name="PeerNetworkCard" Style="{StaticResource AddDeviceCard}" Visibility="Collapsed">
           <StackPanel Spacing="8">
-            <TextBlock Text="Network" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
+            <Grid ColumnSpacing="10">
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+              </Grid.ColumnDefinitions>
+              <TextBlock Text="Connection routes" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
+              <StackPanel x:Name="OverviewCommands" Grid.Column="1" Visibility="Collapsed" />
+            </Grid>
             <StackPanel x:Name="Details" Spacing="8" />
+            <StackPanel x:Name="RouteEvidenceRows" Spacing="8" />
+            <TextBlock x:Name="RouteEvidenceNotice" TextWrapping="Wrap" Style="{StaticResource AddDeviceStatus}" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
             <StackPanel x:Name="DetailCommands" Spacing="6" />
           </StackPanel>
         </Border>

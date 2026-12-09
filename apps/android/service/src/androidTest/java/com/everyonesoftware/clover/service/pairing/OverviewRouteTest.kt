@@ -86,7 +86,118 @@ class OverviewRouteTest {
                 }
             }) { error("A rejected listener cannot collect hardware") }
             assertTrue(attempted)
+            assertTrue("A denied listener must not generate an endpoint offer", session.ownedOffers().isEmpty())
         } finally { session.retire()() }
+    }
+
+    @Test fun recoveredRoutesAreDurableDirectionalAndRetiredWritesLeavePriorRoutesIntact() = withFixture { context ->
+        val identify = { DeviceIdentity.load(createIfMissing = true).fingerprint }
+        val trust = PeerTrust(context)
+        val peer = PairingPeer("Fixture A", "AB".repeat(32), emptyNetwork)
+        val other = PairingPeer("Fixture B", "AC".repeat(32), emptyNetwork)
+        val enrollment = trust.save(identify(), peer, null)
+        val otherEnrollment = trust.save(identify(), other, null)
+        val store = ConnectionStore(context)
+        val first = SavedConnection(PairingMode.LAN, "192.168.40.2", DeviceOverview.PORT)
+        val second = first.copy(host = "192.168.40.3")
+        val tail = SavedConnection(PairingMode.TAILSCALE, "100.101.0.87", DeviceOverview.PORT)
+        fun save(session: ForegroundOverview, route: SavedConnection) = trust.withCurrent(enrollment, identify) {
+            store.recover(enrollment, route, PairingCancellation(), session::publish)
+        }
+        val surface = ForegroundOverview()
+        try {
+            save(surface, first)
+            save(surface, tail)
+            save(surface, second)
+            val reopened = ConnectionStore(context)
+            assertEquals(listOf(second, first, tail), reopened.readRecovery(enrollment))
+            assertTrue(reopened.readRecovery(otherEnrollment).isEmpty())
+            // Rechecking a learned fallback must re-read the published routes at the final gate
+            // without discarding the staged promotion.
+            trust.withCurrent(enrollment, identify) {
+                reopened.recover(enrollment, first, PairingCancellation()) { commit ->
+                    surface.publish {
+                        assertEquals(listOf(second, first, tail), reopened.readRecovery(enrollment))
+                        commit()
+                    }
+                }
+            }
+            assertEquals(listOf(first, second, tail), ConnectionStore(context).readRecovery(enrollment))
+            surface.retire()()
+            assertThrows(ConnectionRejected::class.java) { save(surface, first.copy(host = "192.168.40.4")) }
+            assertEquals(listOf(first, second, tail), ConnectionStore(context).readRecovery(enrollment))
+            // Leave the old route bytes on disk intentionally and enrol the same leaf again.
+            trust.remove(identify, peer.fingerprint)
+            val renewed = trust.save(identify(), peer, null)
+            assertNotEquals(enrollment.generation, renewed.generation)
+            assertTrue(ConnectionStore(context).readRecovery(renewed).isEmpty())
+            val resumed = ForegroundOverview()
+            try {
+                assertThrows(java.io.IOException::class.java) { save(resumed, first) }
+                assertTrue(ConnectionStore(context).readRecovery(renewed).isEmpty())
+            } finally { resumed.retire()() }
+        } finally { surface.retire()() }
+    }
+
+    @Test fun foregroundEntryAndRebindVerifyEnrolledPeersWithoutASelection() = withFixture { context ->
+        val pin = DeviceIdentity.load(createIfMissing = true).fingerprint
+        val trust = PeerTrust(context)
+        val peer = PairingPeer("Enrolled", "AB".repeat(32), emptyNetwork)
+        val enrollment = trust.save(pin, peer, null)
+        val pairing = AndroidPairing(context)
+        repeat(2) {
+            val surface = ForegroundOverview()
+            val entered = CompletableFuture<PairingEnrollment>()
+            try {
+                pairing.serveOverviews(surface, open = { _, _, _, _, _, _ -> null },
+                    recover = { enrolled, _ -> entered.complete(enrolled) }) { error("No inbound request") }
+                assertEquals(enrollment, entered.get(3, java.util.concurrent.TimeUnit.SECONDS))
+            } finally { surface.retire()() }
+        }
+    }
+
+    @Test fun wildcardRecoveryIgnoresADifferentDestinationOnTheSameInterface() {
+        val local = InetAddress.getByName("127.0.0.1")
+        val other = InetAddress.getByName("127.0.0.2")
+        java.net.DatagramSocket(0).use { receiver ->
+            receiver.soTimeout = 1000
+            ParcelFileDescriptor.fromDatagramSocket(receiver).use { enableRecoveryPacketInfo(it.fd) }
+            val loopback = Os.if_nametoindex("lo")
+            assertTrue(loopback > 0)
+            java.net.DatagramSocket(0, local).use { sender ->
+                val query = RecoveryPackets.query().encode()
+                fun send(destination: InetAddress) = sender.send(java.net.DatagramPacket(query, query.size, destination, receiver.localPort))
+                send(other)
+                assertNull(receiveRecoveryDatagram(receiver, ByteArray(query.size + 1), loopback, local))
+                send(local)
+                assertNull(receiveRecoveryDatagram(receiver, ByteArray(query.size + 1), loopback + 1, local))
+                send(local)
+                val admitted = requireNotNull(receiveRecoveryDatagram(receiver, ByteArray(query.size + 1), loopback, local))
+                assertEquals(local, admitted.address)
+                assertEquals(sender.localPort, admitted.port)
+                assertArrayEquals(query, admitted.data.copyOf(admitted.length))
+            }
+        }
+    }
+
+    @Test fun latchedNetworkLossAfterStagingDoesNotPublishEvenIfScopeLooksCurrentAgain() = withFixture { context ->
+        val pin = DeviceIdentity.load(createIfMissing = true).fingerprint
+        val enrollment = PeerTrust(context).save(pin, PairingPeer("Peer", "AB".repeat(32), emptyNetwork), null)
+        val old = SavedConnection(PairingMode.LAN, "192.168.40.2", DeviceOverview.PORT)
+        val lost = old.copy(host = "192.168.40.3")
+        val store = ConnectionStore(context)
+        store.recover(enrollment, old, PairingCancellation()) { it() }
+        val attempt = PairingCancellation()
+        assertThrows(ConnectionRejected::class.java) {
+            store.recover(enrollment, lost, attempt) { commit ->
+                assertTrue(context.noBackupFilesDir.listFiles().orEmpty().any { it.name.endsWith(".stage") })
+                // The ordinary irrevocable write flag must not hide an observed scope loss.
+                attempt.networkLost(ConnectionRejected())
+                commit()
+            }
+        }
+        assertEquals(listOf(old), ConnectionStore(context).readRecovery(enrollment))
+        assertFalse(context.noBackupFilesDir.listFiles().orEmpty().any { it.name.endsWith(".stage") })
     }
 
     @Test fun savedLanHostnameTargetsOverviewPortWithoutEnablingTailnetNames() = withFixture { context ->

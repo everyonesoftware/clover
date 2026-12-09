@@ -21,6 +21,9 @@ internal sealed class TestPairingView : IPairingView
         hardwareModel ??= Label("", PairingArea.Detail);
         hardwareModel.Text = hardware?.Model ?? "";
     }
+    internal IReadOnlyList<RouteRow> RouteRows { get; private set; } = [];
+    internal string? RouteNotice { get; private set; }
+    public void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice) => (RouteRows, RouteNotice) = (rows, notice);
     internal IReadOnlyList<string> DeviceRows => ((TestList)Peers).Labels;
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];

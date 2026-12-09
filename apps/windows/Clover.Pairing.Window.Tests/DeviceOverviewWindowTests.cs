@@ -8,6 +8,8 @@ internal static class DeviceOverviewWindowTests
         var a = new PairedDevice("A", false);
         var b = new PairedDevice("B", false);
         var manager = new PairingManager { Devices = [a, b] };
+        var tail = new ConnectionRoute(PairingMode.Tailscale, "100.101.40.20", 48556);
+        manager.Routes.Add(tail);
         using var queue = new BlockingCollection<Action>();
         var surface = new Surface();
         var restored = new Surface();
@@ -27,37 +29,43 @@ internal static class DeviceOverviewWindowTests
         var second = surface.Take();
         Need(first.Peer == a && first.Token.IsCancellationRequested && second.Peer == b, "Selection must retire the previous request.");
         first.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("STALE A", null, null, null, 0, 0, 0, 0, null)));
-        second.Reply.SetResult(new(DeviceOverviewStatus.SharingOff));
+        surface.Observation = RouteEvidence.LegacySharingOff;
+        second.Reply.SetResult(new(DeviceOverviewStatus.SharingOff, RouteUsed: tail));
         Until(() => view.HasText("Hardware sharing is off on this device."));
+        Until(() => view.RouteRows.Any(row => row.Status == "Legacy reply · Hardware sharing off"));
         Need(!view.HasText("STALE A"), "Retired snapshot must not render.");
-        view.Click("Retry hardware overview");
+        view.Click("Retry routes");
         var retry = surface.Take();
         retry.Reply.SetException(new InvalidDataException());
         Until(() => view.HasText("Couldn’t read hardware details"));
-        view.Click("Retry hardware overview");
+        view.Click("Retry routes");
         var back = surface.Take();
         view.Click("Close device details");
         Need(back.Token.IsCancellationRequested && view.HasText("This Device"), "Back must retire the selected request.");
         back.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("STALE B", null, null, null, 0, 0, 0, 0, null)));
         view.Select(TestPairingView.PeersName, 2);
         var latest = surface.Take();
-        latest.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("FRESH B", null, null, null, 0, 0, 0, 0, null)));
+        surface.Observation = RouteEvidence.Verified;
+        latest.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("FRESH B", null, null, null, 0, 0, 0, 0, null),
+            RouteUsed: tail));
         Until(() => view.HasText("FRESH B"));
-        Need(!view.HasText("STALE B") && view.HasText("Snapshot read just now"), "Only the current snapshot should render.");
-        view.Click("Retry hardware overview");
+        surface.ChangeObservation(b, RouteEvidence.Unavailable);
+        Until(() => view.RouteRows.Any(row => row.Address == tail.Host && row.Status == "Unavailable at last check"));
+        Need(!view.HasText("STALE B") && view.HasText("Snapshot read just now over Tailscale"), "Only the current snapshot and actual route should render.");
+        view.Click("Retry routes");
         var minimized = surface.Take();
         window.SetMinimized(true);
         Need(surface.Disposed && minimized.Token.IsCancellationRequested,
             "Minimizing must cancel the pending read and retire the foreground surface.");
-        Need(NoSharingControls() && !view.IsEnabled("Retry hardware overview") && surfaces.Count == 2,
+        Need(NoSharingControls() && !view.IsEnabled("Retry routes") && surfaces.Count == 2,
             "Minimizing must not create a replacement or allow a request.");
         Need(view.HasText("Routes from "), "Minimize must preserve the selected peer and its route controls.");
         window.SetMinimized(false);
-        Until(() => view.IsEnabled("Retry hardware overview"));
+        Until(() => view.IsEnabled("Retry routes"));
         Need(restored.Peers.SequenceEqual([a, b]) && NoSharingControls() && !view.HasText("FRESH B"),
             "Restoring must serve all peers again without republishing a cached snapshot.");
         minimized.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("STALE MINIMIZED", null, null, null, 0, 0, 0, 0, null)));
-        view.Click("Retry hardware overview");
+        view.Click("Retry routes");
         restored.Take().Reply.SetResult(new(DeviceOverviewStatus.SharingOff));
         Until(() => view.HasText("Hardware sharing is off on this device."));
         Need(!view.HasText("STALE MINIMIZED"), "Pre-minimize readback must not replace restored details.");
@@ -98,8 +106,17 @@ internal static class DeviceOverviewWindowTests
         private readonly BlockingCollection<Request> requests = new();
 
         internal bool Disposed { get; private set; }
+        internal RouteEvidence Observation { get; set; }
         internal IReadOnlyList<PairedDevice> Peers { get; private set; } = [];
+        public event Action<PairedDevice>? RoutesChanged;
+        internal void ChangeObservation(PairedDevice peer, RouteEvidence observation)
+        {
+            Observation = observation;
+            RoutesChanged?.Invoke(peer);
+        }
         public Task StartAsync(IReadOnlyList<PairedDevice> peers) { Peers = peers; return Task.CompletedTask; }
+        public RouteHealth Health(PairedDevice peer) => new(false,
+            new Dictionary<(PairingMode, string), RouteEvidence> { [(PairingMode.Tailscale, "100.101.40.20")] = Observation });
         public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken ct)
         {
             var request = new Request(peer, ct, new(TaskCreationOptions.RunContinuationsAsynchronously));

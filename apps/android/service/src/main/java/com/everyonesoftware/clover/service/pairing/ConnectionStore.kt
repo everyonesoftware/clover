@@ -10,12 +10,58 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.ByteBuffer
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.UUID
 
 /** Separate from enrollment. Endpoints are route hints, never a source of identity. */
 internal object ConnectionRecord {
     private const val MAGIC = 0x53524301 // SRC v1
     private const val PEER_MAGIC = 0x53525001 // SRP v1
+    const val RECOVERY_LIMIT_PER_MODE = 4
+    private const val RECOVERY_MAGIC = 0x53524f01 // SRO v1, only TCP 48556 proof
+
+    private fun recoveryHeader(enrollment: PairingEnrollment) = ByteBuffer.allocate(100)
+        .putInt(RECOVERY_MAGIC).put(enrollment.localPin.unhex()).put(enrollment.peer.fingerprint.unhex())
+        .putLong(enrollment.peer.networkId.mostSignificantBits).putLong(enrollment.peer.networkId.leastSignificantBits)
+        .putLong(enrollment.generation?.mostSignificantBits ?: 0).putLong(enrollment.generation?.leastSignificantBits ?: 0)
+        .array()
+
+    fun writeRecovery(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>) {
+        if (routes.distinct().size != routes.size || routes.groupingBy { it.mode }.eachCount().values.any {
+                it > RECOVERY_LIMIT_PER_MODE }) throw invalid()
+        output.write(recoveryHeader(enrollment))
+        output.write(routes.size)
+        for (route in routes) {
+            val address = DeviceOverview.recoveryAddress(route) ?: throw invalid()
+            output.write(if (route.mode == PairingMode.LAN) 1 else 2)
+            output.write(address.address)
+        }
+    }
+
+    fun readRecovery(input: InputStream, enrollment: PairingEnrollment): List<SavedConnection> {
+        val data = DataInputStream(input)
+        val header = recoveryHeader(enrollment)
+        if (!header.contentEquals(ByteArray(header.size).also(data::readFully))) throw invalid()
+        val count = data.readUnsignedByte()
+        if (count > 2 * RECOVERY_LIMIT_PER_MODE) throw invalid()
+        val routes = List(count) {
+            val mode = when (data.readUnsignedByte()) {
+                1 -> PairingMode.LAN
+                2 -> PairingMode.TAILSCALE
+                else -> throw invalid()
+            }
+            val host = java.net.InetAddress.getByAddress(ByteArray(4).also(data::readFully)).hostAddress ?: throw invalid()
+            SavedConnection(mode, host, DeviceOverview.PORT).also {
+                if (DeviceOverview.recoveryAddress(it) == null) throw invalid()
+            }
+        }
+        if (routes.distinct().size != count || data.read() != -1 ||
+            routes.groupingBy { it.mode }.eachCount().values.any { it > RECOVERY_LIMIT_PER_MODE }) throw invalid()
+        return routes
+    }
 
     fun write(output: OutputStream, coordinator: PairingPeer, routes: List<SavedConnection>) {
         if (!fingerprintPattern.matches(coordinator.fingerprint) || coordinator.networkId == emptyNetwork ||
@@ -114,6 +160,47 @@ internal class ConnectionStore(context: Context,
     private fun peerFile(enrollment: PairingEnrollment): File =
         File(root, "clover-peer-routes-${enrollment.localPin}-${enrollment.peer.fingerprint}-${enrollment.generation}")
 
+    // The protected enrollment uniquely owns this record, including an original legacy pairing with no generation.
+    private fun recoveryFile(enrollment: PairingEnrollment) = File(root,
+        "clover-overview-routes-${enrollment.localPin}-${enrollment.peer.fingerprint}-${enrollment.generation ?: "legacy"}")
+
+    // The final publication gate may re-read the committed route through AtomicFile.openRead(),
+    // which can delete a sibling named .new. Keep our manually synced staging file separate.
+    private fun recoveryStage(base: File) = File("$base.stage")
+
+    fun readRecovery(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
+        readFile(recoveryFile(enrollment)) { ConnectionRecord.readRecovery(it, enrollment) }.orEmpty()
+    }
+
+    fun recover(enrollment: PairingEnrollment, route: SavedConnection, cancel: PairingCancellation,
+        publish: (() -> Unit) -> Unit) = synchronized(lock) {
+        val base = recoveryFile(enrollment)
+        val old = readRecovery(enrollment)
+        val updated = (listOf(route) + old).distinct()
+        val ordered = PairingMode.entries.flatMap { mode ->
+            updated.filter { it.mode == mode }.take(ConnectionRecord.RECOVERY_LIMIT_PER_MODE)
+        }
+        if (old == ordered) publish { cancel.check(); cancel.checkNetwork() } else {
+            // Finish all slow staging I/O before the final foreground and path gates. AtomicFile.finishWrite
+            // would sync again between the final scope check and the rename.
+            val staged = recoveryStage(base)
+            cancel.check()
+            try {
+                FileOutputStream(staged).use {
+                    ConnectionRecord.writeRecovery(it, enrollment, ordered)
+                    it.fd.sync()
+                }
+                cancel.publish {
+                    publish {
+                        cancel.checkNetwork()
+                        Files.move(staged.toPath(), base.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+                    }
+                }
+            } finally { staged.delete() }
+            if (readRecovery(enrollment) != ordered) throw IOException("Could not save verified overview route.")
+        }
+    }
+
     fun readPeer(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
         require(enrollment.peer.isRoleFree)
         if (enrollment.generation == null) emptyList()
@@ -130,6 +217,13 @@ internal class ConnectionStore(context: Context,
     fun retirePeer(enrollment: PairingEnrollment) = synchronized(lock) {
         require(enrollment.peer.isRoleFree)
         if (enrollment.generation != null) AtomicFile(peerFile(enrollment)).delete()
+        retireRecovery(enrollment)
+    }
+
+    private fun retireRecovery(enrollment: PairingEnrollment) {
+        val base = recoveryFile(enrollment)
+        AtomicFile(base).delete()
+        recoveryStage(base).delete()
     }
 
     fun read(coordinator: PairingPeer): List<SavedConnection> = synchronized(lock) {
@@ -162,6 +256,7 @@ internal class ConnectionStore(context: Context,
 
     fun retire(enrollment: PairingEnrollment) = synchronized(lock) {
         AtomicFile(base(enrollment)).delete()
+        retireRecovery(enrollment)
         if (enrollment.generation == null) AtomicFile(legacy).delete()
     }
 

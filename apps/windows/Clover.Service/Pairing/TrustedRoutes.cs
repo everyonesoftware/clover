@@ -4,9 +4,39 @@ using System.Text.Json;
 
 namespace Clover.Service.Pairing;
 
-internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port);
+internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port)
+{
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool OverviewOnly { get; init; }
+}
 internal sealed record CoordinatorRoutes(TrustRecord Coordinator, IReadOnlyList<ConnectionRoute> Routes);
 internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd);
+
+// Overview verification proves its own ALPN and port, not a temporary check.
+internal static class RecoveredRoutes
+{
+    internal static bool Valid(ConnectionRoute route) => route.OverviewOnly && route.Port == PairingDiscovery.OverviewPort &&
+        System.Net.IPAddress.TryParse(route.Host, out var ip) && route.Host == ip.ToString() &&
+        (route.Mode switch
+        {
+            PairingMode.Lan => PairingLanScope.TryCreate(ip, 31, 1, out _),
+            PairingMode.Tailscale => PairingNetwork.IsCanonicalTailscaleDevice(ip),
+            _ => false,
+        });
+
+    internal static bool ValidSet(IReadOnlyCollection<ConnectionRoute>? routes, Func<ConnectionRoute, bool> check) =>
+        routes is { Count: <= 8 } && routes.All(r => r is not null && (r.OverviewOnly ? Valid(r) : check(r))) &&
+        routes.Distinct().Count() == routes.Count && routes.GroupBy(r => r.Mode).All(group =>
+            group.Count() <= 4 && group.Count(r => !r.OverviewOnly) <= 1);
+
+    internal static ConnectionRoute[] Prefer(ConnectionRoute verified, IReadOnlyCollection<ConnectionRoute> saved)
+    {
+        var previous = saved.Where(r => r.Mode == verified.Mode && r != verified).ToArray();
+        var check = verified.OverviewOnly ? previous.Where(r => !r.OverviewOnly).ToArray() : [];
+        return [verified, .. check, .. previous.Where(r => r.OverviewOnly).Take(3 - check.Length),
+            .. saved.Where(r => r.Mode != verified.Mode)];
+    }
+}
 
 // This file contains preferences, never authority. PairingManager serializes route mutations and enrollment.
 internal sealed class TrustedRoutes(string directory, PairingState state,
@@ -59,10 +89,24 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
                 return true;
             }
             var saved = Read(active, current, activeGeneration);
-            Publish(active, current, activeGeneration, [.. saved.Where(r => !verified.Any(v => v.Mode == r.Mode)), .. verified], ct, requireScope);
+            Publish(active, current, activeGeneration, verified.Aggregate(saved, (kept, route) => RecoveredRoutes.Prefer(route, kept)), ct, requireScope);
             return true;
         });
     }
+
+    internal void PublishOverview(ConnectionRoute verified, X509Certificate2 identity, TrustRecord peer,
+        Guid? generation, CancellationToken ct, Action requireScope) => state.WithPeer(peer, (active, current, currentGeneration) =>
+    {
+        if (!SupportsRoutes(current, currentGeneration) || generation != currentGeneration || Fingerprint(active) != Fingerprint(identity))
+            throw ChangedPeer();
+        if (!RecoveredRoutes.Valid(verified)) throw new InvalidDataException("Invalid verified overview route.");
+        ct.ThrowIfCancellationRequested();
+        var saved = Read(active, current, currentGeneration);
+        var updated = RecoveredRoutes.Prefer(verified, saved);
+        if (!saved.SequenceEqual(updated)) Publish(active, current, currentGeneration, updated, ct, requireScope);
+        else requireScope();
+        return true;
+    });
 
     internal async Task<ConnectionRoute> AddAsync(PairingMode mode, string address, int port, PairingEndpoint? endpoint,
         CancellationToken ct)
@@ -75,7 +119,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         using var identity = OpenCoordinator(out var peer, out var generation);
         var saved = Read(identity, peer, generation);
         await check(route, endpoint, identity, peer, ct).ConfigureAwait(false);
-        Write(identity, peer, generation, [.. saved.Where(r => r.Mode != mode), route], ct);
+        Write(identity, peer, generation, RecoveredRoutes.Prefer(route, saved), ct);
         return route;
     }
 
@@ -96,7 +140,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
 
     private async Task<ConnectionRoute> TestAsync(X509Certificate2 identity, TrustRecord peer, Guid? generation, CancellationToken ct)
     {
-        var routes = Read(identity, peer, generation);
+        var routes = Read(identity, peer, generation).Where(route => !route.OverviewOnly).ToArray();
         if (routes.Length == 0) throw new ConnectionUnavailableException("No connections are saved. Add a connection first.");
         foreach (var route in routes.OrderBy(r => r.Mode == PairingMode.Lan ? 0 : 1))
         {
@@ -149,9 +193,8 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             string path = RoutePath(peer, generation);
             var saved = JsonSerializer.Deserialize<SavedRoutes>(PairingFiles.Read(path, 8 * 1024));
             if (saved is null || saved.LocalFingerprint != Fingerprint(identity) || saved.CoordinatorFingerprint != peer.Fingerprint ||
-                saved.Network != peer.NetworkId || saved.Routes is not { Length: <= 2 } routes ||
-                routes.Any(route => route is null || !Enum.IsDefined(route.Mode) || !ValidEndpoint(route)) ||
-                routes.Select(route => route.Mode).Distinct().Count() != routes.Length)
+                saved.Network != peer.NetworkId || saved.Routes is not { } routes ||
+                !RecoveredRoutes.ValidSet(routes, route => Enum.IsDefined(route.Mode) && ValidEndpoint(route)))
                 throw new IOException("Saved connections do not match the current pairing or have invalid endpoints.");
             return routes;
         }

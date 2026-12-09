@@ -20,7 +20,7 @@ import android.os.SystemClock
 import android.os.ParcelFileDescriptor
 import android.os.Build
 import android.os.StatFs
-import android.text.format.Formatter
+
 import android.system.Os
 import android.system.OsConstants.*
 import android.system.StructPollfd
@@ -63,6 +63,9 @@ import com.everyonesoftware.clover.service.pairing.DeviceHardware
 import com.everyonesoftware.clover.service.pairing.ForegroundOverview
 import com.everyonesoftware.clover.service.pairing.OverviewListener
 import com.everyonesoftware.clover.service.pairing.OverviewReply
+import com.everyonesoftware.clover.service.pairing.OverviewRecoveryReport
+import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
+import com.everyonesoftware.clover.service.pairing.OverviewRouteHealth
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
@@ -144,8 +147,8 @@ class PairingActivityTest {
                 val total = StatFs(activity.filesDir.absolutePath).totalBytes
                 assertTrue(root.hasText(Build.MODEL))
                 assertTrue(root.hasText("Processor & memory"))
-                assertTrue(root.hasText(Formatter.formatFileSize(activity, memory.totalMem)))
-                assertTrue(root.views<TextView>().any { it.text.contains(Formatter.formatFileSize(activity, total)) })
+                assertTrue(root.hasText(binarySize(memory.totalMem)))
+                assertTrue(root.views<TextView>().any { it.text.contains(binarySize(total)) })
                 assertTrue(root.hasText("Wi-Fi capability"))
                 assertTrue(root.hasText("Wi-Fi connection"))
                 assertFalse(root.hasText("Sample device readings"))
@@ -278,6 +281,7 @@ class PairingActivityTest {
                 scenario.awaitText("Hardware details read just now")
                 scenario.awaitText("Fixture CPU")
                 scenario.awaitText("Internal storage")
+                scenario.awaitText(binarySize(8_000_000))
                 scenario.click("Sensors\n1 reported sensor")
                 scenario.awaitText("Fixture sensor")
                 assertNotNull(entered.poll(10, TimeUnit.SECONDS))
@@ -324,6 +328,74 @@ class PairingActivityTest {
                 late.countDown()
             }
         }
+    }
+
+    @Test fun routesKeepTheSnapshotTransportAndNetworkChangesCoalesce() {
+        val scopeChanged = java.util.concurrent.atomic.AtomicReference<() -> Unit>()
+        val scopes = LinkedBlockingQueue<ForegroundOverview>()
+        val requests = LinkedBlockingQueue<ForegroundOverview>()
+        val firstChecking = CountDownLatch(1)
+        val finish = CountDownLatch(1)
+        val lan = SavedConnection(PairingMode.LAN, "192.168.30.7", 48556)
+        val tail = SavedConnection(PairingMode.TAILSCALE, "100.101.0.87", 48556)
+        val second = lan.copy(host = "192.168.30.8")
+        val snapshot = OverviewReply.Snapshot(DeviceHardware(model = "Recovery fixture"))
+        fixture(PairingBackend(list = { listOf(peer) }, watchOverviewNetworks = { listener ->
+            scopeChanged.set(listener)
+            AutoCloseable { scopeChanged.set(null) }
+        }, serveOverview = { scopes.add(it) }, recoverOverview = { _, session, cancel, report ->
+            requests.add(session)
+            if (firstChecking.count == 0L) {
+                report(OverviewRecoveryReport(snapshot, second, listOf(OverviewRouteEvidence(second, OverviewRouteHealth.VERIFIED)), false))
+            } else {
+                val evidence = listOf(OverviewRouteEvidence(lan, OverviewRouteHealth.UNAVAILABLE),
+                    OverviewRouteEvidence(tail, OverviewRouteHealth.VERIFIED), OverviewRouteEvidence(second, OverviewRouteHealth.SEARCHING))
+                report(OverviewRecoveryReport(snapshot, tail, evidence, true))
+                firstChecking.countDown()
+                check(finish.await(15, TimeUnit.SECONDS))
+                cancel.check()
+                report(OverviewRecoveryReport(snapshot, tail, evidence.dropLast(1) +
+                    OverviewRouteEvidence(second, OverviewRouteHealth.VERIFIED), false))
+            }
+        }))
+        launch().use { scenario ->
+            val first = checkNotNull(scopes.poll(10, TimeUnit.SECONDS))
+            scenario.awaitText(peer.name)
+            scenario.tap(peer.name)
+            assertSame(first, requests.poll(10, TimeUnit.SECONDS))
+            assertTrue(firstChecking.await(10, TimeUnit.SECONDS))
+            try {
+                scenario.awaitText("Route used: Tailscale · ${tail.host}")
+                scenario.awaitText("Unavailable")
+                scenario.awaitText("Searching for a working route…")
+                finish.countDown()
+                waitFor {
+                    var ready = false
+                    scenario.onActivity { ready = it.window.decorView.views<Button>().any { b -> b.text == "Retry routes" && b.isEnabled } }
+                    ready
+                }
+                scenario.awaitText("Route used: Tailscale · ${tail.host}")
+                repeat(4) { scopeChanged.get().invoke() }
+                val rebound = checkNotNull(scopes.poll(10, TimeUnit.SECONDS))
+                assertFalse(first.isOpen)
+                assertSame(rebound, requests.poll(10, TimeUnit.SECONDS))
+                scenario.awaitText("Route used: Local network (LAN) · ${second.host}")
+                scenario.click("Retry routes")
+                assertSame(rebound, requests.poll(10, TimeUnit.SECONDS))
+                assertTrue(scopes.isEmpty())
+                scenario.tap("Back to devices")
+                scenario.click("Settings")
+                assertFalse(rebound.isOpen)
+                assertNull(scopeChanged.get())
+            } finally { finish.countDown() }
+        }
+    }
+
+    private fun binarySize(bytes: Long): String {
+        val gib = bytes >= (1L shl 30)
+        val scale = if (gib) 1L shl 30 else 1L shl 20
+        val number = java.text.NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }.format(bytes.toDouble() / scale)
+        return "$number ${if (gib) "GiB" else "MiB"}"
     }
 
     @Test fun routeResultStaysOnDevicesWhenOriginOverviewCannotReopen() {

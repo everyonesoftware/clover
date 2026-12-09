@@ -13,6 +13,8 @@ import android.graphics.drawable.RippleDrawable
 import android.graphics.drawable.StateListDrawable
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -47,6 +49,8 @@ import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
 import com.everyonesoftware.clover.service.pairing.ForegroundOverview
 import com.everyonesoftware.clover.service.pairing.OverviewReply
+import com.everyonesoftware.clover.service.pairing.OverviewRecoveryReport
+import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
@@ -100,7 +104,19 @@ class PairingActivity : ComponentActivity() {
     private var closeOverview: (() -> Unit)? = null
     private var selectedPeer: PairingPeer? = null
     private var foregroundOverview: ForegroundOverview? = null
+    private var networkWatch: AutoCloseable? = null
+    private var networkWatchGeneration = 0
+    private val overviewMain = Handler(Looper.getMainLooper())
+    private val rebindOverview = Runnable {
+        if (foregroundOverview != null && resumed) {
+            cancelHardwareRequest()
+            retireOverview()
+            startServingOverview()
+            resumeHardware?.invoke()
+        }
+    }
     private var hardwareRequest: PairingCancellation? = null
+    private var hardwareWork: Runnable? = null
     private var resumeHardware: (() -> Unit)? = null
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
@@ -271,7 +287,8 @@ class PairingActivity : ComponentActivity() {
         val width = resources.configuration.screenWidthDp
         val view = ThisDeviceView(this, columns = width >= 900) { closeOverview?.invoke() }
         openOverview(row, view, notice, moveFocus) {
-            devices(notice, restoreLocalFocus = !row.isInTouchMode, reopenPeer = null, feedback = listFeedback)
+            // On phones the original Devices row is detached. Read touch mode from the live overview.
+            devices(notice, restoreLocalFocus = !view.isInTouchMode, reopenPeer = null, feedback = listFeedback)
         }
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) display?.mode else windowManager.defaultDisplay.mode
         localIo.execute {
@@ -294,6 +311,9 @@ class PairingActivity : ComponentActivity() {
         openOverview(row, view, notice, moveFocus) { devices(notice, restorePeerFocus = peer) }
         selectedPeer = peer
         resumeHardware = { requestHardware(peer, view) }
+        if (backend.recoverOverview != null && Build.VERSION.SDK_INT >= 29) {
+            view.addRecoveryCard { requestHardware(peer, view) }
+        }
         requestHardware(peer, view)
 
         if (!wide && canRemove) {
@@ -364,6 +384,17 @@ class PairingActivity : ComponentActivity() {
             (page != Page.DEVICES && page != Page.DEVICE_OVERVIEW)) return
         val serving = ForegroundOverview()
         foregroundOverview = serving
+        if (networkWatch == null) {
+            val watch = ++networkWatchGeneration
+            networkWatch = runCatching { backend.watchOverviewNetworks {
+                overviewMain.post {
+                    if (watch == networkWatchGeneration && foregroundOverview != null && resumed) {
+                        overviewMain.removeCallbacks(rebindOverview)
+                        overviewMain.postDelayed(rebindOverview, 160)
+                    }
+                }
+            } }.getOrNull()
+        }
         servingIo.execute {
             if (!serving.isOpen) return@execute
             try { backend.serveOverview(serving) } catch (_: Exception) {
@@ -374,6 +405,14 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun stopServingOverview() {
+        networkWatchGeneration++
+        overviewMain.removeCallbacks(rebindOverview)
+        retireOverview()
+        networkWatch?.close()
+        networkWatch = null
+    }
+
+    private fun retireOverview() {
         val serving = foregroundOverview ?: return
         foregroundOverview = null
         val release = serving.retire()
@@ -383,6 +422,8 @@ class PairingActivity : ComponentActivity() {
     private fun cancelHardwareRequest() {
         hardwareRequest?.cancel()
         hardwareRequest = null
+        hardwareWork?.let(overviewIo::remove)
+        hardwareWork = null
     }
 
     private fun requestHardware(peer: PairingPeer, view: ThisDeviceView) {
@@ -394,22 +435,59 @@ class PairingActivity : ComponentActivity() {
         view.showPeer(R.string.paired_overview_loading)
         val request = PairingCancellation().also { hardwareRequest = it }
         val retry = { requestHardware(peer, view) }
-        fun showResult(reply: OverviewReply?) {
-            if (!resumed || isFinishing || isDestroyed || overview !== view || hardwareRequest !== request) return
-            hardwareRequest = null
+        fun isCurrent() = resumed && !isFinishing && !isDestroyed && overview === view && hardwareRequest === request
+        fun showResult(reply: OverviewReply?, used: SavedConnection?, recovery: Boolean) {
+            val action = retry.takeUnless { recovery }
             when (reply) {
-                is OverviewReply.Snapshot -> view.showPeer(R.string.paired_overview_snapshot, reply.hardware)
-                OverviewReply.SharingOff -> view.showPeer(R.string.paired_overview_disabled, retry = retry)
-                OverviewReply.InventoryUnavailable -> view.showPeer(R.string.paired_overview_inventory_unavailable, retry = retry)
-                null -> view.showPeer(R.string.paired_overview_unavailable, retry = retry)
+                is OverviewReply.Snapshot -> view.showPeer(R.string.paired_overview_snapshot, reply.hardware, used = used)
+                OverviewReply.SharingOff -> view.showPeer(R.string.paired_overview_disabled, retry = action)
+                OverviewReply.InventoryUnavailable -> view.showPeer(R.string.paired_overview_inventory_unavailable, retry = action, used = used)
+                null -> view.showPeer(R.string.paired_overview_unavailable, retry = action)
             }
         }
-        try {
-            overviewIo.execute {
-                val reply = try { request.check(); backend.requestOverview(peer, request) } catch (_: Exception) { null }
-                runOnUiThread { showResult(reply) }
+        val recover = backend.recoverOverview
+        val foreground = foregroundOverview
+        var rendered: Pair<OverviewReply?, SavedConnection?>? = null
+        var evidence = emptyList<OverviewRouteEvidence>()
+        fun complete() {
+            hardwareRequest = null
+            hardwareWork = null
+        }
+        fun receive(report: OverviewRecoveryReport) {
+            if (!isCurrent() || foregroundOverview !== foreground) return
+            evidence = report.evidence
+            view.showRouteEvidence(evidence, report.searching)
+            val result = report.reply to report.used
+            if ((report.reply != null || !report.searching) && rendered != result) {
+                rendered = result
+                showResult(report.reply, report.used, recovery = true)
             }
-        } catch (_: RejectedExecutionException) { showResult(null) }
+            if (!report.searching) complete()
+        }
+        fun failed() {
+            if (!isCurrent()) return
+            if (rendered == null) showResult(null, null, recovery = recover != null)
+            if (recover != null) view.showRouteEvidence(evidence, searching = false)
+            complete()
+        }
+        if (recover != null) view.showRouteEvidence(emptyList(), searching = true)
+        val work = Runnable {
+            try {
+                request.check()
+                if (recover != null) {
+                    val session = foreground?.takeIf { it.isOpen } ?: throw ConnectionUnavailable()
+                    recover(peer, session, request) { result -> runOnUiThread { receive(result) } }
+                    runOnUiThread(::failed) // Covers backend termination without a final report.
+                } else {
+                    val reply = backend.requestOverview(peer, request)
+                    runOnUiThread { if (isCurrent()) { showResult(reply, null, recovery = false); complete() } }
+                }
+            } catch (_: Exception) { runOnUiThread(::failed) }
+        }
+        hardwareWork = work
+        try {
+            overviewIo.execute(work)
+        } catch (_: RejectedExecutionException) { failed() }
     }
 
     private fun addNearby() {
@@ -1251,7 +1329,8 @@ class PairingActivity : ComponentActivity() {
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
                 listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
-                requestOverview = pairing::requestOverview, serveOverview = { surface ->
+                requestOverview = pairing::requestOverview, recoverOverview = pairing::recoverPeerOverview,
+                watchOverviewNetworks = pairing::watchOverviewNetworks, serveOverview = { surface ->
                     pairing.serveOverviews(surface) { runCatching { LocalDeviceSpecs.readShareable(context) }.getOrNull() }
                 })
         }
@@ -1280,6 +1359,8 @@ internal class PairingBackend(
     val scanPeerQr: (PeerQr, (PairingChallenge) -> Boolean, PairingCancellation) -> Unit = { _, _, _ -> error("No QR backend") },
     val requestOverview: (PairingPeer, PairingCancellation) -> OverviewReply = { _, _ -> throw ConnectionUnavailable() },
     val serveOverview: (ForegroundOverview) -> Unit = {},
+    val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
+    val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

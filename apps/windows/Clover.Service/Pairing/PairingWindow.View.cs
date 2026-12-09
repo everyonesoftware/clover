@@ -12,6 +12,7 @@ internal interface IPairingView
     void ShowLocalDevice();
     void ShowPairedDevice(string name, string hardwareNotice);
     void SetPairedHardware(string notice, DeviceHardware? hardware);
+    void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice);
     void Clear();
     void ShowQr(BitMatrix? modules);
     Task<string?> PickQrImageAsync(CancellationToken ct);
@@ -34,6 +35,7 @@ internal interface IPairingView
 
 internal enum PairingArea { Body, Commands, Detail, DetailCommands, Overview, DeviceStatus, LocalNetwork, Tailscale, QrCode, Manual }
 internal enum PairingTextStyle { Normal, Heading }
+internal sealed record RouteRow(string Mode, string? Address, string Status, RouteEvidence Evidence);
 internal interface IPairingControl
 {
     bool Enabled { get; set; }

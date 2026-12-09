@@ -609,10 +609,8 @@ internal object PeerLanSession {
         // Multiple wildcard UDP sockets need kernel device binding for demultiplexing;
         // a receive filter alone can't select the right socket before delivery.
         private fun scopeUdpIngress(fd: Int) {
-            val status = DescriptorIo.bindIngressInterface(fd, endpoint.device)
+            val (status, filterStatus) = scopedUdpIngress(fd, endpoint.device, index, allowFilteredIngress)
             if (status == 0) return
-            val fallback = allowFilteredIngress && (status == EPERM || status == EACCES)
-            val filterStatus = if (fallback) DescriptorIo.filterUdpIngressInterface(fd, index) else null
             if (filterStatus == 0) { usesUdpFilter = true; return }
             Log.w("CloverLan", "UDP interface bind errno=$status; filter errno=${filterStatus ?: "not attempted"}")
             throw IngressScopeFailure(status, filterStatus)

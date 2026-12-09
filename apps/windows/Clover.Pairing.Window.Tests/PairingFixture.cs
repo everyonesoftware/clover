@@ -9,7 +9,10 @@ internal sealed record PairedDevice(string Name, string Fingerprint, Guid Networ
 {
     internal PairedDevice(string name, bool coordinator) : this(name, Guid.NewGuid().ToString(), Guid.Empty, coordinator) { }
 }
-internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port);
+internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port)
+{
+    public bool OverviewOnly { get; init; }
+}
 internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd);
 internal sealed class ConnectionUnavailableException(string message) : IOException(message);
 

@@ -8,6 +8,11 @@ android {
  kotlinOptions { jvmTarget = "17" }
  sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/descriptorLibs"))
 }
+tasks.withType<Test>().configureEach {
+ val vectors = rootProject.file("../../contracts/route-recovery-vectors.json")
+ inputs.file(vectors)
+ systemProperty("clover.routeVectors", vectors.absolutePath)
+}
 
 abstract class RepositoryAsset : DefaultTask() {
  @get:InputFile

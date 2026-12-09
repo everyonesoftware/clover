@@ -2,6 +2,7 @@ package com.everyonesoftware.clover.service.pairing
 
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
@@ -13,6 +14,10 @@ internal class OverviewListener(val finished: CompletableFuture<Unit>, private v
 internal class ForegroundOverview {
     private val active = AtomicBoolean(true)
     private val listeners = mutableSetOf<OverviewListener>()
+    private val offers = mutableMapOf<OverviewListener, () -> SavedConnection?>()
+    private val resources = mutableSetOf<AutoCloseable>()
+    private val scan = AtomicLong()
+    val lanRecovery = CompletableFuture<LanRecovery?>()
     // Give an already-waiting retirement priority over later replies.
     private val publication = ReentrantLock(true)
     val isOpen: Boolean get() = active.get()
@@ -23,10 +28,11 @@ internal class ForegroundOverview {
         answer()
     }
 
-    fun own(listener: OverviewListener) {
+    fun own(listener: OverviewListener, offer: (() -> SavedConnection?)? = null) {
         val adopted = publication.withLock {
             if (!isOpen || listener.finished.isDone) false else {
                 listeners.add(listener)
+                if (offer != null) offers[listener] = offer
                 true
             }
         }
@@ -35,16 +41,36 @@ internal class ForegroundOverview {
             return
         }
         listener.finished.whenComplete { _, _ ->
-            publication.withLock { listeners.remove(listener) }
+            publication.withLock { listeners.remove(listener); offers.remove(listener) }
         }
+    }
+
+    fun ownedOffers(): List<SavedConnection> {
+        val snapshot = publication.withLock {
+            if (!isOpen) return emptyList()
+            offers.filterKeys { !it.finished.isDone }.values.toList()
+        }
+        return snapshot.mapNotNull { it() }
+    }
+
+    fun ownResource(resource: AutoCloseable): Boolean {
+        val adopted = publication.withLock { isOpen && resources.add(resource) }
+        if (!adopted) resource.close()
+        return adopted
+    }
+
+    fun allowScan(now: Long): Boolean {
+        val previous = scan.get()
+        return isOpen && (previous == 0L || now - previous >= 1500) && scan.compareAndSet(previous, now)
     }
 
     /** Retire under the write gate, then release descriptors off the UI thread. */
     fun retire(): () -> Unit {
         val retired = publication.withLock {
             active.set(false)
-            listeners.toList().also { listeners.clear() }
+            (listeners.toList() + resources).also { listeners.clear(); offers.clear(); resources.clear() }
         }
+        lanRecovery.complete(null)
         return { retired.forEach { runCatching { it.close() } } }
     }
 }

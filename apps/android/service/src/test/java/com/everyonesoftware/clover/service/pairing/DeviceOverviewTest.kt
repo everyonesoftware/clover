@@ -1,5 +1,6 @@
 package com.everyonesoftware.clover.service.pairing
 
+import java.io.File
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import java.util.concurrent.CountDownLatch
@@ -9,6 +10,27 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceOverviewTest {
+    @Test fun overviewV2MatchesSharedRecoveryFrames() {
+        val source = File(checkNotNull(System.getProperty("clover.routeVectors"))).readText()
+        fun field(name: String) = Regex("\"$name\"\\s*:\\s*\"([^\"]+)\"").find(source)!!.groupValues[1]
+        assertEquals(field("alpn"), DeviceOverview.RECOVERY_ALPN)
+        assertArrayEquals(field("roleFreeRequest").unhex(), DeviceOverview.request(UUID(0, 0)))
+        assertArrayEquals(field("legacyRequest").unhex(), DeviceOverview.request(UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")))
+        val cases = Regex("\\{\\s*\"case\"\\s*:\\s*\"([^\"]+)\"\\s*,\\s*\"hex\"\\s*:\\s*\"([a-f0-9]+)\"\\s*,\\s*\"valid\"\\s*:\\s*(true|false)\\s*}")
+            .findAll(source).toList()
+        assertEquals(source.split("\"case\"").size - 1, cases.size)
+        assertTrue(cases.isNotEmpty())
+        for (case in cases) {
+            val (name, hex, valid) = case.destructured
+            if (valid.toBoolean()) {
+                val (reply, routes) = DeviceOverview.receiveRecovery(hex.unhex().inputStream())
+                assertEquals(name, OverviewReply.InventoryUnavailable, reply)
+                assertEquals(name, (hex.length - 8) / 10, routes.size)
+                assertArrayEquals(name, hex.unhex(), DeviceOverview.encodeRecovery(DeviceOverview.encode(null), routes.reversed()))
+            } else assertThrows(name, ConnectionRejected::class.java) { DeviceOverview.receiveRecovery(hex.unhex().inputStream()) }
+        }
+    }
+
     private val fixture = ("01003000015000024f53000361626900034350550008" +
         "000000000000040000000000000001000000000000000800010002c2b5").unhex()
     private val snapshot = OverviewReply.Snapshot(DeviceHardware("P", "OS", "abi", "CPU", 8, 1024, 256, 2048, listOf("µ")))

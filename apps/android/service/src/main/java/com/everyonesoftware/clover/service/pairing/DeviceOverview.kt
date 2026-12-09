@@ -7,6 +7,7 @@ import java.io.DataOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
+import java.net.InetAddress
 import java.nio.ByteBuffer
 import java.nio.CharBuffer
 import java.nio.charset.CharacterCodingException
@@ -26,14 +27,42 @@ internal sealed interface OverviewReply {
 
 internal object DeviceOverview {
     const val ALPN = "clover-device-overview/1"
+    const val RECOVERY_ALPN = "clover-device-overview/2"
     const val PORT = 48556
     const val DEADLINE_MS = 3_000L
     private const val MAX_PAYLOAD = 8192
     private const val MAX_STRING = 256
     private const val MAX_SENSORS = 32
+    private const val MAX_OFFERS = 8
 
     fun request(network: UUID): ByteArray = ByteBuffer.allocate(17).put(1)
         .putLong(network.mostSignificantBits).putLong(network.leastSignificantBits).array()
+
+    fun receiveRecovery(input: InputStream): Pair<OverviewReply, List<SavedConnection>> = receiveFrame(input, true)
+
+    /** In v2 the TCP port is implicit. Keep the original v1 frame byte-for-byte. */
+    fun encodeRecovery(frame: ByteArray, routes: List<SavedConnection>): ByteArray {
+        val offers = routes.map { route ->
+            val address = recoveryAddress(route) ?: throw ConnectionRejected()
+            val mode = if (route.mode == PairingMode.LAN) 1 else 2
+            offerKey(mode, address.address) to (byteArrayOf(mode.toByte()) + address.address)
+        }.distinctBy { it.first }.sortedBy { it.first }.take(MAX_OFFERS)
+        return ByteArrayOutputStream(frame.size + 1 + 5 * offers.size).apply {
+            write(frame)
+            write(offers.size)
+            for ((_, bytes) in offers) write(bytes)
+        }.toByteArray()
+    }
+
+    fun recoveryAddress(route: SavedConnection): InetAddress? = canonicalIpv4Literal(route.host)?.takeIf {
+        route.port == PORT && when (route.mode) {
+            PairingMode.LAN -> PairingLan.minimumPrefix(it) <= 31
+            PairingMode.TAILSCALE -> PairingTailnet.isDeviceAddress(it)
+        }
+    }
+
+    private fun offerKey(mode: Int, bytes: ByteArray) =
+        (mode.toLong() shl 32) or (ByteBuffer.wrap(bytes).int.toLong() and 0xffffffffL)
 
     fun encode(specs: DeviceHardware?): ByteArray {
         if (specs == null) return byteArrayOf(2, 0, 0)
@@ -63,7 +92,9 @@ internal object DeviceOverview {
         return frame.toByteArray()
     }
 
-    fun receive(input: InputStream): OverviewReply = try {
+    fun receive(input: InputStream): OverviewReply = receiveFrame(input, false).first
+
+    private fun receiveFrame(input: InputStream, recovery: Boolean): Pair<OverviewReply, List<SavedConnection>> = try {
         val data = DataInputStream(input)
         val status = data.readUnsignedByte()
         val length = data.readUnsignedShort()
@@ -96,20 +127,36 @@ internal object DeviceOverview {
             }
             else -> throw ConnectionRejected()
         }
+        var previous = 0L
+        val offers = if (!recovery) emptyList() else {
+            val count = data.readUnsignedByte()
+            if (count > MAX_OFFERS) throw ConnectionRejected()
+            List(count) {
+                val mode = data.readUnsignedByte()
+                val bytes = ByteArray(4).also(data::readFully)
+                val key = offerKey(mode, bytes)
+                if (key <= previous || mode !in 1..2) throw ConnectionRejected()
+                previous = key
+                SavedConnection(if (mode == 1) PairingMode.LAN else PairingMode.TAILSCALE,
+                    checkNotNull(InetAddress.getByAddress(bytes).hostAddress), PORT).also {
+                    if (recoveryAddress(it) == null) throw ConnectionRejected()
+                }
+            }
+        }
         if (data.read() != -1) throw ConnectionRejected()
-        reply
+        reply to offers
     } catch (_: IOException) {
         throw ConnectionRejected()
     }
 
     fun respond(input: InputStream, output: OutputStream, network: UUID, collect: () -> DeviceHardware?,
-        authorized: (() -> Unit) -> Unit) {
+        offers: (() -> List<SavedConnection>)? = null, authorized: (() -> Unit) -> Unit) {
         for (expected in request(network)) if (input.read() != (expected.toInt() and 255)) throw ConnectionRejected()
         authorized {} // Verify the same live enrollment, path and foreground before and after collection.
         val reading = collect()
         val frame = try { encode(reading) } catch (_: ConnectionRejected) { encode(null) }
         authorized {
-            output.write(frame)
+            output.write(if (offers == null) frame else encodeRecovery(frame, offers()))
             output.flush()
         }
     }

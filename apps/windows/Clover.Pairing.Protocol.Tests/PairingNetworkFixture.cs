@@ -19,3 +19,21 @@ internal static partial class PeerPairingSession
     static partial void ObserveOutgoingFinalization() => OutgoingFinalized?.Invoke();
     static partial void ObserveSessionStopping() => SessionStopping?.Invoke();
 }
+
+internal sealed partial class WindowsDeviceOverview
+{
+    internal static IReadOnlyList<NearbyDevice>? TestDiscoveryHints { get; set; }
+    internal static Action? TestAdmission { get; set; }
+
+    static partial void BeforeTestAdmission() => TestAdmission?.Invoke();
+
+    static partial void ReadTestDiscoveryHints(ref IReadOnlyList<NearbyDevice>? hints) => hints = TestDiscoveryHints;
+
+    static partial void TranslateTestDestination(ConnectionRoute route, ref ConnectionRoute destination)
+    {
+        if (route is { Mode: PairingMode.Lan, OverviewOnly: true } && route.Host is "192.168.74.41" or "192.168.74.42" or "192.168.74.43")
+            destination = route with { Host = "127.0.76." + route.Host.Split('.')[^1] };
+        if (route is { Mode: PairingMode.Tailscale, Host: "100.101.40.20", OverviewOnly: true })
+            destination = route with { Host = "127.0.77.1" };
+    }
+}

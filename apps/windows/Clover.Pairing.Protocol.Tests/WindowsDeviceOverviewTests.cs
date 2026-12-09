@@ -48,6 +48,7 @@ internal static class WindowsDeviceOverviewTests
                 Enroll();
                 var originals = Directory.GetFiles(clientDir).ToDictionary(path => path, File.ReadAllBytes);
                 bool reachable = true;
+                bool bound = true;
                 bool isolated = true;
                 Action? duringRead = null;
                 int? ingressChecksSinceRead = null;
@@ -74,6 +75,20 @@ internal static class WindowsDeviceOverviewTests
                     $"{behavior}: a second directly paired peer did not receive a snapshot by default.");
                 Need(originals.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)) &&
                     Directory.GetFiles(clientDir).Length == originals.Count, "Overview rewrote enrollment or route state.");
+                if (legacy)
+                {
+                    bound = false;
+                    await receiver.StartAsync([peer, secondPeer]);
+                    using var retired = new TcpClient();
+                    try
+                    {
+                        await retired.ConnectAsync(serverAddress, DeviceOverviewWire.Port, ct.Token);
+                        throw new Exception("Reconciliation left the retired overview listener bound.");
+                    }
+                    catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused) { }
+                    bound = true;
+                    await receiver.StartAsync([peer, secondPeer]);
+                }
                 if (legacy)
                 {
                     Need(clientState.WithPeer(clientTrust, (_, _, generation) => generation) is null,
@@ -142,7 +157,7 @@ internal static class WindowsDeviceOverviewTests
                 }
 
                 WindowsDeviceOverview.Network Network(PairingEndpoint ep) => new(
-                    requested => requested == mode ? [ep] : [], i => i == index && isolated &&
+                    requested => requested == mode && bound ? [ep] : [], i => i == index && isolated &&
                         (!ingressChecksSinceRead.HasValue || ++ingressChecksSinceRead == 1),
                     // A broader route through the same interface can remain after the exact tail route disappears.
                     (i, _) => i == index && (!legacy || reachable), (s, _) => s.InterfaceIndex == index && reachable);
@@ -230,6 +245,8 @@ internal static class WindowsDeviceOverviewTests
                 {
                     Need(failure is null && reply?.Status == DeviceOverviewStatus.InventoryUnavailable && tailReads > 0,
                         $"{behavior}: did not fall back to the saved, pinned Tailscale route. {failure}");
+                    Need(reply?.RouteUsed?.Mode == PairingMode.Tailscale && reply.Unavailable?.Single().Mode == PairingMode.Lan,
+                        "Fallback must distinguish the Tailscale result from the unavailable saved LAN route.");
                 }
                 else
                 {

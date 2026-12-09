@@ -85,7 +85,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             {
                 var saved = JsonSerializer.Deserialize<SavedPeerRoutes>(PairingFiles.Read(PeerRoutePath(id), 8 * 1024), PeerJson);
                 if (saved is null || saved.LocalFingerprint != identity.GetCertHashString(HashAlgorithmName.SHA256) || saved.PeerFingerprint != fingerprint ||
-                    saved.Generation != id || !AutomaticRouteSetup.ValidRoutes(saved.Routes))
+                    saved.Generation != id || !RecoveredRoutes.ValidSet(saved.Routes, route => AutomaticRouteSetup.ValidRoutes(new[] { route })))
                     throw new IOException("Saved routes do not match this peer enrollment.");
                 return saved.Routes;
             }
@@ -115,6 +115,21 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         });
 
     private string PeerRoutePath(Guid generation) => Path.Combine(directory, $"role-free-routes-{generation:N}.json");
+
+    internal void PublishPeerOverview(string fingerprint, X509Certificate2 identity, Guid generation,
+        ConnectionRoute route, CancellationToken ct, Action requireScope) => WithPeerEnrollment(fingerprint, (persisted, active) =>
+    {
+        string local = persisted.GetCertHashString(HashAlgorithmName.SHA256);
+        if (active != generation || local != identity.GetCertHashString(HashAlgorithmName.SHA256)) throw MissingPeer();
+        if (!RecoveredRoutes.Valid(route)) throw new InvalidDataException("Invalid verified overview route.");
+        ct.ThrowIfCancellationRequested();
+        var saved = ListPeerRoutes(fingerprint);
+        var updated = RecoveredRoutes.Prefer(route, saved);
+        if (!saved.SequenceEqual(updated)) PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
+            new SavedPeerRoutes(local, fingerprint, generation, updated), PeerJson), replace: true, ct, beforePublish: requireScope);
+        else requireScope();
+        return true;
+    });
 
     internal T WithPeerEnrollment<T>(string fingerprint, Func<X509Certificate2, Guid?, T> use)
     {

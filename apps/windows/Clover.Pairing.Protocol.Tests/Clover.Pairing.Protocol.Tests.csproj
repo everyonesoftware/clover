@@ -8,6 +8,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <None Include="../../../contracts/route-recovery-vectors.json" Link="route-recovery-vectors.json" CopyToOutputDirectory="IfDifferent" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <Compile Include="../Clover.Service/Pairing/PairingQrOffer.cs" Link="PairingQrOffer.cs" />
     <Compile Include="../Clover.Service/Pairing/PeerQr*.cs" Link="%(Filename)%(Extension)" />
@@ -19,7 +20,7 @@
     <Compile Include="../Clover.Service/Pairing/PairingRouteOutcome.cs" Link="PairingRouteOutcome.cs" />
     <Compile Include="../Clover.Service/Pairing/TrustedConnectionProtocol.cs" Link="TrustedConnectionProtocol.cs" />
     <Compile Include="../Clover.Service/Pairing/DeviceOverviewWire.cs;../Clover.Service/Pairing/DeviceOverviewTls.cs" Link="%(Filename)%(Extension)" />
-    <Compile Include="../Clover.Service/Pairing/WindowsDeviceOverview.cs;../Clover.Service/Pairing/DeviceOverviewSurface.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Clover.Service/Pairing/WindowsDeviceOverview*.cs;../Clover.Service/Pairing/DeviceOverviewSurface.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Clover.Service/Pairing/TrustedRoutes.cs" Link="TrustedRoutes.cs" />
     <Compile Include="../Clover.Service/Pairing/TrustedListener.cs" Link="TrustedListener.cs" />
     <Compile Include="../Clover.Service/Pairing/TrustedRouteTransport.cs" Link="TrustedRouteTransport.cs" />

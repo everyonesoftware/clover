@@ -17,6 +17,7 @@ using Clover.Service.Pairing;
     ("real LAN solicitation attributes a responder failure to its live scope check", TestResponderFaultStage),
     ("an occupied UDP discovery socket is attributed to the responder bind", TestResponderBindFaultStage),
     ("UDP scan ignores foreign rounds and malformed packets and deduplicates replies", TestIgnoredReplies),
+    ("recovery UDP accepts only v4, exact-source, live, known-leaf replies", TestRecoveryUdp),
     ("manual UDP accepts only the exact target and matching nonce, including an ephemeral reply port", TestManualUdp),
     ("manual UDP entry rejects noncanonical literals and invalid ports", TestManualProbeInput),
     ("mDNS only publishes a live scoped UDP reply and merges by the observed fingerprint", TestMdnsHints),
@@ -53,6 +54,50 @@ if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TE
 }
 
 static IPAddress Ip(string text) => IPAddress.Parse(text);
+
+static async Task TestRecoveryUdp()
+{
+    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+        .GetIPProperties().GetIPv4Properties().Index;
+    var source = new PairingLanScope(Ip("127.0.73.1"), 24, index);
+    var target = Ip("127.0.73.2");
+    using var replySocket = new UdpClient(new IPEndPoint(target, 0));
+    using var wrongSource = new UdpClient(new IPEndPoint(Ip("127.0.73.3"), 0));
+    int port = ((IPEndPoint)replySocket.Client.LocalEndPoint!).Port;
+    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    string enrolled = new('B', 64);
+    string unknown = new('C', 64);
+    int routeChecks = 0;
+    var blocked = await PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(100), ct.Token,
+        peerMode: true, acceptRecovery: (_, _, _) => throw new Exception("A denied path cannot yield a hint."),
+        sendRecovery: (binding, address) =>
+        {
+            Check(binding == source && address.Equals(target), "Recovery checked a different UDP path.");
+            routeChecks++;
+            return false;
+        });
+    Check(routeChecks == 1 && blocked.Count == 0 && replySocket.Available == 0, "Recovery sent UDP without route proof.");
+    var search = PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(900), ct.Token,
+        peerMode: true, acceptRecovery: (binding, address, pin) => binding == source && address.Equals(target) && pin == enrolled);
+    var query = await replySocket.ReceiveAsync(ct.Token);
+    Check(PairingLanProtocol.TryReadCapabilityQuery(query.Buffer, out Guid nonce), "Recovery sent a legacy probe.");
+    foreach (byte[] frame in new[]
+    {
+        PairingLanProtocol.PeerReply(nonce, "Clover", enrolled),
+        PairingLanProtocol.CapabilityReply(Guid.NewGuid(), "Clover", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Not Clover", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover", unknown, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, false),
+    }) await replySocket.SendAsync(frame, query.RemoteEndPoint, ct.Token);
+    var valid = PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, true);
+    await wrongSource.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    var result = await search;
+    Check(result is [var found] && found.Address.Equals(target) && found.Fingerprint == enrolled &&
+        found.DiscoveryScope == source && found.AcceptsIncomingPairing == true,
+        "Recovery admitted an invalid reply or discarded the valid candidate.");
+}
 
 static Task TestTailnetWire()
 {

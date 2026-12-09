@@ -22,7 +22,6 @@ internal sealed partial class PairingWindow
 
         public void ShowPairedDevice(string name, string hardwareNotice)
         {
-            Label(name, PairingArea.Detail, PairingTextStyle.Heading);
             ShowDeviceSummary(name, "", local: false);
             SetPairedHardware(hardwareNotice, null);
             C<StackPanel>("OverviewCommands").Visibility = Visibility.Visible;
@@ -39,6 +38,32 @@ internal sealed partial class PairingWindow
             C<TextBlock>("LocalInventoryNote").Visibility = Visibility.Collapsed;
             C<StackPanel>("LocalDeviceDetails").Visibility = hardware is null ? Visibility.Collapsed : Visibility.Visible;
             RenderHardware(hardware, null);
+        }
+
+        public void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice)
+        {
+            var host = C<StackPanel>("RouteEvidenceRows");
+            host.Children.Clear();
+            foreach (var row in rows)
+            {
+                var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(0, 4, 0, 4) };
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var endpoint = new StackPanel { Spacing = 2 };
+                endpoint.Children.Add(new TextBlock { Text = row.Mode, Style = ServiceStyle("ServiceLabel"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
+                if (row.Address is not null) endpoint.Children.Add(new TextBlock
+                    { Text = row.Address, Style = ServiceStyle("AddDeviceStatus"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                grid.Children.Add(endpoint);
+                var evidence = new TextBlock { Text = row.Status, TextWrapping = TextWrapping.Wrap,
+                    HorizontalAlignment = HorizontalAlignment.Right, TextAlignment = TextAlignment.Right,
+                    Style = ServiceStyle(row.Evidence == RouteEvidence.Verified ? "ServiceLabel" : "AddDeviceStatus") };
+                Grid.SetColumn(evidence, 1);
+                grid.Children.Add(evidence);
+                host.Children.Add(grid);
+            }
+            var status = C<TextBlock>("RouteEvidenceNotice");
+            status.Text = notice ?? "";
+            status.Visibility = notice is null ? Visibility.Collapsed : Visibility.Visible;
         }
 
         public void ShowLocalDevice()
@@ -110,6 +135,7 @@ internal sealed partial class PairingWindow
             C<Border>("PeerNetworkCard").Visibility = Visibility.Collapsed;
             C<StackPanel>("LocalDeviceDetails").Visibility = Visibility.Collapsed;
             C<StackPanel>("OverviewCommands").Visibility = Visibility.Collapsed;
+            SetConnectionRoutes([], null);
             var status = C<TextBlock>("DeviceSnapshotStatus");
             status.Visibility = Visibility.Collapsed;
             status.Text = "";

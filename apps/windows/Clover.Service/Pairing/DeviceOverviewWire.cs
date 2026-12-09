@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Net;
 using System.Text;
 
 namespace Clover.Service.Pairing;
@@ -6,10 +7,25 @@ namespace Clover.Service.Pairing;
 internal enum DeviceOverviewStatus : byte { SharingOff, Snapshot, InventoryUnavailable }
 internal sealed record DeviceHardware(string? Model, string? Os, string? Architecture, string? Processor,
     ushort LogicalProcessors, long StorageTotal, long StorageFree, long Ram, IReadOnlyList<string>? Sensors);
-internal sealed record DeviceOverviewReply(DeviceOverviewStatus Status, DeviceHardware? Hardware = null);
+internal sealed record DeviceRouteOffer(PairingMode Mode, IPAddress Address)
+{
+    internal bool Eligible => Mode switch
+    {
+        PairingMode.Lan => PairingLanScope.TryCreate(Address, 31, 1, out _),
+        PairingMode.Tailscale => PairingNetwork.IsTailscaleDevice(Address),
+        _ => false,
+    };
+
+    internal static IOrderedEnumerable<DeviceRouteOffer> Ordered(IEnumerable<DeviceRouteOffer> items) =>
+        items.OrderBy(x => x.Mode == PairingMode.Lan ? 1 : 2)
+            .ThenBy(x => BinaryPrimitives.ReadUInt32BigEndian(x.Address.GetAddressBytes()));
+}
+internal sealed record DeviceOverviewReply(DeviceOverviewStatus Status, DeviceHardware? Hardware = null,
+    IReadOnlyList<DeviceRouteOffer>? Offers = null, ConnectionRoute? RouteUsed = null,
+    IReadOnlyList<ConnectionRoute>? Unavailable = null);
 internal static class DeviceOverviewWire
 {
-    internal const int Port = 48556;
+    internal const int Port = PairingDiscovery.OverviewPort;
     private const int MaxPayload = 8192, MaxString = 256, MaxSensors = 32;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
@@ -21,7 +37,7 @@ internal static class DeviceOverviewWire
         return request;
     }
 
-    internal static async Task<DeviceOverviewReply> ReadAsync(Stream stream, CancellationToken ct)
+    internal static async Task<DeviceOverviewReply> ReadAsync(Stream stream, CancellationToken ct, bool version2 = false)
     {
         var header = new byte[3];
         await stream.ReadExactlyAsync(header, ct).ConfigureAwait(false);
@@ -30,8 +46,26 @@ internal static class DeviceOverviewWire
         if (!Enum.IsDefined(status) || len > MaxPayload || (status != DeviceOverviewStatus.Snapshot && len != 0)) throw Invalid();
         var payload = new byte[len];
         await stream.ReadExactlyAsync(payload, ct).ConfigureAwait(false);
+        DeviceRouteOffer[]? offers = null;
+        if (version2)
+        {
+            await stream.ReadExactlyAsync(header.AsMemory(0, 1), ct).ConfigureAwait(false);
+            int count = header[0];
+            if (count > 8) throw Invalid();
+            offers = new DeviceRouteOffer[count];
+            var bytes = new byte[5];
+            for (int i = 0; i < count; i++)
+            {
+                await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
+                var mode = bytes[0] switch { 1 => PairingMode.Lan, 2 => PairingMode.Tailscale, _ => throw Invalid() };
+                var option = new DeviceRouteOffer(mode, new IPAddress(bytes.AsSpan(1)));
+                if (!option.Eligible) throw Invalid();
+                offers[i] = option;
+            }
+            if (offers.Distinct().Count() != count || !offers.SequenceEqual(DeviceRouteOffer.Ordered(offers))) throw Invalid();
+        }
         if (await stream.ReadAsync(header.AsMemory(0, 1), ct).ConfigureAwait(false) != 0) throw Invalid();
-        return new(status, status == DeviceOverviewStatus.Snapshot ? Decode(payload) : null);
+        return new(status, status == DeviceOverviewStatus.Snapshot ? Decode(payload) : null, offers);
     }
 
     private static DeviceHardware Decode(byte[] payload)
@@ -72,7 +106,7 @@ internal static class DeviceOverviewWire
         }
     }
 
-    internal static byte[] Encode(DeviceOverviewReply reply)
+    internal static byte[] Encode(DeviceOverviewReply reply, bool version2 = false)
     {
         if (!Enum.IsDefined(reply.Status) || (reply.Status == DeviceOverviewStatus.Snapshot) != (reply.Hardware is not null)) throw Invalid();
         using var frame = new MemoryStream();
@@ -99,7 +133,7 @@ internal static class DeviceOverviewWire
         var bytes = frame.ToArray();
         if (bytes.Length - 3 > MaxPayload) throw Invalid();
         BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(1), (ushort)(bytes.Length - 3));
-        return bytes;
+        return version2 ? AddOffers(bytes, reply.Offers ?? []) : bytes;
 
         void Short(ushort n) { Span<byte> b = stackalloc byte[2]; BinaryPrimitives.WriteUInt16BigEndian(b, n); frame.Write(b); }
         void Number(long n) { Span<byte> b = stackalloc byte[8]; BinaryPrimitives.WriteInt64BigEndian(b, n); frame.Write(b); }
@@ -111,6 +145,22 @@ internal static class DeviceOverviewWire
             Short((ushort)bytes.Length);
             frame.Write(bytes);
         }
+    }
+
+    internal static byte[] AddOffers(byte[] frame, IReadOnlyList<DeviceRouteOffer> offers)
+    {
+        if (offers.Count > 8 || offers.Any(o => !o.Eligible) || offers.Distinct().Count() != offers.Count) throw Invalid();
+        var bytes = new byte[frame.Length + 1 + 5 * offers.Count];
+        frame.CopyTo(bytes, 0);
+        int offset = frame.Length;
+        bytes[offset++] = (byte)offers.Count;
+        foreach (var option in DeviceRouteOffer.Ordered(offers))
+        {
+            bytes[offset++] = option.Mode == PairingMode.Lan ? (byte)1 : (byte)2;
+            option.Address.GetAddressBytes().CopyTo(bytes, offset);
+            offset += 4;
+        }
+        return bytes;
     }
 
     internal static string? SafeLocalText(string? value)

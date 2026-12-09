@@ -42,6 +42,45 @@ internal static class WindowsPairingIngress
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetBestRoute(uint destination, uint source, out ForwardRow route);
 
+    [UnmanagedFunctionPointer(CallingConvention.Winapi)]
+    private delegate void RouteCallback(nint context, nint row, int notificationType);
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint NotifyRouteChange2(ushort family, RouteCallback callback, nint context, byte initial, out nint handle);
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint CancelMibChangeNotify2(nint handle);
+
+    internal static RouteWatch? WatchRoutes(Action<int> changed) => OperatingSystem.IsWindows() ? new(changed) : null;
+
+    internal sealed class RouteWatch : IDisposable
+    {
+        private readonly RouteCallback callback;
+        private nint handle;
+
+        internal RouteWatch(Action<int> changed)
+        {
+            callback = (_, row, _) =>
+            {
+                if (row == 0) return;
+                // MIB_IPFORWARD_ROW2 begins with NET_LUID (8 bytes), then NET_IFINDEX.
+                try { changed(Marshal.ReadInt32(row, sizeof(ulong))); }
+                catch (Exception) { /* Never let managed exceptions cross the callback ABI. */ }
+            };
+            if (NotifyRouteChange2(2, callback, 0, 0, out handle) != 0) handle = 0;
+        }
+
+        internal bool Registered => handle != 0;
+
+        public void Dispose()
+        {
+            nint active = Interlocked.Exchange(ref handle, 0);
+            if (active != 0 && CancelMibChangeNotify2(active) != 0)
+                GCHandle.Alloc(callback); // Retain the callback thunk if the OS unexpectedly kept the registration.
+            GC.KeepAlive(callback);
+        }
+    }
+
     internal static bool UsesExactIPv4Route(PairingLanScope scope, IPAddress peer)
     {
         if (!OperatingSystem.IsWindows() || scope.InterfaceIndex <= 0 ||
@@ -52,6 +91,47 @@ internal static class WindowsPairingIngress
         return GetBestRoute(target, source, out var route) == 0 && route.Destination == target &&
             route.Mask == uint.MaxValue && route.NextHop == 0 && route.Interface == scope.InterfaceIndex &&
             UsesBestIPv4Interface(scope.InterfaceIndex, peer);
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 28)] // SOCKADDR_INET
+    private struct IPv4Address
+    {
+        [FieldOffset(0)] internal ushort Family;
+        [FieldOffset(4)] internal uint Address;
+    }
+
+    [StructLayout(LayoutKind.Explicit, Size = 104)] // MIB_IPFORWARD_ROW2
+    private struct IPv4Route
+    {
+        [FieldOffset(8)] internal uint Interface;
+        [FieldOffset(12)] internal IPv4Address Prefix;
+        [FieldOffset(40)] internal byte PrefixLength;
+        [FieldOffset(44)] internal IPv4Address NextHop;
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint GetBestRoute2(nint luid, uint index, in IPv4Address source,
+        in IPv4Address destination, uint options, out IPv4Route route, out IPv4Address bestSource);
+
+    internal static bool UsesOnLinkIPv4Route(PairingLanScope scope, IPAddress peer)
+    {
+        bool tunnel = PairingNetwork.IsCanonicalTailscaleDevice(scope.Address);
+        if (!OperatingSystem.IsWindows() || scope.InterfaceIndex <= 0 ||
+            peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+            scope.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
+            (tunnel ? !PairingNetwork.IsCanonicalTailscaleDevice(peer) :
+                !scope.ContainsHost(peer) && !peer.Equals(scope.Broadcast))) return false;
+        var source = Address(scope.Address);
+        var target = Address(peer);
+        if (GetBestRoute2(0, (uint)scope.InterfaceIndex, in source, in target, 0, out var route, out var chosen) != 0 ||
+            route.Interface != scope.InterfaceIndex || chosen.Family != 2 || chosen.Address != source.Address ||
+            route.Prefix.Family != 2 || route.NextHop.Family is not (0 or 2) || route.NextHop.Address != 0 ||
+            route.PrefixLength is 0 or > 32 || (tunnel && route.PrefixLength != 32)) return false;
+        uint mask = uint.MaxValue << (32 - route.PrefixLength);
+        return (BinaryPrimitives.ReverseEndianness(target.Address) & mask) == BinaryPrimitives.ReverseEndianness(route.Prefix.Address);
+
+        static IPv4Address Address(IPAddress ip) => new()
+            { Family = 2, Address = BinaryPrimitives.ReadUInt32LittleEndian(ip.GetAddressBytes()) };
     }
 
     internal static bool HasTailRoute(PairingEndpoint endpoint, IPAddress peer) =>

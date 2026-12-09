@@ -29,8 +29,19 @@ if (args is ["--terminal-admission", "save" or "decline"])
     await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: args[1] == "save");
     return;
 }
+if (args is ["--route-recovery"])
+{
+    await RouteRecoveryTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
+    return;
+}
+if (args is ["--overview-surface"])
+{
+    await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
+    return;
+}
 await DeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
+await RouteRecoveryTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 if (args is ["--device-overview"]) return;
 var network = Guid.NewGuid();
 await ReciprocalTrust();

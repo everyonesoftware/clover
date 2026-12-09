@@ -8,7 +8,6 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.NetworkCapabilities
-import android.text.format.Formatter
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -19,6 +18,10 @@ import android.widget.TextView
 import androidx.core.view.ViewCompat
 import com.everyonesoftware.clover.service.R
 import com.everyonesoftware.clover.service.pairing.DeviceHardware
+import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
+import com.everyonesoftware.clover.service.pairing.OverviewRouteHealth
+import com.everyonesoftware.clover.service.pairing.PairingMode
+import com.everyonesoftware.clover.service.pairing.SavedConnection
 import java.text.NumberFormat
 
 /** Shared local and remote hardware cards. Network and private system fields stay separate. */
@@ -38,6 +41,10 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
     private val modelLabel = label(LocalDeviceSpecs.model.takeIf { peerTitle == null } ?: unknown, 23f, bold = true)
     private val details = vertical()
     private val peerHardware = vertical()
+    private val routeUsed = label("", 14f, muted = true).apply { visibility = GONE }
+    private val routeStatus = label("", 13f, muted = true).apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val routeEvidence = vertical()
+    private var routeRetry: Button? = null
 
     init {
         orientation = VERTICAL
@@ -64,6 +71,7 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
                 modelLabel.visibility = if (peerTitle == null) VISIBLE else GONE
                 addView(modelLabel)
                 addView(subtitle)
+                addView(routeUsed)
             }, LayoutParams(0, -2, 1f).apply { marginStart = dp(14) })
         }
         addView(hero, fullWidth())
@@ -82,9 +90,46 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         return vertical().also { card.addView(it, fullWidth()) }
     }
 
-    fun showPeer(status: Int, specs: DeviceHardware? = null, retry: (() -> Unit)? = null) {
+    fun addRecoveryCard(retry: () -> Unit) {
+        val title = checkNotNull(peerTitle)
+        details.addView(card(R.string.paired_route_health).apply {
+            addView(label(context.getString(R.string.paired_route_direction, title), 13f, muted = true))
+            addView(routeStatus)
+            addView(routeEvidence)
+            routeRetry = action(R.string.paired_route_retry, R.drawable.ic_pairing_refresh).apply {
+                setOnClickListener { retry() }
+            }.also { addView(it) }
+        }, fullWidth())
+    }
+
+    private fun mode(route: SavedConnection) = context.getString(
+        if (route.mode == PairingMode.LAN) R.string.pairing_lan else R.string.pairing_tailscale)
+
+    fun showRouteEvidence(evidence: List<OverviewRouteEvidence>, searching: Boolean) {
+        routeRetry?.isEnabled = !searching
+        routeStatus.visibility = if (searching || evidence.isEmpty()) VISIBLE else GONE
+        routeStatus.setText(if (searching) R.string.paired_route_searching else R.string.paired_route_empty)
+        routeEvidence.removeAllViews()
+        for ((route, lastHealth) in evidence.sortedBy { it.route.mode.ordinal }) {
+            val health = if (!searching && lastHealth == OverviewRouteHealth.SEARCHING)
+                OverviewRouteHealth.NEVER_VERIFIED else lastHealth
+            routeEvidence.addView(label(mode(route), 14f, bold = true).apply { setPadding(0, dp(8), 0, 0) })
+            routeEvidence.addView(label(route.host, 13f, muted = true).apply { typeface = Typeface.MONOSPACE })
+            routeEvidence.addView(label(context.getString(when (health) {
+                OverviewRouteHealth.NEVER_VERIFIED -> R.string.paired_route_never_verified
+                OverviewRouteHealth.SEARCHING -> R.string.paired_route_searching
+                OverviewRouteHealth.VERIFIED -> R.string.paired_route_verified
+                OverviewRouteHealth.UNAVAILABLE -> R.string.paired_route_unavailable
+                OverviewRouteHealth.REJECTED -> R.string.paired_route_rejected
+            }), 13f, muted = health != OverviewRouteHealth.VERIFIED))
+        }
+    }
+
+    fun showPeer(status: Int, specs: DeviceHardware? = null, retry: (() -> Unit)? = null, used: SavedConnection? = null) {
         check(peerTitle != null)
         subtitle.setText(status)
+        routeUsed.visibility = if (used == null) GONE else VISIBLE
+        if (used != null) routeUsed.text = context.getString(R.string.paired_route_used, mode(used), used.host)
         modelLabel.visibility = if (specs == null) GONE else VISIBLE
         modelLabel.text = specs?.model ?: unknown
         peerHardware.removeAllViews()
@@ -284,7 +329,12 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         setTextColor(context.getColor(if (muted) R.color.service_muted else R.color.service_text))
         if (bold) setTypeface(null, Typeface.BOLD)
     }
-    private fun size(bytes: Long) = Formatter.formatFileSize(context, bytes)
+    private fun size(bytes: Long): String {
+        val gib = bytes >= 1_073_741_824L
+        val units = if (gib) bytes / 1_073_741_824.0 else bytes / 1_048_576.0
+        val value = NumberFormat.getNumberInstance().apply { maximumFractionDigits = 1 }.format(units)
+        return context.getString(if (gib) R.string.this_device_gib else R.string.this_device_mib, value)
+    }
     private fun fullWidth() = LayoutParams(-1, -2).apply { topMargin = dp(10) }
     private fun dp(value: Int) = (resources.displayMetrics.density * value + 0.5f).toInt()
 }

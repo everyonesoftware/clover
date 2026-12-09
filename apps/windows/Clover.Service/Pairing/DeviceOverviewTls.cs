@@ -8,11 +8,12 @@ namespace Clover.Service.Pairing;
 
 internal static class DeviceOverviewTls
 {
-    private static readonly SslApplicationProtocol Protocol = new("clover-device-overview/1");
+    private static readonly SslApplicationProtocol V1 = new("clover-device-overview/1");
+    private static readonly SslApplicationProtocol V2 = new("clover-device-overview/2");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
 
     internal static async Task<DeviceOverviewReply> FetchAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
-        Action requireScope, CancellationToken ct)
+        Action requireScope, CancellationToken ct, bool requireV2 = false)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -31,7 +32,7 @@ internal static class DeviceOverviewTls
                     Interlocked.Exchange(ref sawCertificate, 1);
                     return cert is not null && Pin(cert) == pin;
                 },
-                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Protocol],
+                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [V2, V1],
                 AllowTlsResume = false, AllowRenegotiation = false,
             }, token).ConfigureAwait(false);
         }
@@ -43,9 +44,11 @@ internal static class DeviceOverviewTls
             throw new ConnectionUnavailableException("The peer disconnected before presenting its TLS identity.", error);
         }
         if (Verify(tls, identity) != pin) throw new AuthenticationException("The device identity did not match enrollment.");
+        bool version2 = tls.NegotiatedApplicationProtocol == V2;
+        if (requireV2 && !version2) throw new AuthenticationException("A new overview route requires protocol version 2.");
         requireScope();
         await tls.WriteAsync(DeviceOverviewWire.Request(scope), token).ConfigureAwait(false);
-        var reply = await DeviceOverviewWire.ReadAsync(tls, token).ConfigureAwait(false);
+        var reply = await DeviceOverviewWire.ReadAsync(tls, token, version2).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         requireScope();
         return reply;
@@ -53,7 +56,7 @@ internal static class DeviceOverviewTls
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,
         Func<DeviceHardware?> collect, Func<Func<ValueTask>, ValueTask> publish,
-        CancellationToken ct)
+        CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null)
     {
         using var tls = new SslStream(socket.GetStream());
         await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
@@ -61,7 +64,7 @@ internal static class DeviceOverviewTls
             ServerCertificateContext = SslStreamCertificateContext.Create(identity, null, offline: true),
             ClientCertificateRequired = true,
             RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && authorize(Pin(cert)).HasValue,
-            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Protocol],
+            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [V2, V1],
             AllowTlsResume = false, AllowRenegotiation = false,
         }, ct).ConfigureAwait(false);
         string pin = Verify(tls, identity);
@@ -77,13 +80,14 @@ internal static class DeviceOverviewTls
         byte[] reply = DeviceOverviewWire.Encode(new(status, hardware));
         if (authorize(pin) != scope) throw new AuthenticationException("The device overview scope was retired.");
         ct.ThrowIfCancellationRequested();
-        await publish(() => tls.WriteAsync(reply, ct)).ConfigureAwait(false);
+        await publish(() => tls.WriteAsync(tls.NegotiatedApplicationProtocol == V2
+            ? DeviceOverviewWire.AddOffers(reply, liveOffers?.Invoke() ?? []) : reply, ct)).ConfigureAwait(false);
         await tls.ShutdownAsync().WaitAsync(ct).ConfigureAwait(false);
     }
 
     private static string Verify(SslStream tls, X509Certificate2 identity)
     {
-        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != Protocol ||
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || (tls.NegotiatedApplicationProtocol != V1 && tls.NegotiatedApplicationProtocol != V2) ||
             tls.SslProtocol is not (SslProtocols.Tls12 or SslProtocols.Tls13) || tls.LocalCertificate is not { } local || Pin(local) != Pin(identity))
             throw new AuthenticationException("Overview requires mutual TLS with the enrolled identity and overview ALPN.");
         using var cert = tls.RemoteCertificate ?? throw new AuthenticationException("Missing peer certificate.");

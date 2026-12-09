@@ -45,7 +45,7 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun authenticate(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
         coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification) =
-        authenticated(socket, key, certificate, coordinator, cancellation, verification, checkProtocol(coordinator)) { input, output ->
+        authenticated(socket, key, certificate, coordinator, cancellation, verification, arrayOf(checkProtocol(coordinator))) { input, output, _ ->
             exchange(input, output, checkRequest(coordinator))
         }
 
@@ -53,7 +53,7 @@ internal object TrustedConnection {
     fun <T> refresh(socket: Socket, key: X509KeyManager, certificate: X509Certificate, coordinator: PairingPeer,
         cancellation: PairingCancellation, verification: ConnectionVerification,
         setup: (InputStream, OutputStream) -> T): T =
-        authenticated(socket, key, certificate, coordinator, cancellation, verification, REFRESH_ALPN) { input, output ->
+        authenticated(socket, key, certificate, coordinator, cancellation, verification, arrayOf(REFRESH_ALPN)) { input, output, _ ->
             echo(input, output, request(coordinator.networkId))
             setup(input, output)
         }
@@ -61,18 +61,29 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun overview(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
         cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit): OverviewReply =
-        authenticated(socket, key, certificate, peer, cancellation, verification, DeviceOverview.ALPN) { input, output ->
+        overviewWithOffers(socket, key, certificate, peer, cancellation, verification, recheck).reply
+
+    data class OverviewExchange(val reply: OverviewReply, val offers: List<SavedConnection>, val recovery: Boolean)
+
+    @TargetApi(29)
+    fun overviewWithOffers(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
+        cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit): OverviewExchange =
+        authenticated(socket, key, certificate, peer, cancellation, verification, overviewProtocols()) { input, output, protocol ->
             recheck()
             output.write(DeviceOverview.request(peer.networkId))
             output.flush()
-            DeviceOverview.receive(input).also { recheck() }
+            val recovery = protocol == DeviceOverview.RECOVERY_ALPN
+            val (reply, offers) = if (recovery) DeviceOverview.receiveRecovery(input) else DeviceOverview.receive(input) to emptyList()
+            OverviewExchange(reply, offers, recovery).also { recheck() }
         }
+
+    private fun overviewProtocols() = arrayOf(DeviceOverview.RECOVERY_ALPN, DeviceOverview.ALPN)
 
     @TargetApi(29)
     private fun <T> authenticated(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
-        coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification, alpn: String,
-        operation: (InputStream, OutputStream) -> T): T {
-        if (coordinator.isRoleFree && alpn != PEER_ALPN && alpn != DeviceOverview.ALPN) throw ConnectionRejected()
+        coordinator: PairingPeer, cancellation: PairingCancellation, verification: ConnectionVerification, protocols: Array<String>,
+        operation: (InputStream, OutputStream, String) -> T): T {
+        if (coordinator.isRoleFree && protocols.any { it != PEER_ALPN && it !in overviewProtocols() }) throw ConnectionRejected()
         val pin = coordinator.fingerprint.unhex()
         val candidate = PairingCandidate(pin, verification::sawCertificate)
         val context = SSLContext.getInstance("TLS").apply { init(arrayOf(key), arrayOf(candidate), null) }
@@ -80,15 +91,16 @@ internal object TrustedConnection {
         try {
             tls.useClientMode = true
             tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
-            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = protocols }
             tls.startHandshake()
             val session = tls.session
             val leaf = session.peerCertificates.firstOrNull() ?: throw ConnectionRejected()
             val local = session.localCertificates?.firstOrNull() ?: throw ConnectionRejected()
-            if (tls.applicationProtocol != alpn || !candidate.matchesAuthenticatedLeaf(sha256(leaf.encoded)) ||
+            val protocol = tls.applicationProtocol
+            if (protocol !in protocols || !candidate.matchesAuthenticatedLeaf(sha256(leaf.encoded)) ||
                 !MessageDigest.isEqual(local.encoded, certificate.encoded)) throw ConnectionRejected()
             cancellation.check()
-            return operation(tls.inputStream, tls.outputStream).also { cancellation.check() }
+            return operation(tls.inputStream, tls.outputStream, protocol).also { cancellation.check() }
         } catch (_: SocketTimeoutException) {
             throw verification.interrupted()
         } catch (_: SocketException) {
@@ -144,7 +156,7 @@ internal object TrustedConnection {
             if (refresh != null && coordinator.isRoleFree) throw ConnectionRejected()
             val alpn = if (refresh == null) checkProtocol(coordinator) else REFRESH_ALPN
             val timeout = if (refresh == null) ROUTE_DEADLINE_MS else REFRESH_DEADLINE_MS
-            serve(socket, key, certificate, cancellation, alpn, timeout, { MessageDigest.isEqual(it, pin) }) { tls, _ ->
+            serve(socket, key, certificate, cancellation, arrayOf(alpn), timeout, { MessageDigest.isEqual(it, pin) }) { tls, _ ->
                 val frame = checkRequest(coordinator)
                 for (expected in frame) if (tls.inputStream.read() != (expected.toInt() and 0xff)) throw ConnectionRejected()
                 recheck {
@@ -159,12 +171,13 @@ internal object TrustedConnection {
 
     @TargetApi(29)
     fun serveOverview(socket: Socket, key: X509KeyManager, certificate: X509Certificate, cancellation: PairingCancellation,
-        peerForPin: (String) -> PairingPeer?, collect: () -> DeviceHardware?,
+        peerForPin: (String) -> PairingPeer?, collect: () -> DeviceHardware?, offers: () -> List<SavedConnection> = { emptyList() },
         recheck: (PairingPeer, () -> Unit) -> Unit) {
-        serve(socket, key, certificate, cancellation, DeviceOverview.ALPN, DeviceOverview.DEADLINE_MS,
+        serve(socket, key, certificate, cancellation, overviewProtocols(), DeviceOverview.DEADLINE_MS,
             { peerForPin(it.hex()) != null }) { tls, pin ->
             val peer = peerForPin(pin.hex()) ?: throw ConnectionRejected()
-            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect) { answer ->
+            val readOffers = offers.takeIf { tls.applicationProtocol == DeviceOverview.RECOVERY_ALPN }
+            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect, readOffers) { answer ->
                 recheck(peer) { cancellation.check(); answer() }
             }
         }
@@ -172,7 +185,7 @@ internal object TrustedConnection {
 
     @TargetApi(29)
     private fun serve(socket: Socket, key: X509KeyManager, certificate: X509Certificate, cancellation: PairingCancellation,
-        alpn: String, timeout: Long, acceptsPin: (ByteArray) -> Boolean, operation: (SSLSocket, ByteArray) -> Unit) {
+        protocols: Array<String>, timeout: Long, acceptsPin: (ByteArray) -> Boolean, operation: (SSLSocket, ByteArray) -> Unit) {
         cancellation.run(socket, timeout, { ConnectionUnavailable() }) {
             val context = SSLContext.getInstance("TLS").apply {
                 init(arrayOf(key), arrayOf(object : X509TrustManager {
@@ -193,12 +206,12 @@ internal object TrustedConnection {
                 tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
                 // The existing AndroidKeyStore identity can sign, not decrypt RSA key exchanges.
                 tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
-                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = protocols }
                 tls.startHandshake()
                 val leaf = tls.session.peerCertificates.firstOrNull() ?: throw ConnectionRejected()
                 val local = tls.session.localCertificates?.firstOrNull() ?: throw ConnectionRejected()
                 val pin = sha256(leaf.encoded)
-                if (tls.applicationProtocol != alpn || !acceptsPin(pin) ||
+                if (tls.applicationProtocol !in protocols || !acceptsPin(pin) ||
                     !MessageDigest.isEqual(local.encoded, certificate.encoded)) throw ConnectionRejected()
                 cancellation.check()
                 operation(tls, pin)
