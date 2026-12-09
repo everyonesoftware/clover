@@ -9,8 +9,9 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/;
+const COMMAND_TIMEOUT_MS = 120_000;
 function invoke(run, command, args, extra = {}) {
-  const result = run(command, args, { encoding: 'utf8', shell: false, timeout: 120_000, maxBuffer: 4 * 1024 * 1024, ...extra });
+  const result = run(command, args, { encoding: 'utf8', shell: false, timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, ...extra });
   if (result.error || result.status !== 0) throw new Error(`${command} failed: ${result.error?.message || result.stderr || result.status}`);
   return result.stdout;
 }
@@ -316,17 +317,28 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
       }
       return assets;
     };
-    const readback = (file, assets) => {
-      const asset = uniqueAsset(assets, file.name); checkAsset(asset, file);
+    const readback = (files, assets) => {
+      if (!files.length) return [];
+      const snapshots = files.map(file => {
+        const asset = uniqueAsset(assets, file.name); checkAsset(asset, file);
+        return [file.name, assetSnapshot(asset)];
+      });
+      const names = files.map(file => file.name);
       const download = mkdtempSync(resolve(workspace, 'readback-'));
       try {
-        invoke(run, 'gh', ['release', 'download', source.tag, '--repo', repository, '--pattern', file.name, '--dir', download]);
-        exactNames(readdirSync(download), [file.name]);
-        const actual = fileRecord(download, file.name);
-        if (actual.bytes !== file.bytes || actual.sha256 !== file.sha256) throw new Error(`Remote downloaded hash/size mismatch: ${file.name}`);
+        invoke(run, 'gh', ['release', 'download', source.tag, '--repo', repository, '--dir', download, ...names.flatMap(name => ['--pattern', name])], { timeout: COMMAND_TIMEOUT_MS * names.length });
+        exactNames(readdirSync(download), names);
+        for (const file of files) {
+          const actual = fileRecord(download, file.name);
+          if (actual.bytes !== file.bytes || actual.sha256 !== file.sha256) throw new Error(`Remote downloaded hash/size mismatch: ${file.name}`);
+        }
       } finally { rmSync(download, { recursive: true, force: true }); }
-      const current = uniqueAsset(preserve(), file.name);
-      if (current.id !== asset.id || assetSnapshot(current) !== assetSnapshot(asset)) throw new Error(`Remote asset changed during readback: ${file.name}`);
+      return snapshots;
+    };
+    const assertReadback = (snapshots, assets) => {
+      for (const [name, snapshot] of snapshots) {
+        if (assetSnapshot(uniqueAsset(assets, name)) !== snapshot) throw new Error(`Remote asset changed during readback: ${name}`);
+      }
     };
     // Each platform's last file is its verified-baseline marker. Never upload it
     // until all payloads/checksums have passed remote readback and preservation.
@@ -339,23 +351,28 @@ export function publish({ root = ROOT, repository, androidDirectory, windowsDire
           if (platform === 'android') checkAndroidAssets(assets, expected, { partial });
           return assets;
         };
-        for (const file of inventory.files) {
+        const initial = platformAssets();
+        const existing = inventory.files.filter(file => uniqueAsset(initial, file.name, { optional: true }));
+        const verified = readback(existing, initial);
+        const missing = inventory.files.filter(file => !existing.includes(file));
+        const marker = inventory.files.at(-1); // validateDirectory appends the manifest last.
+        const newPayloads = missing.filter(file => file !== marker);
+        const upload = file => {
           const assets = platformAssets();
-          if (uniqueAsset(assets, file.name, { optional: true })) readback(file, assets);
+          assertReadback(verified, assets);
+          if (uniqueAsset(assets, file.name, { optional: true })) throw new Error(`Asset appeared before upload: ${file.name}`);
+          clean();
+          const local = fileRecord(inventory.directory, file.name);
+          if (local.bytes !== file.bytes || local.sha256 !== file.sha256) throw new Error(`Snapshot file changed: ${file.name}`);
+          invoke(run, 'gh', ['release', 'upload', source.tag, resolve(inventory.directory, file.name), '--repo', repository]);
+        };
+        for (const file of newPayloads) upload(file);
+        if (newPayloads.length) verified.push(...readback(newPayloads, platformAssets()));
+        if (missing.includes(marker)) {
+          upload(marker);
+          verified.push(...readback([marker], platformAssets({ partial: false })));
         }
-        for (const file of inventory.files) {
-          let assets = platformAssets(), asset = uniqueAsset(assets, file.name, { optional: true });
-          if (!asset) {
-            clean();
-            const local = fileRecord(inventory.directory, file.name);
-            if (local.bytes !== file.bytes || local.sha256 !== file.sha256) throw new Error(`Snapshot file changed: ${file.name}`);
-            invoke(run, 'gh', ['release', 'upload', source.tag, resolve(inventory.directory, file.name), '--repo', repository]);
-            assets = platformAssets();
-          }
-          readback(file, assets);
-        }
-        for (const file of inventory.files) readback(file, platformAssets({ partial: false }));
-        if (platform === 'android') platformAssets({ partial: false });
+        assertReadback(verified, platformAssets({ partial: false }));
         published.push(platform);
       } catch (error) { errors.push(`${platform}: ${error.message}`); }
     }

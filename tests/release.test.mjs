@@ -168,7 +168,7 @@ test('GitHub inventory pagination is bounded, explicit and rejects API errors', 
 });
 
 // Stateful command-boundary simulator only: disposable bytes, never a GitHub publication.
-function fakeGitHub(source, { existing = false } = {}) {
+function fakeGitHub(source, { existing = false, downloadMsPerFile = 0 } = {}) {
   let release = existing ? { id: 31, tag_name: source.tag, target_commitish: source.sha, draft: false, prerelease: false, name: 'Original title', body: 'Original notes' } : null;
   let tag = existing ? source.sha : null, nextId = 100, latest = null;
   const assets = [], bytes = new Map(), writes = [], downloads = [];
@@ -201,10 +201,17 @@ function fakeGitHub(source, { existing = false } = {}) {
         assert.ok(!assets.some(a => a.name === name), 'never replace assets'); state.seed(name, readFileSync(path)); return ok('');
       }
       if (args[0] === 'release' && args[1] === 'download') {
-        const name = args[args.indexOf('--pattern') + 1], dir = args[args.indexOf('--dir') + 1];
-        downloads.push(name); const asset = assets.find(a => a.name === name); assert.ok(asset);
-        writeFileSync(join(dir, name), state.tamperName === name ? 'remote tampered' : bytes.get(asset.id)); asset.download_count++;
-        if (state.mutateMetadata) state.mutateMetadata(assets);
+        const names = args.flatMap((arg, i) => arg === '--pattern' ? [args[i + 1]] : []), dir = args[args.indexOf('--dir') + 1];
+        downloads.push({ names, uploaded: assets.map(a => a.name), timeout: options.timeout });
+        const elapsed = names.length * downloadMsPerFile;
+        if (elapsed > options.timeout) return { error: new Error(`simulated ETIMEDOUT: ${elapsed} ms exceeds ${options.timeout} ms`) };
+        for (const name of names) {
+          const asset = assets.find(a => a.name === name); assert.ok(asset);
+          const data = Buffer.from(bytes.get(asset.id));
+          if (state.tamperName === name) data[0] ^= 0xff; // Same size, unchanged remote digest metadata.
+          writeFileSync(join(dir, name), data); asset.download_count++;
+        }
+        if (state.mutateMetadata) state.mutateMetadata(assets, names);
         return ok('');
       }
       throw new Error(`Unhandled gh command ${args.join(' ')}`);
@@ -223,12 +230,35 @@ test('publisher creates one shared stable release, verifies bytes and is idempot
   const uploads = fake.writes.filter(w => w.upload).map(w => w.upload);
   assert.deepEqual(uploads.slice(0, 3), ['Clover-0.1.1.apk', 'Clover-android-SHA256SUMS', 'clover-android-release.json']);
   assert.equal(uploads.length, 11); assert.equal(uploads.at(-1), 'clover-windows-release.json');
+  const batches = [uploads.slice(0, 2), uploads.slice(2, 3), uploads.slice(3, -1), uploads.slice(-1)];
+  assert.deepEqual(fake.downloads.map(d => d.names), batches);
+  assert.ok(!fake.downloads[0].uploaded.includes('clover-android-release.json'));
+  assert.ok(!fake.downloads[2].uploaded.includes('clover-windows-release.json'));
   const created = fake.writes.find(w => w.create).create;
   assert.equal(created.make_latest, 'false'); assert.equal(created.draft, false); assert.equal(created.prerelease, false);
   assert.match(created.body, /unsigned/i); assert.match(created.body, /local|pairing|replication/i);
   const writeCount = fake.writes.length;
+  fake.downloads.length = 0;
   publish({ root, repository: 'owner/repo', androidDirectory, windowsDirectory, run: fake.run });
-  assert.equal(fake.writes.length, writeCount); assert.ok(fake.downloads.length >= 22);
+  assert.equal(fake.writes.length, writeCount);
+  assert.deepEqual(fake.downloads.map(d => d.names), [uploads.slice(0, 3), uploads.slice(3)]);
+});
+
+test('publisher budgets batched readback per allowlisted file', async t => {
+  const { deriveSource, createManifest, publish } = await import(moduleUrl);
+  const root = fixture(t); commit(root);
+  const fake = fakeGitHub(deriveSource(root), { downloadMsPerFile: 60_000 });
+  const windowsDirectory = payloadDirectory(t, root, 'windows');
+  const manifest = createManifest({ root, platform: 'windows', directory: windowsDirectory });
+  const marker = 'clover-windows-release.json';
+
+  assert.deepEqual(publish({ root, repository: 'owner/repo', windowsDirectory, run: fake.run }).published, ['windows']);
+  assert.deepEqual(fake.downloads.map(({ names, timeout }) => ({ names, timeout })), [
+    { names: manifest.files.map(file => file.name), timeout: 120_000 * manifest.files.length },
+    { names: [marker], timeout: 120_000 },
+  ]);
+  assert.ok(!fake.downloads[0].uploaded.includes(marker));
+  assert.deepEqual(fake.writes.filter(write => write.upload).at(-1), { upload: marker });
 });
 
 test('publisher repairs only missing assets and never overwrites conflicts', async t => {
@@ -259,6 +289,12 @@ test('publisher rejects readback tampering, existing metadata mutation, wrong-so
   const metadata = fakeGitHub(source, { existing: true }); metadata.seed('unrelated.txt', Buffer.from('preserve'));
   metadata.mutateMetadata = assets => { assets[0].label = 'changed'; };
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: metadata.run }), /preserv|metadata|changed/i);
+  const changed = fakeGitHub(source);
+  changed.mutateMetadata = (assets, names) => {
+    if (names.includes('Clover-0.1.1.apk')) assets.find(a => a.name === 'Clover-0.1.1.apk').id += 1000;
+  };
+  assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: changed.run }), /asset changed during readback/);
+  assert.ok(!changed.assets.some(a => a.name === 'clover-android-release.json'));
   for (const mutation of [{ draft: true }, { prerelease: true }, { target_commitish: 'a'.repeat(40) }]) {
     const wrong = fakeGitHub(source, { existing: true }); Object.assign(wrong.release, mutation);
     assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: wrong.run }), /source|draft|stable|release/i); assert.equal(wrong.writes.length, 0);
@@ -302,11 +338,16 @@ test('publisher lets successful Windows complete after Android upload failure wi
 
 test('publisher preflights every existing platform asset before any new upload', async t => {
   const { deriveSource, createManifest, publish } = await import(moduleUrl);
-  const root = fixture(t); commit(root); const fake = fakeGitHub(deriveSource(root), { existing: true });
+  const root = fixture(t); commit(root); const source = deriveSource(root), fake = fakeGitHub(source, { existing: true });
   const androidDirectory = payloadDirectory(t, root, 'android'); createManifest({ root, platform: 'android', directory: androidDirectory });
   fake.seed('Clover-android-SHA256SUMS', Buffer.from('conflicting checksum'));
   assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: fake.run }), /digest|size|hash/);
   assert.equal(fake.writes.length, 0);
+  const corrupted = fakeGitHub(source, { existing: true });
+  corrupted.seed('Clover-0.1.1.apk', readFileSync(join(androidDirectory, 'Clover-0.1.1.apk')));
+  corrupted.tamperName = 'Clover-0.1.1.apk';
+  assert.throws(() => publish({ root, repository: 'owner/repo', androidDirectory, run: corrupted.run }), /downloaded hash/);
+  assert.equal(corrupted.writes.length, 0);
 });
 
 test('publisher refuses local historical artifacts and cannot mix new Android output into old tags', async t => {
