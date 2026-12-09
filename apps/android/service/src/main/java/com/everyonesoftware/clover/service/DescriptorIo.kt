@@ -1,9 +1,9 @@
 package com.everyonesoftware.clover.service
 
-/** Service-only OS descriptor options; this is not a second repository engine. */
+/** Network socket ingress scoping and packet metadata on Android. */
 internal object DescriptorIo {
  init { System.loadLibrary("clover_descriptor_io") }
- @JvmStatic external fun makeNonblocking(fd: Int): Int
+
  @JvmStatic external fun bindIngressInterface(fd: Int, interfaceName: String): Int
  @JvmStatic external fun filterUdpIngressInterface(fd: Int, index: Int): Int
  @JvmStatic external fun enableRecoveryPacketInfo(fd: Int): Int

@@ -1,4 +1,4 @@
-using Clover.Browser;
+using Clover.Service;
 
 static class ControllerTests
 {
@@ -83,7 +83,7 @@ static class ControllerTests
         using (var controller = new WindowsUpdateController(loose, () => Task.CompletedTask))
         {
             await controller.CheckOnStartupAsync();
-            Require(controller.Status.Phase == WindowsUpdatePhase.NotInstalled && loose.Checks == 0, "Uninstalled Browser does not check the feed on startup");
+            Require(controller.Status.Phase == WindowsUpdatePhase.NotInstalled && loose.Checks == 0, "Uninstalled Clover does not check the feed on startup");
         }
         using var releaseLocator = new ManualResetEventSlim();
         var locating = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

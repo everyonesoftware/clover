@@ -2,63 +2,38 @@
 
 [Latest release](https://github.com/everyonesoftware/clover/releases/latest)
 
-### Moving from Storage to Clover
-
-Clover has new Windows installer and Android package IDs. Install Clover separately from Storage. It does not upgrade a Storage installation in place or automatically carry over its repository, settings, app grants, or device pairings. Keep the old installation until you have exported and verified the content you need; uninstalling the old Android Service removes its private data.
-
-A native Windows/Android storage platform in development. Applications address logical Items, immutable ItemVersions and Collections through a device service—not filesystem repositories or other devices.
+Clover connects devices through native Windows and Android apps.
 
 ## Current scope
 
-The initial local vertical slice contains:
+Windows and Android support **Add Device** over LAN, including a matching code both devices must approve. A short-lived QR invitation can offer LAN and Tailscale endpoints. Android scans with its camera; Windows opens a QR image file. Paired devices verify and save routes independently and can request a hardware overview where supported. See the [peer enrollment](contracts/peer-enrollment.md) and [route recovery](contracts/route-recovery.md) contracts.
 
-- Service-local C# and Kotlin repository engines with the same SQLite schema and conformance cases: stable device/Data Store identities, streamed SHA-256 ingestion, immutable versions, optimistic revisions and independent AccessPolicies.
-- Separate native Windows service, logical C# client and WinUI Browser.
-- Separate Android service and Compose Browser APKs with authenticated Binder IPC and a Kotlin client.
-- Local import, browsing, generated Attributes, version history, retrieval and reference-based Collections.
-- Shared tests of real repository behavior, plus platform tests for service transport, denied callers and process restart.
+Pairing is still between two devices. The planned three-device LAN mesh, shared membership roster, and internet relay are not implemented. See [application updates](contracts/application-updates.md) for each platform's updater.
 
-This is **not yet the distributed first release**. Windows and Android support coordinator-free **Add Device** discovery over LAN. When LAN discovery or connectivity is blocked, a short-lived **Add Device** QR can offer both LAN and Tailscale endpoints, and the scanner can try Tailscale if LAN is unreachable. Android scans with its camera; Windows opens a QR image file. After both devices confirm the pairing code, each automatically verifies and saves its own outbound LAN and eligible Tailscale routes. This does not backfill existing pairings or discover unpaired devices over Tailscale. Legacy QR and manual compatibility flows remain separate. See the [peer enrollment contract](contracts/peer-enrollment.md).
-
-Pairing establishes device trust only: cross-device metadata, replication, placement planning, pinning and saved Queries are not implemented. See [application updates](contracts/application-updates.md) for the update flow and its acceptance boundaries. Linux compilation is not Windows runtime verification, and Android emulator tests are not physical-phone acceptance.
-
-The Windows service denies unapproved clients by default. Installed first-party Browser consent and explicitly hash-pinned development enrollment are documented in the Windows README. Android product APKs use the development signing certificate in debug builds; published product APKs use the separate Clover release key. No test Items are seeded into production startup.
+The Browser and storage engines have been retired. Existing repository files are neither migrated nor deleted by this change, but this version does not open or export them. If you need to export existing content, use a compatible older build first. Do not clear app data or uninstall an Android Service to update it. The older Storage product and Clover have different Windows installer and Android package identities; installing Clover does not migrate Storage's state.
 
 ## Architecture and contracts
 
-- [Approved architecture](docs/architecture-proposal.md)
-- [Initial integration surface](contracts/first-slice.md)
+- [Current architecture and mesh direction](docs/architecture-proposal.md)
 - [Threat model and boundaries](docs/threat-model.md)
-- [Original first-release acceptance checklist](docs/acceptance.md)
-- [Integrated validation and current limits](docs/validation.md)
+- [Mesh acceptance checklist](docs/acceptance.md)
+- [Validation boundaries and historical evidence](docs/validation.md)
 - [CI, installers and release activation](docs/RELEASING.md)
 - [Installed toolchain evidence](docs/toolchains.md)
 
-Browser processes never access Data Store internals or choose physical placement. Only Services construct trusted actors or pass private paths to their repository engines.
-
 ## Build and validate
-
-Run the shared repository scenarios against the Windows engine from the repository root:
-
-```sh
-node scripts/test-repositories.mjs
-dotnet run --project apps/windows/Clover.Tests -c Release
-```
-
-The Android instrumentation suite below runs the same repository scenarios against Android's real SQLite implementation. No Rust toolchain is required; Gradle uses the Android NDK only for the Service's descriptor/interface shim.
 
 ### Android
 
 ```sh
 cd apps/android
-bash gradlew :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest \
-  :browser:testDebugUnitTest :browser:lintDebug :browser:assembleDebug :browser:assembleDebugAndroidTest \
-  :denied:assembleDebug :denied:assembleDebugAndroidTest --console=plain --max-workers=2
+bash build-update-fixtures.sh
+bash gradlew :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest --console=plain --max-workers=2
 # Only on a device/emulator explicitly owned for this task:
 bash validate-device.sh <owned-serial>
 ```
 
-Install `service/build/outputs/apk/debug/service-debug.apk` before `browser/build/outputs/apk/debug/browser-debug.apk`. Both must have the same signing identity. The `denied` APK and all androidTest APKs are test fixtures, not product deliverables.
+The debug product is `service/build/outputs/apk/debug/service-debug.apk`; the instrumentation APK is a fixture, not a deliverable.
 
 See [Android instructions](apps/android/README.md) and its [validation record](apps/android/VALIDATION.md).
 
@@ -68,11 +43,9 @@ On native Windows with .NET 10 and the Windows build tools/SDK:
 
 ```powershell
 ./apps/windows/build.ps1
-# Explicit development-only enrollment; read the documented security boundary first.
-./apps/windows/start-development.ps1 -EnrollDevelopmentBrowser
 ```
 
-See [Windows instructions](apps/windows/README.md). Native PRI generation, pickers/drop, title-bar behavior and installation are separate Windows gates.
+See [Windows instructions](apps/windows/README.md). Native PRI generation, tray and Devices behavior, and installation are separate Windows gates.
 
 ## Development conventions
 

@@ -7,7 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
-// One foreground Devices lifetime; this does not participate in pairing or Browser IPC.
+// One foreground Devices lifetime; this does not participate in pairing.
 internal sealed partial class WindowsDeviceOverview(PairingState state, Func<PairedDevice, PeerRoutes> listRoutes,
     Func<DeviceHardware?> readHardware, WindowsDeviceOverview.Network? fixtureNetwork = null,
     WindowsDeviceOverview.RoutePublication? publishRoute = null) : IDeviceOverviewSurface

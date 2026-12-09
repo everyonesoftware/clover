@@ -1,4 +1,4 @@
-// Shared by the two product APKs; denied remains a debug-only test fixture.
+// Clover Service release version and signing configuration.
 def committedCount = providers.gradleProperty('cloverCommitCount').orNull
 def releaseCount = null
 if (committedCount != null) {

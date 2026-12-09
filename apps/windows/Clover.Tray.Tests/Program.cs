@@ -3,7 +3,6 @@ using System.Collections.Concurrent;
 using System.Runtime.InteropServices;
 using System.Runtime.Versioning;
 using Microsoft.Win32;
-using Clover.Client;
 
 namespace Clover.Tray.Tests;
 
@@ -49,16 +48,29 @@ public static class TrayTestSuite
         Console.WriteLine("PASS StartupDuplicateEnable");
         if (OperatingSystem.IsWindows())
         {
+            StopOnlySignalsExactInstallation();
+            Console.WriteLine("PASS StopOnlySignalsExactInstallation (Windows named event)");
             StartupRegistrationRoundTrip();
             Console.WriteLine("PASS StartupRegistrationRoundTrip (Windows registry)");
         }
-        BrowserLaunchHasFixedSiblingTarget();
-        Console.WriteLine("PASS BrowserLaunchHasFixedSiblingTarget");
         await DisposalFailurePreventsReplacement();
         Console.WriteLine("PASS DisposalFailurePreventsReplacement");
         NativeStructuresMatchWindowsAbi();
         Console.WriteLine("PASS NativeStructuresMatchWindowsAbi");
     }
+    [SupportedOSPlatform("windows")]
+    private static void StopOnlySignalsExactInstallation()
+    {
+        string scratch = Path.Combine(Path.GetTempPath(), "Clover test " + Guid.NewGuid().ToString("N"));
+        string target = Path.Combine(scratch, "first", "Clover.Service.exe");
+        string other = Path.Combine(scratch, "second", "Clover.Service.exe");
+        using var targetEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ServiceLifetime.StopEventName(target));
+        using var otherEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ServiceLifetime.StopEventName(other));
+        ServiceLifetime.StopBundled(target.ToUpperInvariant());
+        Check(targetEvent.WaitOne(0), "the same Windows path is signaled independent of case");
+        Check(!otherEvent.WaitOne(0), "a separate installation remains untouched");
+    }
+
     private static void StartupTargetsInstalledServiceOnly()
     {
         string root = Path.Combine(Path.GetTempPath(), "Clover test " + Guid.NewGuid().ToString("N"));
@@ -70,8 +82,8 @@ public static class TrayTestSuite
             Check(!WindowsStartup.IsInstalledService(executable), "loose development service cannot register");
             File.WriteAllText(Path.Combine(root, "Update.exe"), "fixture");
             Check(WindowsStartup.IsInstalledService(executable), "installed current service is eligible");
-            Check(!WindowsStartup.IsInstalledService(Path.Combine(root, "current", "Clover.Browser.exe")), "Browser is not the startup target");
-            Check(WindowsStartup.Command(executable) == $"\"{executable}\"", "command quotes the installed service and passes no consent or Browser arguments");
+            Check(!WindowsStartup.IsInstalledService(Path.Combine(root, "current", "Other.exe")), "Only the exact Clover service is a startup target");
+            Check(WindowsStartup.Command(executable) == $"\"{executable}\"", "command quotes the installed service and passes no arguments");
         }
         finally { Directory.Delete(root, recursive: true); }
     }
@@ -233,14 +245,6 @@ public static class TrayTestSuite
         Check(controller.Error == "native disposal failed", "retain cleanup failure");
         await controller.QuitAsync();
     }
-    private static void BrowserLaunchHasFixedSiblingTarget()
-    {
-        string directory = Path.Combine(Path.GetTempPath(), "clover-tray-layout", "current", "Service");
-        Check(TrayPolicy.BrowserPath(directory) == Path.Combine(Path.GetDirectoryName(directory)!, "Clover.Browser.exe"), "launch fixed production sibling only");
-        bool denied = false;
-        try { TrayPolicy.BrowserPath(Path.Combine(directory, "elsewhere")); } catch (IOException) { denied = true; }
-        Check(denied, "non-Service layout rejected");
-    }
     private static void PopupFitsNegativeMonitorAndDpi()
     {
         var work = new TrayBounds(-1920, -120, 1920, 1080);
@@ -321,7 +325,7 @@ public static class TrayTestSuite
         Check(controller.Status == TrayStatus.Running, "fixture reached Running before clean exit");
         finish.SetResult();
         await failed.Task.WaitAsync(TimeSpan.FromSeconds(2));
-        Check(controller.Error == "Service listener exited unexpectedly.", "unsolicited clean return is a terminal listener error");
+        Check(controller.Error == "Service worker exited unexpectedly.", "unsolicited clean return is a terminal listener error");
         await controller.QuitAsync().WaitAsync(TimeSpan.FromSeconds(2));
     }
     private static async Task QuitCancelsStartupAndAwaitsDisposal()

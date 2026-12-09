@@ -1,10 +1,11 @@
-using Clover.Browser;
+using Clover.Service;
 
 static class BackendTests
 {
     public static async Task Run()
     {
         var backend = new WindowsUpdateBackend();
+        FeedTests.Require(!backend.IsInstalled, "The running harness is not the installed Clover Service");
         bool downloadRejected = false, installRejected = false;
         try { await backend.DownloadAsync(new Version(0, 1, 20), _ => { }, CancellationToken.None); }
         catch (InvalidOperationException) { downloadRejected = true; }

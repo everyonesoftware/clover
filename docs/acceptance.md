@@ -1,6 +1,17 @@
-# First-release acceptance checklist
+# Clover acceptance checklist
 
-These are the user's original success criteria. A check requires runtime evidence, not just source code or a successful compile. Keep this list separate from progress on the initial local vertical slice.
+## Three-device LAN mesh (planned)
+
+These checks require two Windows PCs and a physical Android phone, with Tailscale and other relay paths excluded from the test. A compile, loopback test or emulator result is not physical acceptance.
+
+- [ ] Explicitly join the first Windows PC to the test network managed by the second PC, without promoting any existing pairings.
+- [ ] Add the phone on the second PC with confirmation on both devices. The first PC discovers membership without a second approval and distinguishes an unverified path from a verified path.
+- [ ] Take the second PC offline before the first PC attempts to reach the phone. Verify a new mutually authenticated direct LAN connection in both directions and confirm no forwarding through the second PC.
+- [ ] Restart and verify saved membership. Reject older revisions and invalid signatures; never treat an endpoint hint as identity proof.
+
+## Historical storage acceptance (retired)
+
+These were the original success criteria for the retired storage work, and are not active build or release gates.
 
 - [ ] 1. Run the Windows Clover Service on Windows.
 - [ ] 2. Run the Android Clover Service on Android.

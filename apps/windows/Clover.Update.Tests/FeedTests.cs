@@ -1,7 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
-using Clover.Browser;
+using Clover.Service;
 using Velopack;
 using Velopack.Logging;
 using Velopack.Sources;

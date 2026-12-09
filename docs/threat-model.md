@@ -1,6 +1,15 @@
-# Clover security boundaries: initial local slice
+# Clover security boundaries
 
-This document specifies the intended threat model and review checklist. It is not evidence that all listed controls have been implemented or tested. See component validation records and `docs/acceptance.md` for actual coverage.
+## Current networking scope
+
+- [Pairing](../contracts/peer-enrollment.md) binds approval to the device identities and the current encrypted session. Discovery does not establish trust; both devices must approve.
+- [Saved route recovery](../contracts/route-recovery.md) requires scoped, mutually authenticated connections to the expected paired identity. Reject mismatches and stale routes rather than retrying on an unscoped connection.
+- No storage API, file access or replication is offered. Windows installation lifecycle controls are local. Keep native update verification separate from device trust.
+- The planned mesh roster is not implemented. Test unauthorized membership, replay, wrong network, wrong endpoint identity and local route retirement before using it for the physical acceptance gate.
+
+## Historical local-storage threat model
+
+The sections below record earlier storage design constraints, not currently exposed endpoints or implementation claims. See component validation records and `docs/acceptance.md` for current networking gates.
 
 ## Assets
 

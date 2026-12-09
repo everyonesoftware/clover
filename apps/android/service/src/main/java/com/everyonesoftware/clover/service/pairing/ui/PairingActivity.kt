@@ -43,6 +43,7 @@ import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import com.everyonesoftware.clover.service.R
+import com.everyonesoftware.clover.service.updates.ServiceUpdateView
 import com.everyonesoftware.clover.service.pairing.AndroidPairing
 import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
@@ -90,6 +91,7 @@ class PairingActivity : ComponentActivity() {
     private lateinit var backend: PairingBackend
     private lateinit var content: LinearLayout
     private var page = Page.DEVICES
+    private var updateView: ServiceUpdateView? = null
     private var generation = 0
     private var scanner: PairingQrScanner? = null
     private var nearbyAttempt: NearbyAttempt? = null
@@ -149,6 +151,7 @@ class PairingActivity : ComponentActivity() {
         // This exported launcher never consumes intent data, extras or restored secrets.
         devices(if (savedInstanceState?.getBoolean(UNCERTAIN) == true) R.string.pairing_uncertain else null,
             showLocal = savedInstanceState?.getBoolean(LOCAL_OPEN) == true)
+        if (savedInstanceState?.getBoolean("settingsOpen") == true) settings()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -158,11 +161,13 @@ class PairingActivity : ComponentActivity() {
             nearbyAttempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
             resumeNotice == R.string.pairing_uncertain || visibleNotice == R.string.pairing_uncertain)
         outState.putBoolean(LOCAL_OPEN, overview != null && selectedPeer == null)
+        outState.putBoolean("settingsOpen", page == Page.SETTINGS)
     }
 
     override fun onResume() {
         super.onResume()
         resumed = true
+        updateView?.refresh()
         resumeNotice?.let { notice ->
             resumeNotice = null
             devices(notice)
@@ -723,6 +728,7 @@ class PairingActivity : ComponentActivity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName
         version?.let { text(getString(R.string.pairing_current_version, it)) }
         deviceAction(R.string.pairing_refresh, R.drawable.ic_pairing_refresh) { devices() }
+        updateView = ServiceUpdateView(this).also { content.addView(it) }
         button(R.string.pairing_back) { devices(visibleNotice) }
     }
 
@@ -1054,6 +1060,7 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
+        updateView = null
         addDeviceView?.close()
         addDeviceView = null
         stopScanner()

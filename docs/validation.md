@@ -1,13 +1,10 @@
-# Integrated local-slice validation
+# Clover validation
 
-## Native repository engines
+For current gates, use the [Windows](../apps/windows/README.md) and [Android](../apps/android/README.md) instructions and the checks in `.github/workflows/ci.yml`. Report compilation, installed Windows lifecycle, Android emulator execution and physical device pairing separately. Shared [route recovery vectors](../contracts/route-recovery-vectors.json) remain applicable.
 
-Run `node scripts/test-repositories.mjs` for the C# engine and the Android
-`validate-device.sh` gate for the Kotlin engine. Both execute the cases in
-`contracts/repository-vectors.json` against real SQLite and private blob files.
-Add repository behavior regressions to that fixture file, not separate copies
-in each platform. The earlier entries below record the retired Rust engine and
-are not evidence for its replacements.
+## Historical local-storage evidence
+
+The entries below describe earlier revisions with storage and Browser components. Commands and artifacts in the historical record are not current gates, and their results do not carry forward to the networking-only app.
 
 ## Compact native Settings redesign — November 19, 2026
 

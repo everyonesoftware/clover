@@ -1,4 +1,4 @@
-using Clover.Browser;
+using Clover.Service;
 
 await Clover.Update.Tests.UpdateTestSuite.Run();
 if (args.Contains("--live", StringComparer.Ordinal))

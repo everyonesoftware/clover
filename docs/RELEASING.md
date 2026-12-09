@@ -4,9 +4,9 @@
 
 `.github/workflows/ci.yml` follows the current Music release pattern:
 
-1. **validate** tests orchestration, then selects platform builds against each platform's last verified publication. Repository conformance runs in both selected platform jobs.
-2. **android** runs unit/lint and real repository/Binder/Browser emulator checks with development APKs, then produces only the release-key-signed Clover Service APK on main. Browser remains in development and is not distributed in new releases.
-3. **windows** tests the C# repository and native client/service, publishes the complete WinUI/service payload, builds Velopack output and gates it on installed-app lifecycle verification.
+1. **validate** tests orchestration, then selects platform builds against each platform's last verified publication.
+2. **android** runs unit/lint and Device, pairing and scoped LAN emulator checks, then produces the release-key-signed Clover Service APK on main.
+3. **windows** tests pairing, tray and updates, publishes the complete WinUI Service payload, builds Velopack output and gates it on installed lifecycle and Devices rendering.
 4. **release** is the only job with write permission. It serializes publication, downloads only successful platform outputs, verifies their source/bytes, and attaches them to one normal `v0.1.N` Clover release. No separate Windows preview release is created.
 
 Pushes to main run automatically. Pull requests validate/build but never publish or receive release-signing secrets. Manual dispatch offers `auto`, `all`, `android`, or `windows`; the named platform/all choices force those builds.
@@ -67,9 +67,9 @@ New Windows installers include the application version in their filenames. Downl
 
 ## Installer and authorization boundaries
 
-A Velopack package is not permission to bypass Clover's per-application authorization. Windows first-party authorization must remain service-owned and explicitly consented, with connection-derived identity checks and a narrowly bound grant. The installer lifecycle gate verifies the real installed Browser and independent service rather than approving a process-only launch or granting every same-user caller.
+The installer lifecycle gate verifies the real installed Service and Devices surface, including uninstall while the Service is running. There is no Browser consent step or storage IPC. The exact installation's lifecycle control is not an application protocol.
 
-The initial Android debug APKs already delivered are signed with a development certificate. A production-key-signed build cannot silently update those installations. Export any needed content before manually transitioning; uninstalling/clearing Clover Service deletes its local repository. There is no automatic debug-to-release repository migration.
+Android debug APKs are signed with a development certificate. A production-key-signed build cannot silently update those installations. Do not clear app data to work around signing mismatches: doing so deletes pairing state and any historical local repository data. The retired storage engine does not migrate or export that data.
 
 A published update feed is not proof of in-app upgrade acceptance. Storage users install Clover separately because the Windows installer identity and Android package IDs changed; see the [README](../README.md) before removing Storage. For the Android single-APK cutover, download the new Clover APK directly: the previously shipped Browser updater expects the historical two-APK inventory. Install it over Clover Service without uninstalling or clearing its data. See the [update contract](../contracts/application-updates.md) and each platform README for native acceptance gates.
 

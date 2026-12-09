@@ -1,148 +1,67 @@
-# Clover for Android — local vertical slice
+# Clover for Android
 
-New Android releases distribute **Clover**, a single APK containing Clover Service.
-The Browser remains in the development and test workspace; it is not part of new
-public releases. Both apps use one Service-owned private repository:
+The Android build produces one native app, **Clover** (the Service application,
+`com.everyonesoftware.clover.service`). The launcher, production signing identity,
+protected pairing identity and direct-peer trust and routes are unchanged. Clover
+no longer builds or exposes a Browser, repository engine or storage Binder API.
+Updating Clover does not delete or migrate repository data already stored by an
+older version. A separately installed legacy Browser is not uninstalled by Clover.
 
-- `service` — `com.everyonesoftware.clover.service`; the native engine and service-private data live here, in a separate `:engine` process.
-- `browser` — `com.everyonesoftware.clover.browser`; Compose UI, document-picker import/export, no repository path or native engine.
-- `client` — shared AIDL (`IClover`) and explicit lifecycle-aware binding helper.
-- `denied` — **test fixture only**, not a product APK. A same-signer package with the signature permission but no application grant; its instrumentation must fail to read diagnostics.
+## Build and verify
 
-## Product icon inventory
+Use JDK 21, Android platform and build-tools 36, and NDK `29.0.14206865`.
+Gradle compiles the network JNI shim for `x86_64` and `arm64-v8a`. It provides
+socket ingress binding, UDP ingress filtering and packet metadata; it does not
+open files or a repository.
 
-- Browser retains its teal folder. The shipped Clover app uses the Windows
-  Service's three-leaf `Clover.svg` artwork in mint (`#B3E4B5`) on the Windows
-  tray background (`#222623`), including in the pairing screen.
-- Both application manifests use `@mipmap/ic_launcher` for `icon` and `roundIcon`.
-  API-26 adaptive resources use a full-bleed background and centered,
-  transparent 108-unit foreground. API-33 resources additionally reference a
-  single-color glyph for themed icons. The same
-  glyph geometry is preserved inside the central adaptive safe area. Browser has
-  its existing launcher activity. The Clover Service launcher opens only the
-  device pairing screen and uses the clover icon.
-- Browser's root top bar and shared Items/search/Queries empty-state illustration
-  use the untinted canonical folder. Detail/collection navigation retains Back.
-  Settings intentionally has no product header/About panel. Its updater uses text
-  for the two component names, not an embedded product icon. Functional navigation/action/file icons are not product
-  branding and remain unchanged.
-- Neither product currently posts notifications or defines a notification small
-  icon (`Notification.Builder`, `NotificationCompat`, `setSmallIcon`, and
-  `startForeground` have no product-source call sites). No notification channel,
-  foreground-service lifecycle, or permission is added for branding. Future small
-  icons must be transparent, single-color silhouettes, never the opaque full-color
-  application tile or adaptive launcher drawable.
-- The `denied` APK is a non-product authorization fixture; it remains unbranded.
-
-Regression checks: `node --test tests/android-icons.test.mjs`. The existing
-`tests/android-release.test.mjs` imports them so ordinary CI's explicit Android
-release-test command also runs the icon guards.
-
-## Build
-
-Prerequisites: JDK 21, Android platform/build tools 36, NDK `29.0.14206865`; Gradle wrapper 8.13, AGP 8.13.2, Kotlin 2.2.21, Java 17 bytecode. Local environment:
+From the repository root:
 
 ```sh
-source /opt/data/tools/android-env.sh
-cd /opt/data/code/clover
-cd apps/android
-bash gradlew :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest \
-  :browser:testDebugUnitTest :browser:lintDebug :browser:assembleDebug :browser:assembleDebugAndroidTest \
-  :denied:assembleDebug :denied:assembleDebugAndroidTest --console=plain --max-workers=2
+bash apps/android/gradlew -p apps/android :service:testDebugUnitTest :service:lintDebug \
+  :service:assembleDebug :service:assembleDebugAndroidTest --no-daemon --max-workers=2
+node --test tests/android-release.test.mjs tests/android-updates.test.mjs tests/android-update-finalization.test.mjs
 ```
 
-The Service repository runs in Kotlin on Android's SQLite. Gradle uses the pinned NDK to compile the Service's small descriptor/interface JNI shim for `x86_64` and `arm64-v8a`; no prebuilt repository library or Cargo is needed. `validate-device.sh` runs the shared repository fixtures against the actual Android engine.
+Before running device instrumentation, generate the test-only higher-version
+Service fixture. This builds debug version code 2, copies it into instrumentation
+assets, and restores the version-code-1 debug product. No production key is
+required, and nothing is installed until the explicit device command:
 
-Artifacts under this directory:
-
-```
-service/build/outputs/apk/debug/service-debug.apk
-browser/build/outputs/apk/debug/browser-debug.apk
-service/build/outputs/apk/androidTest/debug/service-debug-androidTest.apk
-browser/build/outputs/apk/androidTest/debug/browser-debug-androidTest.apk
-denied/build/outputs/apk/debug/denied-debug.apk
-denied/build/outputs/apk/androidTest/debug/denied-debug-androidTest.apk
+```sh
+bash apps/android/build-update-fixtures.sh
+bash apps/android/validate-device.sh <task-owned-serial>
 ```
 
-When testing Browser, install the debug Service first. The two apps must share their signing certificate for Binder access. Gradle's debug certificate is development-only. No production fixture data is seeded.
+With isolated Gradle outputs, set `CLOVER_ANDROID_BUILD_ROOT` to the directory
+containing the relocated `service` build directory and pass the same Gradle
+options to the fixture helper. Set `CLOVER_ANDROID_DEVICE_LOG_DIR` for isolated
+instrumentation logs. Use only an explicitly owned emulator or test device, with
+no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
+(the debug Service and its instrumentation APK), and requires exact individual
+passing statuses: installer **4**, updater restart **5**, pairing UI and socket
+fixtures **39**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
+later. It never approves an installation prompt. Native hardware and two-device
+pairing still require separate device tests.
 
-## Release builds
+## Release build
 
-The two product modules apply shared `release.gradle`. Pass the committed-history
-count derived by `node scripts/release.mjs version` as `-PcloverCommitCount=N`:
-`versionName=0.1.N`, `versionCode=N`, with `N` in `1..65534`. Local debug builds
-without the property retain `0.1.0` / code `1`; no Git history is needed for them.
-Release tasks require the explicit count and never fall back to the debug signing identity. Clover package IDs and signature
-permission remain unchanged.
-
-CI uses Clover's existing release signing identity. The workflow maps the
-`STORAGE_*` repository secrets to `CLOVER_*` build variables, decodes the keystore
-into a private runner-temporary file, and supplies its path as `CLOVER_KEYSTORE_PATH`.
-See [release signing configuration](../../docs/RELEASING.md#signing-configuration-and-remaining-activation).
-Do not put key material or passwords in Gradle properties, command-line arguments,
-repository files or logs. Missing/partial values and a missing keystore fail closed.
-A disposable validation key is not a production identity and must never be published.
-
-From the repository root, after setting up the JDK/SDK/NDK and the signing
-environment:
+Use the committed-history count from `node scripts/release.mjs version` and the
+exact source SHA. Release tasks fail closed without the established production
+signing configuration and never fall back to the debug signer. See
+[release signing configuration](../../docs/RELEASING.md#signing-configuration-and-remaining-activation).
+Keep credentials out of Gradle properties, command-line arguments, source files
+and logs.
 
 ```sh
 bash apps/android/gradlew -p apps/android :service:assembleRelease \
-  -PcloverCommitCount="$COMMIT_COUNT" -PcloverSourceCommit="$SOURCE_COMMIT" --no-daemon --console=plain --max-workers=2
+  -PcloverCommitCount="$COMMIT_COUNT" -PcloverSourceCommit="$SOURCE_COMMIT" --no-daemon --max-workers=2
 node scripts/package-android.mjs --version "$RELEASE_VERSION" --directory dist/android
 node scripts/release.mjs manifest --platform android --directory dist/android
 ```
 
-Packaging requires the SDK's real `apksigner` and `apkanalyzer`. It verifies a
-single non-debug signer, the exact `com.everyonesoftware.clover.service` ID and
-embedded version, and the descriptor shim for both ABIs without the retired
-native repository library. It stages only `Clover-0.1.N.apk` into a new or empty
-directory; the release manifest command adds `Clover-android-SHA256SUMS` and
-`clover-android-release.json`. No Browser release build or fixture APK is needed.
-The existing package ID and production key allow an in-place upgrade from a
-release-signed Clover Service without clearing its repository. The launcher says
-**Clover**; an older Clover Browser may still be installed separately.
-
-`node --test tests/android-release.test.mjs` runs SDK-independent mocked-boundary
-checks. With an installed SDK/JDK, set `CLOVER_ANDROID_GRADLE_TESTS=1` to also run
-actual Gradle fail-closed configuration checks. Real signed/debug APK builds and
-real signature verification are separately recorded in `VALIDATION.md`.
-
-## Device verification
-
-Use only an explicitly owned emulator; never adopt another task's device, start an emulator implicitly, or kill the shared adb server. Leave any VPN disconnected for the standard pairing instrumentation (it tests the production joiner's no-VPN rejection). The updater validation used its own `clover-updates-task29` AVD at `emulator-5586`; the earlier `emulator-5592` target in historical records is not implicitly available to other tasks.
-
-After a **normal native-containing build**, the emulator owner can run:
-
-```sh
-source /opt/data/tools/android-env.sh
-cd /opt/data/code/clover/apps/android
-bash validate-device.sh emulator-5592
-```
-
-On Windows, when the Gradle init script redirects module outputs to a task-owned directory, set `CLOVER_ANDROID_BUILD_ROOT` to that absolute directory and `CLOVER_ANDROID_DEVICE_LOG_DIR` to a scratch log directory. The full wrapper also requires the higher-version debug update fixtures in the Browser test APK.
-
-This script installs six APKs, tests actual cross-process Binder import/list/read/version retention, same-signer ungranted caller denial, cold process-death persistence (seed → force-stop service → verify), and the actual Compose Browser against the actual service and native engine. It rejects missing/wrong JUnit totals, negative test status codes, skipped tests and instrumentation crashes, rather than relying on adb's exit status.
-
-Expected passing counts: service Binder 8, denied caller 1, cold seed 1, cold verify 1, same-client cold binding restart 1, listing notice UI 2, Browser 2. `build/device-validation/` receives stdout logs plus real `items-grid.png` and `item-details.png` screenshots. Binding-death callbacks are injected only for deterministic lifecycle cases; the cold-binding test separately force-stops the actual service process, requires the old Binder to fail a ping, reconnects the same client, and checks stable identity/exact bytes. The Browser test creates one uniquely named fixture file through Binder; it never inserts directly into service clover. Fixture items remain on the task-owned emulator for inspection. A cold test must be explicitly selected with phase `seed` or `verify`; do not run the entire service test package without a phase.
-
-The task API-29 image reports night mode locked off: `cmd uimode night yes` still returns `no`. Existing screenshots from that image are light-theme evidence only, regardless of filenames. Dark-theme runtime evidence needs a device/image where the actual night configuration changes. Manually exercise document-picker import, current/historical export, export-and-open, grid/list toggle, collections and navigation; test APIs do not replace these platform-picker acceptance gates.
-
-## Security and limits
-
-- Android enforces a signature binding permission. Each Binder method additionally resolves the authenticated UID to its packages, verifies the signing certificate, and requires the exact first-party Browser package grant. The service's own UID is permitted for its internal instrumentation. Package name, caller JSON and a shared certificate alone are insufficient.
-- The service constructs `local-owner` and its explicit capability list. No caller can submit `actor`, `repository`, `sourcePath` or a raw native command. Query names and exact field sets are allowlisted, type-checked and reconstructed; reads use a dedicated descriptor method.
-- Import/new-version bytes cross IPC as file descriptors. At most two Binder threads stage imports concurrently; additional imports fail promptly rather than queue. Metadata/hash reads have a separate two-worker executor with a bounded 16-entry queue and 30-second waits. Staging has a 10-second idle deadline, a 60-second overall deadline and 1 GiB limit. Sources are nonblocking and polled in at most 250 ms increments; reliable producer cancellation is checked before publication. The service closes owned descriptors on every exit and on destruction, and removes staging files. A tiny service-only NDK shim sets `O_NONBLOCK` on API 26–29, which lack a public Java fcntl setter; Gradle compiles it for both supported ABIs without rebuilding Rust. Callers perform synchronous Binder calls on IO dispatchers, not the UI thread. No base64/large JSON content transport.
-- Read authorization and hash verification happen in the core before the service returns a read-only descriptor. No internal content path is returned in public JSON. Core error messages are replaced with safe platform messages.
-- Argument JSON is bounded at 16 KiB; response JSON at 512 KiB. This local slice has bounded listings, not a production paging API. The Browser exposes actual `hasMore` flags for items, collection contents, collections and versions instead of treating partial results as complete; name search applies only to loaded items. Durable upload jobs/progress and quota scheduling remain future work.
-- Browser exports by copying the service descriptor into the user's chosen destination. “Export and open” opens that destination, not a repository path or a browser-hosted content engine.
-- Backup and device-transfer extraction are disabled; Android application isolation remains the boundary. Browser uses network access for the public release updater. Service uses it for foreground device pairing, trusted-route operations and paired hardware over scoped LAN or eligible Tailscale paths. Service requests camera access only when scanning.
-
-## UI scope
-
-Items have real loading/empty/error states, name search, adaptive grid/list, file import, attributes, immutable history, new-version import, current/historical export and export-and-open. Collections can be created, browsed and populated with references to existing items. Diagnostics show actual service health/counts/stable IDs. Light/dark follow the system.
-
-Saved Queries and replication are not implemented. Settings checks the public GitHub release inventory for the Android publication, independently of Windows; see the update flow below. Collection removal/deletion, rename and access-policy mutation exist in the service allowlist but are not exposed in this initial UI. This is not full first-release acceptance.
+The public inventory contains `Clover-0.1.N.apk`, `Clover-android-SHA256SUMS`,
+and `clover-android-release.json`. The product uses the clover glyph as its
+standard, round and themed launcher icon and retains the same launcher component.
 
 ## Add a device
 
@@ -175,7 +94,7 @@ replies are rechecked against the original enrollment, live path and foreground
 lifetime before publication. A bounded TLS write that already started may finish
 before the foreground session retires.
 
-Pairing requires Android 10 or later. Open **Clover** (not Clover Browser) on Android and open Clover from the system tray on Windows.
+Pairing requires Android 10 or later. Open **Clover** on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. If neither device can receive requests over LAN, try a QR invitation on an available transport. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
 
@@ -209,132 +128,19 @@ For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installati
 
 ## Application updates
 
-The deferred Browser's updater still requires both APKs. It cannot install a
-new Service-only publication; download the new `Clover-0.1.N.apk` manually and
-install it over the existing release-signed Service. The flow below describes
-historical two-APK releases and retained Browser tests, not the current distribution.
+In Clover **Settings**, check for a newer Android version, download the update,
+allow Clover as an installation source if Android requires it, choose **Install
+Clover update**, then **Continue installation** to open Android’s confirmation.
+Clover never grants source permission or confirms an installation on your
+behalf. The updater verifies the exact single-APK release inventory, file length,
+SHA-256, package, Android version metadata and current signing identity before
+handing a single standalone session to Android. Android verifies and installs
+only after its own consent and policy checks. Cancellation and restart retain
+ownership of any installer session until Android confirms cleanup.
 
-Settings shows the real installed Browser version in the compact **Current Version**
-heading. PackageManager's Browser and Service identities are independently checked
-for update eligibility; the retired Package versions section is not displayed.
-The Settings-only application header/refresh action, Updates heading, About Clover
-and Appearance sections are omitted; the five-tab navigation is retained.
-
-**What’s new** loads the complete installed-to-offered source range on demand,
-grouped into Improvements and Fixes with original subjects/hashes in Commit details.
-Complete per-commit file metadata determines platform relevance; mixed/shared changes
-are retained. Missing source identity, truncated history and network errors remain
-unavailable/retry states without blocking a valid download. `cloverSourceCommit`
-embeds source identity only for matching clean committed release inputs; debug builds
-deliberately retain unknown source identity. CI supplies the same SHA as the release
-manifest. This is not a release-description or version-tag-based changelog.
-
-User flow: **Check now → Download update** (combined byte progress) → allow
-installs from Clover in Android Settings if necessary → **Install Service update**
-→ **Continue installation…** → Android's Service confirmation → return to Settings
-→ **Install Browser update** → **Continue installation…** → Android's Browser confirmation. No permission or install
-prompt is automatically approved. Check/download/install actions are serialized;
-cancellation and retries keep both installed packages and Service data intact.
-
-The credential-free client enumerates at most 20 pages of 100 public GitHub releases,
-ignores drafts/prereleases and releases without `clover-android-release.json`, and
-validates the highest numeric Android publication's complete three-file inventory.
-A corrupt present marker, failed request or incomplete pagination is an error, never
-an “up to date” result. Both versioned APKs are required. HTTPS origins/redirects,
-metadata sizes, download sizes/deadlines, SHA-256, exact package IDs/versions and
-current signing certificates are checked before OS-owned sessions are prepared.
-Installed versions may not be lowered. The installed Service/Browser signer must
-match, and each APK must match its installed product; signing-key rotation is not
-silently accepted. Android is the final cryptographic/install-policy authority.
-
-All supported Android versions (API 26+) use one public, user-confirmed package
-session at a time: **Service first, then Browser**. Browser is not eligible until
-PackageManager observes Service at the selected version with the verified installed
-signing identity. Returning from Service installation refreshes both real versions
-and exposes a separate Browser action; it never automatically installs Browser.
-Expect two OS confirmations when both products need updating. Equal-version
-components are verified but not reinstalled. Download metadata and OS session IDs
-are private durable state; Activity recreation does not cancel process-owned work.
-After process death, incomplete files are not trusted: retry downloads both from
-the start, and cached complete pairs are revalidated before use. Pending Android
-confirmation and installer results survive controller recreation. No automatic
-startup install, repository read, uninstall, data clear, credential or service grant
-change is part of updating.
-
-Older published builds with placeholder Settings need **one manual in-place upgrade**
-to an updater-enabled release, using both APKs signed with their existing identity.
-Debug APKs cannot update to a differently signed release; never uninstall Service
-or clear its data as a workaround. This implementation is not itself publication.
-
-### Updater instrumentation fixtures
-
-Before running `validate-device.sh`, generate the explicit **test-only debug APKs**:
-
-```sh
-source /opt/data/tools/storage-env.sh
-bash apps/android/build-update-fixtures.sh
-bash apps/android/validate-device.sh <task-owned-serial>
-```
-
-The helper builds code-2 debug Service/Browser APKs into ignored
-`browser/build/update-fixtures/updates/`, embeds those files only in the instrumentation
-APK, then restores normal code-1 product outputs. It never builds/releases with a
-production key, installs packages, or approves OS prompts. Do not run Gradle clean
-between fixture generation and instrumentation packaging. New exact expected counts:
-updater installer **4**, updater Settings **4**, updater restart/real commit **5**,
-Browser-UID continuity seed **1** and cold verify **1**, plus the existing **16** tests
-(**31** total). The phased continuity test imports and reads a test-only 65,539-byte
-fixture through real Binder, persisting the actual store/device/version IDs for
-verification after each separately OS-approved installation.
-The Settings permission test opens the real per-source Android Settings page and
-returns without granting it; real install acceptance remains a separately user-confirmed
-device gate. See `VALIDATION.md` for the observed pre-existing Service-test flake,
-the final full passing gate, and separate updater/runtime results.
-
-Official API references checked for this implementation: Android
-`PackageInstaller.SessionParams` (standalone, API 26+),
-`SessionParams.setRequireUserAction` (API 31), `Session.commit`,
-`STATUS_PENDING_USER_ACTION`, `PackageManager.canRequestPackageInstalls`, and
-`Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES`. The API-29 archive parser also needs
-`GET_SIGNATURES` alongside `GET_SIGNING_CERTIFICATES` to collect certificates;
-verification still compares current `apkContentsSigners`, not signing history.
-
-### Sequential native acceptance
-
-The final source was rebuilt into code-2 debug fixtures, then into normal code-1
-products. `build/update-validation/sequential/final2-full-build.log` records the
-full product/JVM/lint build; `final2-device-gate.log` passed all 31 exact-count tests
-on the task-owned API-29 emulator. Browser JVM: 23 tests; Service JVM: 5 tests,
-with no failures/errors/skips. Node updater guards: 8 passing. Red evidence includes
-`policy-red.log`, `identities-red.log`, `equal-version-red.log` and source/count
-regressions; the original real atomic OS-commit failure is retained separately in
-`../review-final-atomic-commit-red.log` relative to this evidence directory.
-
-`build/update-validation/sequential/os-final/` retains inspected screenshots, real
-OS journals/package dumps, installed-APK hashes, post-upgrade cold/Binder logs and
-`verified-result.json`. Actual Settings and OS UI upgraded **Service 1→2**, then
-**Browser 1→2**, with a real Service decline/retry and Browser process death while
-Service consent was pending. After each successful step, Service cold verification
-and Browser-UID reads returned the original exact 65,539 bytes with unchanged real
-store/device IDs. Pulled installed APK hashes exactly match the final code-2 fixtures.
-No install/download action is offered once both installed products match.
-
-This is a **debug-fixture emulator acceptance**, not publication or public-download
-acceptance: fixture bytes and synthetic release metadata were staged in Browser's
-private directory using `run-as`; production archive/hash/signer validation and the
-actual Settings controller/session path were then used. Source permission and OS
-install consent were explicitly clicked in the real UI for these same-debug-signer
-fixtures. Automated pending-consent tests temporarily set the owned source app-op
-only to exercise real commit/recovery; they never approve installation and are not
-upgrade proof. A pre-publication failed atomic attempt's journal was preserved in
-`legacy-atomic-journal.xml` and renamed on this test AVD to isolate the sequential
-tests; its stranded OS children were not silently swept. No Service data was cleared.
-An intermediate successful run was restored to code-1 via debug-only `adb install
--r -d` solely as test setup for the final-source rerun; the final recorded upgrades
-were performed through the actual OS UI, not adb replacement.
-
-API-26, API-31+ and physical-phone runtime acceptance remain separate unverified
-gates. The policy JVM tests cover API 26/28/29/31/36, not native execution on those
-other OS versions. No production key, publication, repository migration, frozen
-Binder protocol change, uninstall or automatic Browser installation was involved.
-See `VALIDATION.md` for the parent-owned validation summary and remaining gates.
+**What’s new** loads changes between the installed and offered source commits.
+Historical split release inventories can locate an installed source for notes;
+only a current single-APK publication can be offered for installation. Older
+versions that lack this updater can be updated by installing the production-signed
+Clover APK over the existing Service. Do not uninstall or clear app data to
+upgrade. Debug signing is separate from the production signing identity.

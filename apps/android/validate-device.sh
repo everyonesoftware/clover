@@ -6,12 +6,11 @@ serial=${1:?Usage: bash validate-device.sh <task-owned-serial>}
 out="${CLOVER_ANDROID_DEVICE_LOG_DIR:-build/device-validation}"
 mkdir -p "$out"
 adb -s "$serial" get-state
-for module in service browser denied; do
- apk_root="$module/build/outputs/apk"
- if [[ -n ${CLOVER_ANDROID_BUILD_ROOT:-} ]]; then apk_root="$CLOVER_ANDROID_BUILD_ROOT/$module/outputs/apk"; fi
- adb -s "$serial" install -r "$apk_root/debug/$module-debug.apk"
- adb -s "$serial" install -r "$apk_root/androidTest/debug/$module-debug-androidTest.apk"
-done
+package=com.everyonesoftware.clover.service
+apk_root=service/build/outputs/apk
+if [[ -n ${CLOVER_ANDROID_BUILD_ROOT:-} ]]; then apk_root="$CLOVER_ANDROID_BUILD_ROOT/service/outputs/apk"; fi
+adb -s "$serial" install -r "$apk_root/debug/service-debug.apk"
+adb -s "$serial" install -r "$apk_root/androidTest/debug/service-debug-androidTest.apk"
 run_test() {
  local label=$1 package=$2 class=$3 expected=$4
  shift 4
@@ -30,23 +29,20 @@ if (!match || Number(match[1]) !== expected || passed.length !== expected || new
 }
 JS
 }
-run_test updates-installer com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateInstallerTest 4
-run_test updates-settings com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateSettingsTest 4
-run_test updates-panel com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdatePanelTest 8
+run_test updates-installer "$package" "$package.updates.UpdateInstallerTest" 4
 # API 35 can kill the UID when REQUEST_INSTALL_PACKAGES is revoked. Keep that
 # transition outside instrumentation, including failure cleanup. Never approve installs.
-run_restart_tests() (
- local package=com.everyonesoftware.clover.browser before mode
+run_update_consent_tests() (
+ local before mode
  before=$(adb -s "$serial" shell appops get "$package" REQUEST_INSTALL_PACKAGES)
  mode=$(printf '%s\n' "$before" | node -e 'let s="";process.stdin.on("data",c=>s+=c).on("end",()=>console.log(s.match(/REQUEST_INSTALL_PACKAGES: ([a-z]+)/)?.[1] ?? "default"))')
  trap 'adb -s "$serial" shell appops set "$package" REQUEST_INSTALL_PACKAGES "$mode"' EXIT
  adb -s "$serial" shell appops set "$package" REQUEST_INSTALL_PACKAGES allow
- run_test updates-restart "$package" com.everyonesoftware.clover.browser.updates.UpdateRestartTest 5
+ run_test updates-settings "$package" "$package.updates.UpdateSettingsTest" 1
+ run_test updates-restart "$package" "$package.updates.UpdateRestartTest" 5
 )
-run_restart_tests
-run_test repository-conformance com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryConformanceTest 1
-run_test repository-engine com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryEngineTest 6
-run_test service-binder com.everyonesoftware.clover.service com.everyonesoftware.clover.service.CloverBinderTest 8
+run_update_consent_tests
+
 adb -s "$serial" shell pm revoke com.everyonesoftware.clover.service android.permission.CAMERA
 # The fresh API 29 CI emulator has no prior permission decision and does not
 # implement clear-permission-flags. On supported systems, reset reused test data.
@@ -70,17 +66,4 @@ fi
 if [[ "$sdk" -ge 34 ]]; then
   run_test service-scoped-mdns com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.ScopedLanMdnsDeviceTest 1
 fi
-run_test denied-caller com.everyonesoftware.clover.denied com.everyonesoftware.clover.denied.DeniedCallerTest 1
-adb -s "$serial" shell am force-stop com.everyonesoftware.clover.browser
-run_test cold-seed com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase seed
-adb -s "$serial" shell am force-stop com.everyonesoftware.clover.service
-run_test cold-verify com.everyonesoftware.clover.service com.everyonesoftware.clover.service.ColdRestartTest 1 -e phase verify
-run_test cold-binding com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.ColdBindingRestartTest 1
-run_test updates-continuity-seed com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateContinuityTest 1 -e phase seed
-adb -s "$serial" shell am force-stop com.everyonesoftware.clover.service
-run_test updates-continuity-verify com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.updates.UpdateContinuityTest 1 -e phase verify
-run_test listing-notice com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.ListingNoticeTest 2
-run_test browser-binder com.everyonesoftware.clover.browser com.everyonesoftware.clover.browser.BrowserBinderTest 2
-adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.clover.browser/files/items-grid.png "$out/items-grid.png"
-adb -s "$serial" pull /sdcard/Android/data/com.everyonesoftware.clover.browser/files/item-details.png "$out/item-details.png"
-printf 'Device validation passed; logs and screenshots: %s\n' "$out"
+printf 'Device validation passed; instrumentation logs: %s\n' "$out"

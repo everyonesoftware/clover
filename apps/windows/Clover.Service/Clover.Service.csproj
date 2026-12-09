@@ -20,19 +20,13 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
-    <PackageReference Include="Microsoft.Data.Sqlite" Version="[10.0.15]" />
-    <EmbeddedResource Include="../../../contracts/repository-schema.sql" LogicalName="Clover.Service.RepositorySchema.sql" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="Velopack" Version="1.2.161" />
     <PackageReference Include="EveryoneSoftware.WindowsCommon" Version="[0.1.15]" />
-    <!-- Share updater code, not the Browser executable or UI. -->
-    <Compile Include="../Clover.Browser/WindowsUpdateBackend.cs;../Clover.Browser/WindowsUpdateController.cs;../Clover.Browser/WindowsChangelog.cs" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
-    <ProjectReference Include="../Clover.Client/Clover.Client.csproj" />
     <EmbeddedResource Include="TrayPopup.xaml" LogicalName="Clover.Service.TrayPopup.xaml" />
     <EmbeddedResource Include="ServiceTheme.xaml" LogicalName="Clover.Service.ServiceTheme.xaml" />
     <EmbeddedResource Include="Pairing/Devices.xaml" LogicalName="Clover.Service.Pairing.Devices.xaml" />
-    <Content Remove="Assets/LegacyEngine.ico" />
     <Content Remove="Assets/Clover.ico;Assets/Clover.png;Assets/Clover.svg" />
     <None Remove="Assets/Clover.ico;Assets/Clover.png" />
     <Content Include="Assets/Clover.ico" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />

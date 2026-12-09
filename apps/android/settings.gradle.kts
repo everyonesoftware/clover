@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "Clover"
-include(":client", ":service", ":browser", ":denied")
+include(":service")

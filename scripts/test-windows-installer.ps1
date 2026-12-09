@@ -17,7 +17,7 @@ $startupKey = 'Software\Microsoft\Windows\CurrentVersion\Run'
 $startupValue = 'Everyonesoftware.Clover.Service'
 $startupCommand = '"' + [IO.Path]::GetFullPath($serviceExe) + '"'
 $mutated = $false
-$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; startupFailureRelaunchVerified=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
+$summary = [ordered]@{ status='failed'; installRoot=$installRoot; installVerified=$false; startupFailureRelaunchVerified=$false; lifecycleVerified=$false; legacyDataRetained=$false; trayVerified=$false; devicesVerified=$false; uninstallStartedWithRunningService=$false; startupRegistrationRemoved=$false; uninstallVerified=$false; cleanupErrors=@(); failure=$null }
 function Write-Evidence($Value, [string]$Name) { ConvertTo-Json -InputObject $Value -Depth 8 | Set-Content -LiteralPath (Join-Path $evidence $Name) -Encoding utf8 }
 function Get-StartupRegistration {
     $key=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($startupKey)
@@ -78,7 +78,7 @@ function Wait-TrayMenu($Service, [DateTime]$Deadline) {
                 throw 'A retired tray row is still visible'
             }
             $handle=[IntPtr]::new($candidate.Current.NativeWindowHandle)
-            $native=[CloverSmoke.Native]::ReadConsentWindow($handle)
+            $native=[CloverSmoke.Native]::ReadWindow($handle)
             if (-not $native.Visible -or $native.ProcessId -ne $Service.Id) { continue }
             return [pscustomobject]@{ window=$candidate; open=$open[0]; quit=$quit[0]; handle=$handle }
         }
@@ -87,7 +87,7 @@ function Wait-TrayMenu($Service, [DateTime]$Deadline) {
     throw 'No realized running Clover tray menu'
 }
 function Send-TrayCallback([IntPtr]$Receiver, [int]$ServiceProcessId, [IntPtr]$Anchor, [int]$Code) {
-    $owner=[CloverSmoke.Native]::ReadConsentWindow($Receiver)
+    $owner=[CloverSmoke.Native]::ReadWindow($Receiver)
     if (-not $owner.Exists -or $owner.ProcessId -ne $ServiceProcessId -or $owner.ClassName -cne 'Clover.Service.TrayHost') { throw 'Lost the installed Clover tray callback target' }
     if (-not [CloverSmoke.Native]::PostMessage($Receiver,0x8001,$Anchor,[IntPtr]::new($Code))) { throw 'Clover tray callback did not post' }
 }
@@ -95,106 +95,13 @@ function Wait-TrayDismissal($Service, [IntPtr]$Handle) {
     $deadline=[DateTime]::UtcNow.AddSeconds(6)
     do {
         $Service.Refresh(); if ($Service.HasExited) { throw 'Clover exited instead of dismissing its popup' }
-        $native=[CloverSmoke.Native]::ReadConsentWindow($Handle)
+        $native=[CloverSmoke.Native]::ReadWindow($Handle)
         if (-not $native.Exists -or $native.ProcessId -ne $Service.Id) { throw 'Clover destroyed or replaced the popup instead of hiding it' }
         $visible=@(Get-Elements $Service.Id 'Clover' | Where-Object { $_.Current.NativeWindowHandle -eq $Handle.ToInt64() -and -not $_.Current.IsOffscreen })
         if (-not $native.Visible -and $visible.Count -eq 0) { return }
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
     throw 'Second callback did not dismiss the realized Clover tray menu'
-}
-function Get-ConsentBrowserText($Dialog) {
-    $Dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.Condition]::TrueCondition) | ForEach-Object { $_.Current.Name }
-}
-function Get-ConsentWindowFacts($Window) {
-    [CloverSmoke.Native]::ReadConsentWindow([IntPtr]::new($Window.Current.NativeWindowHandle))
-}
-function Get-ConsentElementEvidence($Element) {
-    $current=$Element.Current
-    [ordered]@{
-        processId=$current.ProcessId; automationId=$current.AutomationId; name=$current.Name
-        controlType=$current.ControlType.ProgrammaticName; enabled=$current.IsEnabled
-        nativeWindowHandle=$current.NativeWindowHandle; native=(Get-ConsentWindowFacts $Element)
-    }
-}
-function Assert-OwnedConsentTarget($Dialog, $Yes, $No, [int]$ServiceProcessId) {
-    $owned=@(Get-OwnedProcesses | Where-Object { $_.ProcessId -eq $ServiceProcessId -and $_.ExecutablePath -ieq $serviceExe })
-    if ($owned.Count -ne 1) { throw 'Consent service PID/path no longer belongs to this installation' }
-    $title='Clover Service — Browser approval'
-    if ($Dialog.Current.ProcessId -ne $ServiceProcessId -or $Dialog.Current.Name -cne $title) { throw 'Unexpected consent dialog owner/title' }
-    if (-not @(Get-ConsentBrowserText $Dialog | Where-Object { $_.Contains($appExe) }).Count) { throw 'Service consent is not for this exact installed Browser' }
-    $dialogWindow=Get-ConsentWindowFacts $Dialog
-    if (-not $Dialog.Current.NativeWindowHandle -or -not $dialogWindow.Exists -or $dialogWindow.Handle -ne $Dialog.Current.NativeWindowHandle -or $dialogWindow.ProcessId -ne $ServiceProcessId -or $dialogWindow.ClassName -cne '#32770' -or $dialogWindow.Title -cne $title -or -not $dialogWindow.Enabled -or -not $dialogWindow.Visible) { throw 'Invalid native service consent dialog' }
-    foreach ($entry in @(@{button=$Yes;id=6},@{button=$No;id=7})) {
-        $button=$entry.button; $id=$entry.id
-        # The hosted runner exposes these native MessageBox Buttons as UIA Panes.
-        # Accept that proxy representation only with every native Button check below.
-        if (-not $button -or $button.Current.ProcessId -ne $ServiceProcessId -or $button.Current.AutomationId -cne [string]$id -or $button.Current.ControlType.ProgrammaticName -cnotin @('ControlType.Button','ControlType.Pane') -or -not $button.Current.IsEnabled -or -not $button.Current.NativeWindowHandle) { throw 'Invalid service-owned Yes/No UIA button' }
-        $native=Get-ConsentWindowFacts $button
-        if (-not $native.Exists -or $native.Handle -ne $button.Current.NativeWindowHandle -or $native.ProcessId -ne $ServiceProcessId -or $native.Parent -ne $dialogWindow.Handle -or $native.ClassName -cne 'Button' -or $native.ControlId -ne $id -or -not $native.Enabled -or -not $native.Visible) { throw 'Invalid native service-owned Yes/No button' }
-    }
-}
-function Get-LegacyConsentPattern($Button) {
-    # LegacyIAccessible is a native UIA pattern, not a managed InvokePattern.
-    [CloverSmoke.LegacyAction]::FromHandle([IntPtr]::new($Button.Current.NativeWindowHandle))
-}
-function Invoke-NativeConsentButton($Dialog, $Yes, $No, [int]$ServiceProcessId) {
-    Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-    $dialogHandle=[IntPtr]::new($Dialog.Current.NativeWindowHandle)
-    $buttonHandle=[IntPtr]::new($Yes.Current.NativeWindowHandle)
-    if (-not [CloverSmoke.Native]::Responsive($dialogHandle)) { throw 'Consent dialog is hung' }
-    # BM_CLICK requires an active dialog. Foregrounding is not an activation retry.
-    # https://learn.microsoft.com/windows/win32/controls/bm-click
-    $null=[CloverSmoke.Native]::SetForegroundWindow($dialogHandle)
-    if ([CloverSmoke.Native]::GetForegroundWindow() -ne $dialogHandle) { throw 'Cannot foreground the owned consent dialog' }
-    Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-    [CloverSmoke.Native]::ClickConsentButton($dialogHandle,$buttonHandle)
-}
-function Invoke-OwnedConsentButton($Dialog, $Yes, $No, [int]$ServiceProcessId) {
-    Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-    $pattern=$null
-    # https://learn.microsoft.com/dotnet/api/system.windows.automation.automationelement.trygetcurrentpattern
-    if ($Yes.TryGetCurrentPattern([Windows.Automation.InvokePattern]::Pattern,[ref]$pattern)) {
-        Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-        $pattern.Invoke()
-        return 'InvokePattern'
-    }
-    # Only unsupported capability falls back. Stale elements, provider failures
-    # and action errors propagate: never risk a second activation after a failure.
-    $legacy=Get-LegacyConsentPattern $Yes
-    if ($null -eq $legacy) {
-        # A real native Button can have neither UIA action on the hosted runner.
-        # Only capability absence reaches this route; provider/action errors do not.
-        Invoke-NativeConsentButton $Dialog $Yes $No $ServiceProcessId
-        return 'NativeButtonClick'
-    }
-    try {
-        Assert-OwnedConsentTarget $Dialog $Yes $No $ServiceProcessId
-        $legacy.DoDefaultAction()
-        return 'LegacyIAccessible'
-    } finally { $legacy.Dispose() }
-}
-function Approve-OwnedService {
-    foreach ($owned in @(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -ieq $serviceExe })) {
-        foreach ($dialog in @(Get-Elements ([int]$owned.ProcessId) 'Clover Service — Browser approval')) {
-            $yesControls=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'6')))
-            $noControls=@($dialog.FindAll([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::AutomationIdProperty,'7')))
-            if ($yesControls.Count -ne 1 -or $noControls.Count -ne 1) { throw 'Expected unique service-owned Yes/No consent controls' }
-            $yes=$yesControls[0]; $no=$noControls[0]
-            Write-Evidence @{ servicePid=$owned.ProcessId; servicePath=$owned.ExecutablePath; browser=$appExe; dialog=(Get-ConsentElementEvidence $dialog); yes=(Get-ConsentElementEvidence $yes); no=(Get-ConsentElementEvidence $no) } 'consent-targets.json'
-            Assert-OwnedConsentTarget $dialog $yes $no ([int]$owned.ProcessId)
-            Write-Evidence @{ servicePid=$owned.ProcessId; servicePath=$owned.ExecutablePath; browser=$appExe; dialog=$dialog.Current.Name } 'consent.json'
-            $dialogHandle=$dialog.Current.NativeWindowHandle
-            $action=Invoke-OwnedConsentButton $dialog $yes $no ([int]$owned.ProcessId)
-            Write-Evidence @{ action=$action; servicePid=$owned.ProcessId; dialogHwnd=$dialogHandle } 'consent-action.json'
-            $consentDeadline=[DateTime]::UtcNow.AddSeconds(5)
-            while (@(Get-Elements ([int]$owned.ProcessId) 'Clover Service — Browser approval').Count) {
-                if ([DateTime]::UtcNow -ge $consentDeadline) { throw 'Consent dialog did not close after real button activation' }
-                Start-Sleep -Milliseconds 100
-            }
-            $summary.consentVerified=$true
-        }
-    }
 }
 function Measure-TrayScreenshot($Image) {
     $width=$Image.Width; $height=$Image.Height
@@ -258,80 +165,10 @@ try {
 using System;
 using System.Runtime.InteropServices;
 namespace CloverSmoke {
- // Native UIA COM prefixes in Windows SDK UIAutomationClient.h vtable order.
- // Only ElementFromHandle, GetCurrentPattern and DoDefaultAction are called.
- // https://learn.microsoft.com/windows/win32/api/uiautomationclient/nn-uiautomationclient-iuiautomationlegacyiaccessiblepattern
- [ComImport, Guid("30cbe57d-d9d0-452a-ab13-7ac5ac4825ee"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
- internal interface IUIAutomation {
-  void CompareElements(IntPtr a,IntPtr b,out int same);
-  void CompareRuntimeIds(IntPtr a,IntPtr b,out int same);
-  void GetRootElement(out IntPtr root);
-  void ElementFromHandle(IntPtr hwnd,out IUIAutomationElement element);
- }
- [ComImport, Guid("d22108aa-8ac5-49a5-837b-37bbb3d7591e"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
- internal interface IUIAutomationElement {
-  void SetFocus();
-  void GetRuntimeId(out IntPtr id);
-  void FindFirst(int scope,IntPtr condition,out IntPtr found);
-  void FindAll(int scope,IntPtr condition,out IntPtr found);
-  void FindFirstBuildCache(int scope,IntPtr condition,IntPtr cache,out IntPtr found);
-  void FindAllBuildCache(int scope,IntPtr condition,IntPtr cache,out IntPtr found);
-  void BuildUpdatedCache(IntPtr cache,out IntPtr element);
-  void GetCurrentPropertyValue(int id,IntPtr value);
-  void GetCurrentPropertyValueEx(int id,int ignoreDefault,IntPtr value);
-  void GetCachedPropertyValue(int id,IntPtr value);
-  void GetCachedPropertyValueEx(int id,int ignoreDefault,IntPtr value);
-  void GetCurrentPatternAs(int id,ref Guid iid,out IntPtr pattern);
-  void GetCachedPatternAs(int id,ref Guid iid,out IntPtr pattern);
-  [PreserveSig] int GetCurrentPattern(int id,[MarshalAs(UnmanagedType.IUnknown)] out object pattern);
- }
- [ComImport, Guid("828055ad-355b-4435-86d5-3b51c14a9b1b"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
- internal interface IUIAutomationLegacyIAccessiblePattern {
-  void Select(int flags);
-  void DoDefaultAction();
- }
- public sealed class LegacyAction : IDisposable {
-  private IUIAutomationLegacyIAccessiblePattern pattern;
-  private LegacyAction(IUIAutomationLegacyIAccessiblePattern value) { pattern=value; }
-  public static LegacyAction FromHandle(IntPtr hwnd) {
-   if(hwnd==IntPtr.Zero) throw new InvalidOperationException("Missing consent button HWND");
-   IUIAutomation automation=null; IUIAutomationElement element=null; object value=null;
-   try {
-    automation=(IUIAutomation)Activator.CreateInstance(Type.GetTypeFromCLSID(new Guid("ff48dba4-60ef-4201-aa87-54103eef594e"),true));
-    automation.ElementFromHandle(hwnd,out element);
-    // UIA_LegacyIAccessiblePatternId; no action if capability is absent.
-    // https://learn.microsoft.com/windows/win32/api/uiautomationclient/nf-uiautomationclient-iuiautomationelement-getcurrentpattern
-    int hr=element.GetCurrentPattern(10018,out value);
-    if(hr==unchecked((int)0x80040204)) return null; // UIA_E_NOTSUPPORTED
-    Marshal.ThrowExceptionForHR(hr);
-    if(value==null) return null;
-    var action=new LegacyAction((IUIAutomationLegacyIAccessiblePattern)value);
-    value=null; // wrapper owns this RCW until Dispose
-    return action;
-   } finally {
-    if(value!=null) Marshal.ReleaseComObject(value);
-    if(element!=null) Marshal.ReleaseComObject(element);
-    if(automation!=null) Marshal.ReleaseComObject(automation);
-   }
-  }
-  public void DoDefaultAction() {
-   if(pattern==null) throw new ObjectDisposedException(nameof(LegacyAction));
-   pattern.DoDefaultAction();
-  }
-  public void Dispose() { if(pattern!=null) { Marshal.ReleaseComObject(pattern); pattern=null; } }
- }
- public sealed class ConsentWindow {
-  public long Handle,Parent;
-  public uint ProcessId;
-  public int ControlId;
-  public bool Exists,Enabled,Visible;
-  public string ClassName,Title;
- }
  public static class Native {
  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left,Top,Right,Bottom; }
  [StructLayout(LayoutKind.Sequential)] private struct IconIdentifier { public uint Size; public IntPtr Hwnd; public uint Id; public Guid Guid; }
  [DllImport("shell32.dll")] private static extern int Shell_NotifyIconGetRect(ref IconIdentifier id,out RECT rect);
- [DllImport("kernel32.dll", SetLastError=true)] public static extern bool GetNamedPipeServerProcessId(Microsoft.Win32.SafeHandles.SafePipeHandle pipe,out uint pid);
  public static bool ReadTrayIcon(IntPtr hwnd,out RECT rect) {
   var id=new IconIdentifier { Size=(uint)Marshal.SizeOf(typeof(IconIdentifier)), Hwnd=hwnd, Id=1 };
   return Shell_NotifyIconGetRect(ref id,out rect)==0 && rect.Right>rect.Left && rect.Bottom>rect.Top;
@@ -348,29 +185,20 @@ namespace CloverSmoke {
   [DllImport("user32.dll")] public static extern bool SwitchDesktop(IntPtr d);
   [DllImport("user32.dll")] public static extern bool CloseDesktop(IntPtr d);
   [DllImport("user32.dll")] public static extern bool IsWindow(IntPtr h);
-  [DllImport("user32.dll")] private static extern bool IsWindowEnabled(IntPtr h);
+  public sealed class WindowFacts {
+   public uint ProcessId;
+   public bool Exists,Visible;
+   public string ClassName;
+  }
   [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr h);
   [DllImport("user32.dll")] private static extern uint GetWindowThreadProcessId(IntPtr h,out uint pid);
-  [DllImport("user32.dll")] private static extern IntPtr GetParent(IntPtr h);
-  [DllImport("user32.dll")] private static extern int GetDlgCtrlID(IntPtr h);
   [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetClassName(IntPtr h,System.Text.StringBuilder text,int count);
-  [DllImport("user32.dll",CharSet=CharSet.Unicode)] private static extern int GetWindowText(IntPtr h,System.Text.StringBuilder text,int count);
-  public static ConsentWindow ReadConsentWindow(IntPtr h) {
+  public static WindowFacts ReadWindow(IntPtr h) {
    uint pid; GetWindowThreadProcessId(h,out pid);
-   var cls=new System.Text.StringBuilder(256); var title=new System.Text.StringBuilder(512);
-   GetClassName(h,cls,cls.Capacity); GetWindowText(h,title,title.Capacity);
-   return new ConsentWindow {Handle=h.ToInt64(),Parent=GetParent(h).ToInt64(),ProcessId=pid,ControlId=GetDlgCtrlID(h),Exists=IsWindow(h),Enabled=IsWindowEnabled(h),Visible=IsWindowVisible(h),ClassName=cls.ToString(),Title=title.ToString()};
+   var cls=new System.Text.StringBuilder(256); GetClassName(h,cls,cls.Capacity);
+   return new WindowFacts {ProcessId=pid,Exists=IsWindow(h),Visible=IsWindowVisible(h),ClassName=cls.ToString()};
   }
   public static bool Responsive(IntPtr h) { UIntPtr r; return SendMessageTimeout(h,0,UIntPtr.Zero,IntPtr.Zero,2,1000,out r)!=IntPtr.Zero; }
-  public static void ClickConsentButton(IntPtr dialog,IntPtr button) {
-   if(dialog==IntPtr.Zero || button==IntPtr.Zero) throw new InvalidOperationException("Missing consent HWND");
-   if(GetForegroundWindow()!=dialog) throw new InvalidOperationException("Owned consent dialog lost foreground");
-   // BM_CLICK=0x00F5. Check delivery, not the message result (which is void).
-   // A timeout may already have delivered the click: propagate and never retry.
-   UIntPtr result;
-   if(SendMessageTimeout(button,0x00F5,UIntPtr.Zero,IntPtr.Zero,2,2000,out result)==IntPtr.Zero)
-    throw new InvalidOperationException("Native consent click failed or timed out; activation will not be retried");
-  }
  }
 }
 '@
@@ -379,34 +207,51 @@ namespace CloverSmoke {
     if ($desktop -eq [IntPtr]::Zero) { throw 'No accessible input desktop' }
     try { if(-not [CloverSmoke.Native]::SwitchDesktop($desktop)){throw 'Locked desktop'} } finally { $null=[CloverSmoke.Native]::CloseDesktop($desktop) }
     $mutated=$true
+    # All paths were absent at preflight. Seed only disposable old-format files
+    # before Setup so installation, service startup and uninstall are covered.
+    $legacyFixtures = [ordered]@{
+        'repository/metadata.sqlite3' = 'legacy fixture metadata'
+        'repository/blobs/aabb' = 'legacy fixture blob'
+        'staging/abandoned.partial' = 'legacy fixture partial'
+        'service-config/bundled-browser-grant.json' = 'legacy fixture grant'
+    }
+    $legacyHashes = @{}
+    foreach ($relative in $legacyFixtures.Keys) {
+        $fixture = Join-Path $profile $relative
+        $null = New-Item -ItemType Directory -Path (Split-Path $fixture) -Force
+        Set-Content -LiteralPath $fixture -Value $legacyFixtures[$relative]
+        $legacyHashes[$relative] = (Get-FileHash -LiteralPath $fixture).Hash
+    }
     Invoke-Bounded $installer @('--silent','--installto',$installRoot,'--log',(Join-Path $evidence 'install.log')) 'install' 45
     if ($null -ne (Get-StartupRegistration)) { throw 'Installation enabled startup without user opt-in' }
-    foreach ($relative in @('Update.exe','current/Clover.Service.exe','current/Assets/Clover.ico','current/Assets/Clover.png','current/Microsoft.Data.Sqlite.dll','current/e_sqlite3.dll','current/resources.pri','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Velopack.dll')) {
+    foreach ($relative in @('Update.exe','current/Clover.Service.exe','current/Assets/Clover.ico','current/Assets/Clover.png','current/resources.pri','current/Microsoft.UI.Xaml.dll','current/Microsoft.WindowsAppRuntime.dll','current/coreclr.dll','current/hostfxr.dll','current/Velopack.dll')) {
         if ((Get-Item -LiteralPath (Join-Path $installRoot $relative)).Length -le 0) { throw "Empty installed payload: $relative" }
     }
     $registration=Get-ItemProperty -LiteralPath $registry
-    if (@(Get-ChildItem -LiteralPath (Join-Path $installRoot 'current') -Recurse -File -Filter 'Clover.Browser.*').Count) { throw 'Unexpected installed Browser payload' }
+    if (@(Get-ChildItem -LiteralPath (Join-Path $installRoot 'current') -Recurse -File | Where-Object {
+        $_.Name -match '^(?:Clover\.(?:Browser|Client)\.|.*sqlite.*\.dll$|(?:clover_core|storage_core)\.dll$)'
+    }).Count) { throw 'Unexpected retired Browser, SDK, or engine payload' }
     if ($registration.InstallLocation.TrimEnd('\') -ine $installRoot.TrimEnd('\')) { throw 'Registration points at a different installation' }
     $links=@(Get-CloverLinks)
     if (-not @($links | Where-Object {$_.target.StartsWith($installRoot+'\',[StringComparison]::OrdinalIgnoreCase)}).Count) { throw 'No task-install shortcut' }
     Write-Evidence $links 'shortcuts.json'; $summary.installVerified=$true
-    # Fail the real runner before repository health or pipe creation, without a
-    # production fault switch or a pre-existing profile. Repair the same install.
-    $null=New-Item -ItemType Directory -Path $profile
-    $startupBlocker=Join-Path $profile 'staging'
-    $null=New-Item -ItemType File -Path $startupBlocker
+    # Fail the real WinUI startup before the tray HWND is registered, then repair the exact install.
+    $iconPath=Join-Path $installRoot 'current/Assets/Clover.ico'
+    $startupBlocker=Join-Path $evidence 'clover-startup-fault.ico'
+    Move-Item -LiteralPath $iconPath -Destination $startupBlocker
     $faultLog=Join-Path $evidence 'startup-fault-stderr.txt'
-    $faulted=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'startup-fault-stdout.txt') -RedirectStandardError $faultLog
-    if (-not $faulted.WaitForExit(20000)) { throw 'Startup fault left the tray host alive and holding its singleton' }
-    if ((Get-Content -LiteralPath $faultLog -Raw) -notmatch 'Clover service error:[^\r\n]*staging') { throw 'Clover did not report the intended startup fault' }
-    Remove-Item -LiteralPath $startupBlocker
+    try {
+        $faulted=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'startup-fault-stdout.txt') -RedirectStandardError $faultLog
+        if (-not $faulted.WaitForExit(20000)) { throw 'Startup fault left the tray host alive and holding its singleton' }
+        if ($faulted.ExitCode -ne 1 -or (Get-Content -LiteralPath $faultLog -Raw) -notmatch 'Clover tray icon could not be loaded') { throw 'Clover did not report the intended startup fault' }
+    } finally { Move-Item -LiteralPath $startupBlocker -Destination $iconPath }
     $service=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'service-stdout.txt') -RedirectStandardError (Join-Path $evidence 'service-stderr.txt')
     $deadline=[DateTime]::UtcNow.AddSeconds(40); $anchor=$null
     while([DateTime]::UtcNow -lt $deadline) {
         $service.Refresh(); if($service.HasExited){throw "Installed Clover exited: $($service.ExitCode)"}
         $receiver=[CloverSmoke.Native]::FindWindow('Clover.Service.TrayHost','Clover')
         $rect=[CloverSmoke.Native+RECT]::new()
-        if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadConsentWindow($receiver)).ProcessId -eq $service.Id -and
+        if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadWindow($receiver)).ProcessId -eq $service.Id -and
             [CloverSmoke.Native]::ReadTrayIcon($receiver,[ref]$rect)) {
             $x=[int][Math]::Floor(($rect.Left + $rect.Right) / 2); $y=[int][Math]::Floor(($rect.Top + $rect.Bottom) / 2)
             $anchor=[IntPtr]::new(($y -band 65535) * 65536L + ($x -band 65535))
@@ -415,6 +260,8 @@ namespace CloverSmoke {
         Start-Sleep -Milliseconds 250
     }
     if ($null -eq $anchor) { throw 'No Explorer registration for the relaunched Clover service' }
+    $summary.startupFailureRelaunchVerified=$true
+    Write-Evidence @{ failedPid=$faulted.Id; failedExitCode=$faulted.ExitCode; relaunchedPid=$service.Id; trayReceiverHwnd=$receiver.ToInt64() } 'startup-failure-relaunch.json'
     # Explorer may keep the icon in overflow (including while reporting a rect).
     # Prove callback handling and realized WinUI behavior, not Explorer hit-testing.
     $codes=[ordered]@{ 'NIN_SELECT'=0x10400; 'WM_CONTEXTMENU'=0x1007b }
@@ -469,22 +316,24 @@ namespace CloverSmoke {
         if (-not $summary.devicesVerified) { Start-Sleep -Milliseconds 200 }
     } until ($summary.devicesVerified -or [DateTime]::UtcNow -ge $deadline)
     if (-not $summary.devicesVerified) { throw 'Clover header did not open the Devices view' }
-    # Independently verify the actual per-user listener belongs to this install.
-    # The production listener is only created after the repository health check.
-    # No Browser approval or special service mode is required to connect.
-    $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-    $suffix=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($sid))).Substring(0,24)
-    $pipe=[IO.Pipes.NamedPipeClientStream]::new('.','LOCAL\Everyonesoftware.Clover.v1.' + $suffix,
-        [IO.Pipes.PipeDirection]::InOut,[IO.Pipes.PipeOptions]::CurrentUserOnly,[Security.Principal.TokenImpersonationLevel]::Identification)
-    try {
-        $pipe.Connect(5000)
-        [uint32]$serverProcess=0
-        if (-not [CloverSmoke.Native]::GetNamedPipeServerProcessId($pipe.SafePipeHandle,[ref]$serverProcess) -or $serverProcess -ne $service.Id) {
-            throw 'The Clover listener does not belong to the task-owned service'
-        }
-    } finally { $pipe.Dispose() }
-    $summary.startupFailureRelaunchVerified=$true
-    Write-Evidence @{ failedPid=$faulted.Id; failedExitCode=$faulted.ExitCode; relaunchedPid=$service.Id; pipeServerPid=$serverProcess } 'startup-failure-relaunch.json'
+    # Verify single-instance rejection and graceful --stop through the real installed executable.
+    $duplicate=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'duplicate-stdout.txt') -RedirectStandardError (Join-Path $evidence 'duplicate-stderr.txt')
+    if (-not $duplicate.WaitForExit(10000) -or $duplicate.ExitCode -ne 3 -or $service.HasExited) { throw 'Clover singleton did not reject a duplicate' }
+    Invoke-Bounded $serviceExe @('--stop') 'lifecycle-stop' 15
+    if (-not $service.WaitForExit(5000) -or $service.ExitCode -ne 0 -or [CloverSmoke.Native]::IsWindow($receiver)) { throw 'Clover did not shut down gracefully through its installation signal' }
+    $stoppedPid=$service.Id
+    $service=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'relaunch-stdout.txt') -RedirectStandardError (Join-Path $evidence 'relaunch-stderr.txt')
+    $deadline=[DateTime]::UtcNow.AddSeconds(30); $ready=$false
+    do {
+        $service.Refresh(); if ($service.HasExited) { throw "Clover relaunch exited: $($service.ExitCode)" }
+        $receiver=[CloverSmoke.Native]::FindWindow('Clover.Service.TrayHost','Clover')
+        if ($receiver -ne [IntPtr]::Zero -and ([CloverSmoke.Native]::ReadWindow($receiver)).ProcessId -eq $service.Id -and
+            [CloverSmoke.Native]::ReadTrayIcon($receiver,[ref]$rect)) { $ready=$true; break }
+        Start-Sleep -Milliseconds 250
+    } while ([DateTime]::UtcNow -lt $deadline)
+    if (-not $ready) { throw 'Clover did not re-register the tray icon after graceful stop' }
+    $summary.lifecycleVerified=$true
+    Write-Evidence @{ initialPid=$stoppedPid; duplicateExitCode=$duplicate.ExitCode; relaunchedPid=$service.Id } 'service-lifecycle.json'
     # Leave the healthy service active: uninstall must run the real Velopack
     # shutdown hook rather than pass only because this test pre-stopped it.
     $ownedServices=@(Get-OwnedProcesses | Where-Object { $_.ExecutablePath -ieq $serviceExe })
@@ -505,7 +354,13 @@ namespace CloverSmoke {
     if($remaining.files.Count -or $remaining.registryPresent -or $remaining.shortcuts.Count -or $remaining.processes.Count){throw 'Uninstall left payload/registration/shortcuts/processes'}
     if($null -ne (Get-StartupRegistration)){throw 'Uninstall left the startup registration'}
     $summary.startupRegistrationRemoved=$true
-    if(-not (Test-Path -LiteralPath (Join-Path $profile 'repository') -PathType Container)){throw 'Uninstall removed the service repository'}
+    foreach ($relative in $legacyFixtures.Keys) {
+        $fixture = Join-Path $profile $relative
+        if (-not (Test-Path -LiteralPath $fixture -PathType Leaf) -or (Get-FileHash -LiteralPath $fixture).Hash -cne $legacyHashes[$relative]) {
+            throw "Legacy profile bytes changed across service launch and uninstall: $relative"
+        }
+    }
+    $summary.legacyDataRetained=$true
     $summary.uninstallVerified=$true; $summary.status='passed'
 } catch {
     $summary.failure=$_.ToString()

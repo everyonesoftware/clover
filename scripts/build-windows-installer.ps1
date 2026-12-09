@@ -97,23 +97,19 @@ function Rename-VersionedInstaller([string]$Directory, [string]$ReleaseVersion) 
     $installerAsset.RelativeFileName = $newName
     [IO.File]::WriteAllText($metadata, (ConvertTo-Json -InputObject $assets -Depth 4 -Compress), [Text.UTF8Encoding]::new($false))
 }
-function Assert-NoBrowserPayload([string]$Directory) {
+function Assert-NoRetiredPayload([string]$Directory) {
     foreach ($name in (Get-PayloadInventory $Directory).Keys) {
-        if ([IO.Path]::GetFileName($name) -ilike 'Clover.Browser.*') { throw "Browser payload is not allowed: $name" }
+        if ([IO.Path]::GetFileName($name) -match '^(?:Clover\.(?:Browser|Client)\.|.*sqlite.*\.dll$|(?:clover_core|storage_core)\.dll$)') { throw "Retired payload is not allowed: $name" }
     }
 }
 function Assert-StandalonePayload([string]$Directory, [string]$ReleaseVersion, [string]$Commit) {
     foreach ($name in @('Clover.Service.exe','Clover.Service.dll','Clover.Service.deps.json','Clover.Service.runtimeconfig.json',
-        'Assets/Clover.ico','Assets/Clover.png','coreclr.dll','hostfxr.dll','Microsoft.Data.Sqlite.dll','e_sqlite3.dll',
+        'Assets/Clover.ico','Assets/Clover.png','coreclr.dll','hostfxr.dll',
         'resources.pri','Microsoft.UI.Xaml.dll','Microsoft.WindowsAppRuntime.dll','EveryoneSoftware.WindowsCommon.dll','Velopack.dll','zxing.dll','Licenses/ZXing.Net.txt')) {
         $file = Get-Item -LiteralPath (Join-Path $Directory $name)
         if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Incomplete standalone payload: $name" }
     }
     Assert-X64Pe (Join-Path $Directory 'Clover.Service.exe') -RequireGui
-    Assert-X64Pe (Join-Path $Directory 'e_sqlite3.dll')
-    foreach ($name in (Get-PayloadInventory $Directory).Keys) {
-        if ([IO.Path]::GetFileName($name) -in @('clover_core.dll','storage_core.dll')) { throw "Obsolete repository engine in payload: $name" }
-    }
     $runtime = Get-Content -LiteralPath (Join-Path $Directory 'Clover.Service.runtimeconfig.json') -Raw | ConvertFrom-Json -AsHashtable
     if ($runtime.runtimeOptions.ContainsKey('framework') -or $runtime.runtimeOptions.ContainsKey('frameworks') -or -not $runtime.runtimeOptions.includedFrameworks) { throw 'Framework-dependent runtime rejected' }
     $deps = Get-Content -LiteralPath (Join-Path $Directory 'Clover.Service.deps.json') -Raw | ConvertFrom-Json -AsHashtable
@@ -130,8 +126,8 @@ $sourceJson = & node scripts/release.mjs version
 if ($LASTEXITCODE -ne 0) { throw 'Full committed source history is required' }
 $source = $sourceJson | ConvertFrom-Json
 if ($source.version -cne $Version -or $source.sha -cne $SourceCommit -or $source.count -gt 65534) { throw 'Version/SourceCommit must match committed release identity' }
-$releaseInputs = @('apps/windows','contracts/repository-schema.sql','contracts/repository-vectors.json',
-    'scripts/build-windows-installer.ps1','scripts/test-windows-installer.ps1','scripts/release.mjs','scripts/test-repositories.mjs','tests/windows-release.test.mjs')
+$releaseInputs = @('apps/windows',
+    'scripts/build-windows-installer.ps1','scripts/test-windows-installer.ps1','scripts/release.mjs','tests/windows-release.test.mjs')
 $dirty = & git status --porcelain --untracked-files=all -- @releaseInputs
 if ($LASTEXITCODE -ne 0 -or $dirty) { throw 'Release inputs must be committed and clean' }
 
@@ -145,12 +141,13 @@ try {
     Push-Location (Join-Path $root 'apps/windows')
     try {
     Invoke-Checked dotnet @('tool','restore','--tool-manifest',(Join-Path $root 'apps/windows/.config/dotnet-tools.json'))
-    Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Clover.Tests'),'-c','Release')
+    Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Clover.Tray.Tests'),'-c','Release')
+    Invoke-Checked dotnet @('run','--project',(Join-Path $root 'apps/windows/Clover.Update.Tests'),'-c','Release')
     $properties = @('-p:ContinuousIntegrationBuild=true',"-p:Version=$Version", "-p:InformationalVersion=$Version+$SourceCommit",'-p:IncludeSourceRevisionInInformationalVersion=false')
     Invoke-Checked dotnet (@('publish',(Join-Path $root 'apps/windows/Clover.Service/Clover.Service.csproj'),'-c','Release','-r','win-x64','--self-contained','true','-o',$publish) + $properties)
     } finally { Pop-Location }
 
-    Assert-NoBrowserPayload $publish
+    Assert-NoRetiredPayload $publish
     Assert-StandalonePayload $publish $Version $SourceCommit
     Push-Location (Join-Path $root 'apps/windows')
     try {

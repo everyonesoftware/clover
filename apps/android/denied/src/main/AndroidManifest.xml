@@ -1,5 +1,0 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
- <uses-permission android:name="com.everyonesoftware.clover.BIND_CLOVER" />
- <queries><package android:name="com.everyonesoftware.clover.service" /></queries>
- <application android:label="Clover denied-caller test fixture" android:allowBackup="false" />
-</manifest>

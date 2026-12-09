@@ -6,6 +6,8 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+// Verified against the official release APK for v0.1.91. This is public certificate metadata.
+const publishedServiceSigner = '5a45b145289a2d517c94d7ccc36bdd313d6c93f0329a3cf4f1c04f0d317a9859';
 function sdkTools() {
   const sdk = process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT;
   if (!sdk) throw new Error('Set ANDROID_HOME or ANDROID_SDK_ROOT for APK verification tools');
@@ -36,6 +38,7 @@ export async function packageAndroid({ root = repository, version, directory, ru
   const digests = [...certificate.matchAll(/^Signer #1 certificate SHA-256 digest: ([a-fA-F0-9]{64})[ \t]*\r?$/gm)];
   const counts = certificate.split(/\r?\n/).filter(line => line.startsWith('Number of signers:'));
   if (records.length !== 2 || identities.length !== 1 || digests.length !== 1 || counts.some(line => line !== 'Number of signers: 1') || /(?:CN\s*=\s*Android Debug|Android Debug)/i.test(certificate)) throw new Error('Service: one non-debug release signer is required');
+  if (digests[0][1].toLowerCase() !== publishedServiceSigner) throw new Error('Service: release signer does not match the published Clover signing certificate');
   const inspect = field => run(tools.apkanalyzer, ['manifest', field, source]).trim();
   if (inspect('application-id') !== 'com.everyonesoftware.clover.service') throw new Error('Service: wrong application ID');
   if (inspect('version-name') !== version || inspect('version-code') !== match[1]) throw new Error('Service: wrong APK release version');

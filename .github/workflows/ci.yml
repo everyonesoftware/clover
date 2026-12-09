@@ -47,7 +47,7 @@ jobs:
           mkdir -p "$TMPDIR"
           node scripts/lint-workflow.mjs --actionlint "$RUNNER_TEMP/actionlint/actionlint"
       - name: Test release selection, manifests, publication and workflow guards
-        run: node --test tests/release.test.mjs tests/current-downloads.test.mjs tests/ci-workflow.test.mjs tests/android-release.test.mjs tests/windows-release.test.mjs tests/android-updates.test.mjs tests/android-update-finalization.test.mjs tests/windows-updates.test.mjs tests/windows-tray.test.mjs
+        run: node --test tests/release.test.mjs tests/current-downloads.test.mjs tests/ci-workflow.test.mjs tests/android-release.test.mjs tests/windows-release.test.mjs tests/android-updates.test.mjs tests/android-update-finalization.test.mjs tests/windows-updates.test.mjs tests/windows-tray.test.mjs tests/windows-service-only.test.mjs
       - name: Select changed platforms from verified publications
         id: select
         env:
@@ -91,7 +91,7 @@ jobs:
         run: bash apps/android/build-update-fixtures.sh
       - name: Build native-containing test APKs, unit tests and lint
         run: |
-          bash apps/android/gradlew -p apps/android :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest :browser:testDebugUnitTest :browser:lintDebug :browser:assembleDebug :browser:assembleDebugAndroidTest :denied:assembleDebug :denied:assembleDebugAndroidTest --no-daemon --max-workers=2
+          bash apps/android/gradlew -p apps/android :service:testDebugUnitTest :service:lintDebug :service:assembleDebug :service:assembleDebugAndroidTest --no-daemon --max-workers=2
       - name: Verify release signing configuration fails closed
         env:
           CLOVER_ANDROID_GRADLE_TESTS: '1'
@@ -101,7 +101,7 @@ jobs:
           echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-clover-kvm.rules
           sudo udevadm control --reload-rules
           sudo udevadm trigger --name-match=kvm
-      - name: Test repository conformance, service authorization, transfer integrity, LAN and Browser
+      - name: Test Clover pairing, LAN scope, native Devices and updater
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2
         with:
           api-level: 29
@@ -155,7 +155,6 @@ jobs:
           path: |
             apps/android/build/device-validation/
             apps/android/service/build/reports/
-            apps/android/browser/build/reports/
           if-no-files-found: warn
           retention-days: 14
           include-hidden-files: false
@@ -190,10 +189,13 @@ jobs:
         id: version
         shell: pwsh
         run: node scripts/release.mjs version --github-output "$env:GITHUB_OUTPUT"
-      - name: Test Windows repository and logical client transport
-        run: dotnet run --project apps/windows/Clover.Tests -c Release
-      - name: Run shared repository vectors on Windows
-        run: node scripts/test-repositories.mjs
+      - name: Test Windows tray lifecycle and updater
+        shell: pwsh
+        run: |
+          dotnet run --project apps/windows/Clover.Tray.Tests --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'Windows tray assertions failed.' }
+          dotnet run --project apps/windows/Clover.Update.Tests --configuration Release
+          if ($LASTEXITCODE -ne 0) { throw 'Windows updater assertions failed.' }
       - name: Test Windows peer pairing and protected identity
         shell: pwsh
         run: |
@@ -208,7 +210,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ steps.version.outputs.version }}
         run: ./scripts/build-windows-installer.ps1 -Version $env:RELEASE_VERSION -SourceCommit $env:GITHUB_SHA -OutputDirectory dist/windows -AllowUnsigned
-      - name: Install, render, verify service IPC and uninstall
+      - name: Install, render Devices, verify lifecycle and uninstall
         timeout-minutes: 5
         shell: pwsh
         run: ./scripts/test-windows-installer.ps1 -InstallerPath dist/windows/CloverWindows-${{ steps.version.outputs.version }}-win-x64-Setup.exe -EvidenceDirectory artifacts/windows-smoke

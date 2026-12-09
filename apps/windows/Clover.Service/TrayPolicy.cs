@@ -56,11 +56,4 @@ internal static class TrayPolicy
         return new(Math.Clamp(anchorX - width, work.X, work.X + work.Width - width),
             Math.Clamp(anchorY - height, work.Y, work.Y + work.Height - height), width, height);
     }
-    internal static string BrowserPath(string serviceDirectory)
-    {
-        var directory = new DirectoryInfo(Path.GetFullPath(serviceDirectory));
-        if (!directory.Name.Equals("Service", StringComparison.OrdinalIgnoreCase) || directory.Parent is null)
-            throw new IOException("The installed Service directory is required to open Clover.");
-        return Path.Combine(directory.Parent.FullName, "Clover.Browser.exe");
-    }
 }

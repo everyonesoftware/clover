@@ -62,24 +62,20 @@ test('Windows publishes only after native installer lifecycle, with diagnostics 
  assert.ok(windows.indexOf('test-windows-installer.ps1') < windows.indexOf('name: Retain verified Windows release'));
 });
 
-test('platform conformance runs before packaging without provisioning Rust', () => {
+test('service networking and updater checks run before packaging without building the retired storage stack', () => {
  const text = workflow();
  assert.doesNotMatch(text, /rustup|CARGO_|\bcargo\b|clover_core|NativeDll|build-(?:android-)?native\.sh|test-native-abi\.sh/i);
+ assert.doesNotMatch(text, /:browser:|:denied:|Clover\.Tests\b|test-repositories\.mjs|apps\/android\/browser\/build/);
+ assert.match(job(text, 'validate'), /tests\/windows-service-only\.test\.mjs/);
  const windows = job(text, 'windows');
- const portable = windows.indexOf('dotnet run --project apps/windows/Clover.Tests -c Release\n');
- const shared = windows.indexOf('node scripts/test-repositories.mjs\n');
- assert.ok(portable >= 0 && shared >= 0 && shared < windows.indexOf('build-windows-installer.ps1'));
+ const installer = windows.indexOf('build-windows-installer.ps1');
+ for (const target of ['Clover.Tray.Tests', 'Clover.Update.Tests', 'Clover.Pairing.$suite.Tests']) {
+  const testRun = windows.indexOf(`apps/windows/${target}`);
+  assert.ok(testRun >= 0 && testRun < installer, `${target} must run before packaging`);
+ }
  const android = job(text, 'android');
- assert.ok(android.indexOf('validate-device.sh emulator-5554') < android.indexOf('name: Build signed Android release APK'));
- const device = fs.readFileSync(new URL('../apps/android/validate-device.sh', import.meta.url), 'utf8');
- const runs = device.split(/\r?\n/).filter(line => line.startsWith('run_test ') && line.includes('RepositoryConformanceTest'));
- assert.deepEqual(runs, ['run_test repository-conformance com.everyonesoftware.clover.service com.everyonesoftware.clover.service.RepositoryConformanceTest 1']);
-});
-
-test('Android CI runs Browser unit behavior tests before packaging updates', () => {
- const android = job(workflow(), 'android');
- assert.match(android, /:browser:testDebugUnitTest/);
- assert.ok(android.indexOf(':browser:testDebugUnitTest') < android.indexOf('name: Build signed Android release APK'));
+ const device = android.indexOf('validate-device.sh emulator-5554');
+ assert.ok(device >= 0 && device < android.indexOf('name: Build signed Android release APK'));
 });
 
 test('Android API 29 release gate requires the scoped LAN socket fixture', () => {
@@ -89,15 +85,15 @@ test('Android API 29 release gate requires the scoped LAN socket fixture', () =>
  assert.match(emulator, /validate-device\.sh emulator-5554\n\s+bash -o pipefail -c 'node apps\/android\/validate-lan-capability\.mjs emulator-5554 false/);
 });
 
-test('Android updater fixtures are built before instrumentation with the code-1 debug baseline', () => {
+test('Android Service passes unit, lint and instrumentation build gates with the debug baseline', () => {
  const android = job(workflow(), 'android');
  const fixtures = android.indexOf('bash apps/android/build-update-fixtures.sh');
  const testBuild = android.indexOf('name: Build native-containing test APKs, unit tests and lint');
- assert.ok(fixtures >= 0 && fixtures < testBuild, 'Fresh runners need both code-2 debug fixture APKs before assembling instrumentation');
- const command = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
+ assert.ok(fixtures >= 0 && fixtures < testBuild, 'Build the code-2 Service APK fixture before assembly');
+ const command = android.split('\n').find(line => line.includes(':service:testDebugUnitTest'));
  assert.ok(command);
  assert.doesNotMatch(command, /cloverCommitCount|COMMIT_COUNT/, 'Fixture tests require code-1 products; release build separately embeds committed count');
- for (const task of [':browser:lintDebug', ':browser:assembleDebug', ':browser:assembleDebugAndroidTest', ':denied:assembleDebugAndroidTest']) {
+ for (const task of [':service:lintDebug', ':service:assembleDebug', ':service:assembleDebugAndroidTest']) {
   assert.ok(command.split(/\s+/).includes(task), `retain ${task} in the debug validation build`);
  }
 });
@@ -108,7 +104,7 @@ test('Android release embeds its exact platform source for installed-to-offered 
  assert.ok(release.includes('SOURCE_COMMIT: ${{ steps.version.outputs.sha }}'), 'Use the same verified source as the platform manifest');
  assert.match(release, /:service:assembleRelease "-PcloverCommitCount=\$COMMIT_COUNT" "-PcloverSourceCommit=\$SOURCE_COMMIT"/);
  assert.deepEqual([...release.matchAll(/:[\w-]+:[\w-]+/g)].map(match => match[0]), [':service:assembleRelease']);
- const debug = android.split('\n').find(line => line.includes(':browser:testDebugUnitTest'));
+ const debug = android.split('\n').find(line => line.includes(':service:testDebugUnitTest'));
  assert.doesNotMatch(debug, /cloverSourceCommit/, 'Disposable debug builds must not impersonate a published source');
 });
 
@@ -122,7 +118,7 @@ test('Android overrides hosted-runner NDK defaults and exercises real signing re
  const android = job(workflow(), 'android');
  assert.ok(android.includes('ANDROID_NDK_HOME=$ANDROID_HOME/ndk/29.0.14206865'));
  assert.ok(android.includes("CLOVER_ANDROID_GRADLE_TESTS: '1'"));
- assert.ok(android.indexOf('name: Verify release signing configuration fails closed') > android.indexOf(':denied:assembleDebugAndroidTest'));
+ assert.ok(android.indexOf('name: Verify release signing configuration fails closed') > android.indexOf(':service:assembleDebugAndroidTest'));
 });
 
 test('diagnostic and release artifacts support rerunning the same workflow', () => {

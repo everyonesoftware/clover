@@ -167,7 +167,19 @@
       <Button x:Name="BackToDevices" Content="Back to Devices" Style="{StaticResource ServiceSecondaryButton}" />
       <TextBlock Text="Settings" FontSize="26" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}"
                  AutomationProperties.HeadingLevel="Level1" />
-      <ContentControl x:Name="UpdatesHost" HorizontalContentAlignment="Stretch" />
+      <ContentControl x:Name="UpdatesHost" IsTabStop="False" HorizontalContentAlignment="Stretch" />
+       <ContentControl x:Name="ChangelogStagingHost" Visibility="Collapsed" IsTabStop="False">
+         <Expander x:Name="WhatsNew" IsExpanded="False">
+          <Expander.Header><Grid ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="What’s new" FontWeight="SemiBold"/><TextBlock x:Name="ChangeCount" Grid.Column="1" FontSize="12" VerticalAlignment="Center"/></Grid></Expander.Header>
+          <StackPanel Spacing="14">
+           <TextBlock x:Name="NotesStatus" AutomationProperties.LiveSetting="Polite" TextWrapping="Wrap"/>
+           <Button x:Name="RetryChangelog" Content="Retry changelog" Visibility="Collapsed"/>
+           <StackPanel x:Name="NotesGroups" Spacing="12"/>
+           <Expander x:Name="CommitDetails" Header="Commit details" IsExpanded="False" Visibility="Collapsed"><StackPanel Spacing="10"><TextBlock x:Name="SourceRange" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontSize="12"/><StackPanel x:Name="CommitSubjects" Spacing="8"/></StackPanel></Expander>
+          </StackPanel>
+         </Expander>
+       </ContentControl>
+      <TextBlock x:Name="ApplicationBuild" Style="{StaticResource ServiceLabel}" TextWrapping="Wrap" IsTextSelectionEnabled="True" FontSize="12" />
     </StackPanel>
   </ScrollViewer>
 </Grid>

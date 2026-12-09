@@ -79,6 +79,7 @@ internal sealed partial class PairingWindow : IDisposable
                 y + (work.Height - height) / 2, width, height));
             controller.Open();
             next.Activate();
+            _ = updates!.CheckOnStartupAsync();
         }
         catch { Close(); throw; }
 
@@ -98,7 +99,7 @@ internal sealed partial class PairingWindow : IDisposable
         var settings = (ScrollViewer)root.FindName("SettingsSection");
         var open = (Button)root.FindName("SettingsButton");
         var back = (Button)root.FindName("BackToDevices");
-        var host = (ContentControl)root.FindName("UpdatesHost");
+        updates = new CloverUpdateSettings(root, running, quit);
         backFromSettings = () =>
         {
             if (settings.Visibility != Visibility.Visible) return false;
@@ -110,7 +111,6 @@ internal sealed partial class PairingWindow : IDisposable
         };
         open.Click += (_, _) =>
         {
-            updates ??= new CloverUpdateSettings(host, running, quit);
             controller.SuspendDevices();
             view.Clear();
             devices.Visibility = Visibility.Collapsed;

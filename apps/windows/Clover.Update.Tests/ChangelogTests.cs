@@ -1,6 +1,6 @@
 using System.Text;
 using System.Text.Json;
-using Clover.Browser;
+using Clover.Service;
 using Velopack.Sources;
 
 static class ChangelogTests

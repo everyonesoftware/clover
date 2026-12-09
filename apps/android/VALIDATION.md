@@ -1,5 +1,14 @@
 # Android validation evidence
 
+## Service-only Android build
+
+- The module/manifest test failed before removal, and the Settings updater test failed before the retained Service hosted it. Both passed after the change. The explicit Android CI Node entrypoints passed 19 tests; their two opt-in Gradle signing cases were skipped in the Node invocation. A separate real Gradle release dry run without credentials rejected signing as expected.
+- The Windows scratch build ran `:service:assembleDebug :service:assembleDebugAndroidTest :service:testDebugUnitTest :service:lintDebug`. It passed all 192 JVM methods without failures or skips and completed lint. No build output in the shared checkout was cleaned or replaced.
+- The actual APK manifest and DEX retain the `com.everyonesoftware.clover.service` launcher (`PairingActivity`, label `Clover`), the Settings updater and its private result receiver. No Browser, storage Binder, repository classes or repository assets are packaged. Both `arm64-v8a` and `x86_64` ship the four existing network JNI exports; neither ships the storage import export. Package identity and the matching debug signer were read back on both debug versions. The higher-version APK is embedded only in the instrumentation APK, with its exact bytes preserved. The production signer configuration was not changed or exercised.
+- The full wrapper passed on the task-owned API-29 emulator: updater installer 4, updater restart and actual OS pending-consent handling 5, pairing 39, and overview routes 7, for 55 exact passing methods. The separate LAN socket fixture also passed and observed TCP only after the peer explicitly indicated it could listen. A real launcher/UI smoke opened the hardware page and the updater in Settings. An `adb install -r` upgrade from debug code 1 to 2 retained synthetic bytes in the former repository path and the protected-data directory. That probe did not exercise the installer consent UI, production signing, or an actual old user dataset. API-34+ scoped mDNS, physical hardware and real two-device pairing were not exercised.
+
+The entries below describe the Android targets and test artifacts that existed at the time of those runs. Removed Browser and repository workflows are not current build instructions.
+
 ## Role-free LAN/Tailscale QR
 
 - Behavioral RED: the mixed LAN/Tailscale invitation acceptance test rejected a valid invitation before the parser implementation. GREEN: 93 Service and 46 Browser JVM tests passed, including live loopback TLS proof, wrong pin, replay, ALPN isolation, LAN hint/Done ordering and real TCP refusal fallback. Service and Browser lint and native-containing debug APK assembly passed; both app IDs and the matching debug signer were verified.

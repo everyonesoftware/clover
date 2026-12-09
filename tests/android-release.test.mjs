@@ -43,16 +43,27 @@ adb() {
   }
 });
 
-test('Android builds only descriptor JNI and separates the production schema from test vectors', () => {
+test('Android ships only Service and does not expose the old storage Binder', () => {
+  const android = join(root, 'apps/android');
+  const settings = readFileSync(join(android, 'settings.gradle.kts'), 'utf8');
+  const manifest = readFileSync(join(android, 'service/src/main/AndroidManifest.xml'), 'utf8');
+  assert.deepEqual(Array.from(settings.matchAll(/\binclude\(([^)]*)\)/g), match => match[1]), ['":service"']);
+  assert.doesNotMatch(manifest, /BIND_CLOVER|android:name="\.CloverService"|\bcom\.everyonesoftware\.clover\.browser\b|android:process=":engine"/);
+  assert.match(manifest, /android:name="\.pairing\.ui\.PairingActivity"/);
+  assert.match(manifest, /android\.intent\.category\.LAUNCHER/);
+});
+
+test('Android keeps both network JNI ABIs without storage JNI or repository assets', () => {
   const service = readFileSync(join(root, 'apps/android/service/build.gradle.kts'), 'utf8');
-  assert.doesNotMatch(service, /allowMissingNative|clover_core|generated\/nativeLibs|artifacts\/native/);
+  const shim = readFileSync(join(root, 'apps/android/service/src/main/c/descriptor_io.c'), 'utf8');
+  assert.doesNotMatch(service, /allowMissingNative|clover_core|generated\/nativeLibs|artifacts\/native|prepareRepository|repository-(schema|vectors)|project\(":client"\)/);
   assert.match(service, /x86_64-linux-android26/);
   assert.match(service, /aarch64-linux-android26/);
   assert.match(service, /descriptor_io\.c/);
-  assert.match(service, /variant\.sources\.assets\?\.addGeneratedSourceDirectory\(prepareRepositorySchema,/);
-  assert.match(service, /androidTest\.sources\.assets\?\.addGeneratedSourceDirectory\(prepareRepositoryVectors,/);
-  assert.match(service, /val prepareRepositorySchema[^\n]*\n[^\n]*repository-schema\.sql/);
-  assert.match(service, /val prepareRepositoryVectors[^\n]*\n[^\n]*repository-vectors\.json/);
+  assert.doesNotMatch(shim, /makeNonblocking|fcntl\(/);
+  for (const symbol of ['bindIngressInterface', 'filterUdpIngressInterface', 'enableRecoveryPacketInfo', 'receiveRecoveryDatagram']) {
+    assert.ok(shim.includes(`DescriptorIo_${symbol}(`), symbol);
+  }
 });
 
 test('Gradle release without credentials fails closed before execution', { skip: process.env.CLOVER_ANDROID_GRADLE_TESTS !== '1' }, () => {
@@ -136,10 +147,11 @@ test('Android packager stages one verified Service APK without requiring a Brows
     const source = join(path, 'service-release.apk');
     writeFileSync(source, 'unit-test fixture Service, not an APK');
     const commands = [];
+    const publishedSigner = '5a45b145289a2d517c94d7ccc36bdd313d6c93f0329a3cf4f1c04f0d317a9859';
     const run = (tool, args) => {
       commands.push([tool, ...args]);
       assert.equal(args.at(-1), source, 'only the Service APK may be inspected');
-      if (tool === 'signer') return `Signer #1 certificate DN: CN=Clover release test\nSigner #1 certificate SHA-256 digest: ${'a'.repeat(64)}\n`;
+      if (tool === 'signer') return `Signer #1 certificate DN: CN=Clover release test\nSigner #1 certificate SHA-256 digest: ${publishedSigner.toUpperCase()}\n`;
       if (args[0] === 'files') return ['/lib/arm64-v8a/libclover_descriptor_io.so', '/lib/x86_64/libclover_descriptor_io.so'].join('\n');
       return { 'application-id': 'com.everyonesoftware.clover.service', 'version-name': '0.1.7', 'version-code': '7' }[args[1]];
     };
@@ -159,8 +171,9 @@ test('Android packager stages one verified Service APK without requiring a Brows
       ['debug-signer', (tool, args, text) => tool === 'signer' ? text.replace('CN=Clover release test', 'CN=Android Debug') : text, /non-debug release signer/],
       ['debug-signer-case-spacing', (tool, args, text) => tool === 'signer' ? text.replace('CN=Clover release test', 'CN = android debug, O=Android') : text, /non-debug release signer/],
       ['missing-signer', (tool, args, text) => tool === 'signer' ? 'Verifies\nNumber of signers: 0\n' : text, /non-debug release signer/],
-      ['multiple-signers', (tool, args, text) => tool === 'signer' ? text + text.replaceAll('#1', '#2').replaceAll('a'.repeat(64), 'b'.repeat(64)) : text, /non-debug release signer/],
-      ['malformed-digest', (tool, args, text) => tool === 'signer' ? text.replace('a'.repeat(64), 'a'.repeat(63)) : text, /non-debug release signer/],
+      ['wrong-production-signer', (tool, args, text) => tool === 'signer' ? text.replace(publishedSigner.toUpperCase(), 'a'.repeat(64)) : text, /does not match the published Clover signing certificate/],
+      ['multiple-signers', (tool, args, text) => tool === 'signer' ? text + text.replaceAll('#1', '#2').replaceAll(publishedSigner.toUpperCase(), 'b'.repeat(64)) : text, /non-debug release signer/],
+      ['malformed-digest', (tool, args, text) => tool === 'signer' ? text.replace(publishedSigner.toUpperCase(), 'a'.repeat(63)) : text, /non-debug release signer/],
       ['new-format-only', (tool, args, text) => tool === 'signer' ? text.replaceAll('Signer #1', 'V2 Signer:') : text, /non-debug release signer/],
       ['residual-new-format-signer', (tool, args, text) => tool === 'signer' ? text + text.replaceAll('Signer #1', 'V2 Signer:').replaceAll('a'.repeat(64), 'b'.repeat(64)) : text, /non-debug release signer/],
       ['missing-certificate-identity', (tool, args, text) => tool === 'signer' ? text.split('\n').slice(1).join('\n') : text, /non-debug release signer/],

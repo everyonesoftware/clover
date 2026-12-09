@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-const read = name => readFileSync(new URL(`../apps/android/browser/src/main/java/com/everyonesoftware/clover/browser/updates/${name}.kt`, import.meta.url), 'utf8');
+const read = name => readFileSync(new URL(`../apps/android/service/src/main/java/com/everyonesoftware/clover/service/updates/${name}.kt`, import.meta.url), 'utf8');
 
 test('Controller finalizes through the tested boundary and permits only cleanup retries while pending', () => {
  const source = read('UpdateController');
@@ -12,11 +12,10 @@ test('Controller finalizes through the tested boundary and permits only cleanup 
 });
 
 test('Cleanup retry stays visible even when no primary session ID reached UI state', () => {
- const source = read('UpdateSettings');
- assert.match(source, /onCancel = controller::cancel/);
- assert.match(source, /if \(state\.busy \|\| state\.session \|\| state\.cleanupPending\) TextButton\(onClick = onCancel\)/);
+ const source = read('ServiceUpdateView');
+ assert.match(source, /if \(state\.busy \|\| state\.session \|\| state\.cleanupPending\) action\("Cancel update", true, controller::cancel\)/);
  assert.match(source, /!state\.busy && !state\.session && !state\.cleanupPending/);
- assert.match(source, /val offered = state\.release != null && state\.nextPackage != null/);
+ assert.match(source, /val offered = state\.release != null && state\.updateAvailable/);
  assert.match(source, /if \(offered && !state\.ready && !state\.session && !state\.cleanupPending\)/);
- assert.match(source, /if \(state\.ready && state\.nextPackage != null && !state\.session && !state\.cleanupPending\)/);
+ assert.match(source, /if \(offered && state\.ready && idle\)/);
 });

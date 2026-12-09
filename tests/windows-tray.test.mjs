@@ -75,20 +75,15 @@ test('Windows builds publish only Clover and the installer launches the service 
   assert.doesNotMatch(build, /Clover\.Browser|artifacts\/Browser/);
   assert.doesNotMatch(installer, /'publish'[^\n]*Clover\.Browser/);
   assert.match(installer, /'--mainExe','Clover\.Service\.exe'/);
-  assert.match(installer, /Assert-NoBrowserPayload \$publish/);
+  assert.match(installer, /Assert-NoRetiredPayload \$publish/);
 });
 
 test('normal CI runs the tray regression guards', () => {
   assert.match(read('.github/workflows/ci.yml'), /node --test[^\n]+tests\/windows-tray\.test\.mjs/);
 });
 
-test('the regular Windows harness executes portable lifecycle and Browser activation behaviors', () => {
-  const project = read('apps/windows/Clover.Tests/Clover.Tests.csproj');
-  const entrypoint = read('apps/windows/Clover.Tests/Program.cs');
-  assert.ok(project.includes('../Clover.Tray.Tests/Clover.Tray.Tests.csproj'), 'tray behavior suite must run in normal validation');
-  assert.ok(project.includes('../Clover.Browser.Activation.Tests/Clover.Browser.Activation.Tests.csproj'), 'activation behavior suite must run in normal validation');
-  assert.ok(entrypoint.includes('await Clover.Tray.Tests.TrayTestSuite.Run();'), 'tray suite must be executed, not merely referenced');
-  assert.ok(entrypoint.includes('await Clover.Browser.Activation.Tests.ActivationTestSuite.Run();'), 'activation suite must be executed, not merely referenced');
+test('the regular Windows harness executes portable tray lifecycle behaviors', () => {
+  assert.match(read('apps/windows/Clover.Tray.Tests/Program.cs'), /public static Task Main\(\) => Run\(\)/);
 });
 
 test('the header is solely the Clover launcher', () => {
@@ -211,11 +206,8 @@ test('production tray XAML parses and its names match typed bindings', () => {
 
 test('the tray never changes Startup and uninstall retains matching-entry cleanup', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  const browser = read('apps/windows/Clover.Browser/Program.cs');
   const service = read('apps/windows/Clover.Service/Program.cs');
   assert.doesNotMatch(tray, /WindowsStartup|SetStartup|ReadStartup/);
-  assert.match(browser, /OnBeforeUninstallFastCallback[\s\S]+WindowsStartup\.Remove\(service\)[\s\S]+OnBeforeUpdateFastCallback/);
-  assert.match(browser, /OnBeforeUpdateFastCallback\(_ => Clover\.Client\.ServiceLifetime\.StopBundled\(service\)\)/);
   assert.match(service, /OnBeforeUninstallFastCallback[\s\S]+try \{ ServiceLifetime\.StopBundled\(executable\); \}\s*finally \{ WindowsStartup\.Remove\(executable\); \}/);
 });
 

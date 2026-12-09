@@ -234,7 +234,7 @@ internal sealed class NativeTrayWindow : IDisposable
         var dialog = new ContentDialog
         {
             XamlRoot = root, Title = "Quit Clover?",
-            Content = "Clover will stop serving applications until you start it again.",
+            Content = "Clover will close and end any active peer sessions.",
             PrimaryButtonText = "Quit", CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close
         };
         quitDialog = dialog;

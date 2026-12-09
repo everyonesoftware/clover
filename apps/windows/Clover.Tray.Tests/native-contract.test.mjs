@@ -67,19 +67,15 @@ test('notification area opens a WinUI XAML popup instead of painting Win32 contr
   assert.doesNotMatch(native, /BrowserPath|--from-tray/);
   assert.doesNotMatch(native, /WebView|Windows\.Forms|WM_LBUTTONUP/);
 });
-test('production readiness follows successful pipe creation and quit keeps installation event', () => {
+test('service readiness and quit only use the installation lifecycle signal', () => {
   const program = source('Program.cs');
-  const host = source('WindowsHost.cs');
   assert.match(program, /\[STAThread\]/);
-  assert.match(program, /ServiceLifetime\.StopEventName\(Environment\.ProcessPath!\)/);
-  assert.match(program, /ServiceLifetime\.StopBundled\(Environment\.ProcessPath!\)/);
-  assert.match(program, /var repository = new RepositoryEngine\(Path\.Combine\(home, "repository"\)\)/);
-  assert.match(program, /repository\.Execute\(WireJson\.Element\(new \{ op = "health"/);
-  assert.ok(program.indexOf('repository.Execute(') < program.indexOf('WindowsHost.RunAsync('), 'repository health is checked before pipe readiness');
-  assert.match(program, /new ServiceSession\(repository, stage\)/);
-  assert.match(host, /CreateLocalPipe\(\);\s*ready\?\.Invoke\(\)/);
+  assert.match(program, /ServiceLifetime\.StopEventName\(executable\)/);
+  assert.match(program, /args is \["--stop"\].*ServiceLifetime\.StopBundled\(executable\)/);
+  assert.match(program, /RegisterWaitForSingleObject\(stopEvent, \(_, _\) => tray\.RequestQuit\(\)/);
+  assert.match(program, /ready\(\);\s*return Task\.Delay\(Timeout\.Infinite, token\)/);
 });
-test('terminal listener failure enters the same shutdown drain as Quit', () => {
+test('terminal worker failure enters the same shutdown drain as Quit', () => {
   const native = source('NativeTrayWindow.cs').replaceAll('\r\n', '\n');
   const refresh = native.slice(native.indexOf('private void Refresh()'), native.indexOf('private void SyncIcon()'));
   assert.match(refresh, /if \(!quitting && controller\.Status == TrayStatus\.Error\)\s*\{\s*BeginQuit\(\);\s*return;/,

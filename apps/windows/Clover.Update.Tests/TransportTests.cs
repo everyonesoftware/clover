@@ -1,5 +1,5 @@
 using System.Net.Http;
-using Clover.Browser;
+using Clover.Service;
 
 static class TransportTests
 {

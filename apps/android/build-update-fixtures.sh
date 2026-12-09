@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Disposable DEBUG-signed APKs for instrumentation, not release/publication artifacts.
+# A disposable debug-signed update for instrumentation, never a release artifact.
 # Reuses Gradle's existing development identity, never reads a production signing key.
 set -euo pipefail
 cd "$(dirname "$0")"
-args=(--console=plain --max-workers=2)
-bash gradlew :service:assembleDebug :browser:assembleDebug -PcloverCommitCount=2 "${args[@]}"
-mkdir -p browser/build/update-fixtures/updates
-cp service/build/outputs/apk/debug/service-debug.apk browser/build/update-fixtures/updates/Service.apk
-cp browser/build/outputs/apk/debug/browser-debug.apk browser/build/update-fixtures/updates/Browser.apk
-# Restore code-1 product outputs before assembling tests; fixtures are never installed implicitly.
-bash gradlew :service:assembleDebug :browser:assembleDebug :service:assembleDebugAndroidTest \
- :browser:assembleDebugAndroidTest :denied:assembleDebug :denied:assembleDebugAndroidTest "${args[@]}"
+args=(--console=plain --max-workers=2 "$@")
+build=service/build
+if [[ -n ${CLOVER_ANDROID_BUILD_ROOT:-} ]]; then build="$CLOVER_ANDROID_BUILD_ROOT/service"; fi
+bash gradlew :service:assembleDebug -PcloverCommitCount=2 "${args[@]}"
+mkdir -p "$build/update-fixtures/updates"
+cp "$build/outputs/apk/debug/service-debug.apk" "$build/update-fixtures/updates/Service.apk"
+# Restore code 1 and package the fixture only into instrumentation assets.
+bash gradlew :service:assembleDebug :service:assembleDebugAndroidTest "${args[@]}"

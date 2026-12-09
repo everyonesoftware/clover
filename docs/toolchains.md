@@ -1,8 +1,8 @@
 # Clover build toolchains
 
-- Windows: .NET 10 SDK and the Windows SDK/build tools for WinUI resources. NuGet restores the Service's SQLite dependencies. See [Windows build and validation](../apps/windows/README.md).
-- Android: JDK, Android SDK and Gradle wrapper. The Kotlin repository uses Android's SQLite. The pinned NDK `29.0.14206865` builds only the Service's C descriptor/network-interface shim. See [Android build and validation](../apps/android/README.md).
-- Shared validation and release tooling: Node.js and, for Windows packaging, PowerShell. Neither repository requires Cargo, Rust, or LLVM-MinGW.
+- Windows: .NET 10 SDK and the Windows SDK/build tools for WinUI resources. See [Windows build and validation](../apps/windows/README.md).
+- Android: JDK, Android SDK and Gradle wrapper. The pinned NDK `29.0.14206865` builds the Service's C network-interface shim. See [Android build and validation](../apps/android/README.md).
+- Shared validation and release tooling: Node.js and, for Windows packaging, PowerShell. No Rust toolchain is needed.
 
 ## Native validation boundary
 

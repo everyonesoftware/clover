@@ -1,6 +1,16 @@
-# Clover: proposed first-release architecture
+# Clover architecture
 
-Status: Dan approved service-local C# and Kotlin repository engines with shared conformance tests, superseding the Rust-core decision. He also approved owner-authorized offline pin reads with delayed remote revocation. The peer-to-peer decision supersedes the initial Windows metadata coordinator. The decentralized protocol and replication described below are implementation targets, not shipped behavior.
+## Current scope
+
+Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Kotlin on Android. Services own device identity, discovery, approval, verified routes, device overviews and updates. Existing [peer enrollment](../contracts/peer-enrollment.md) and [route recovery](../contracts/route-recovery.md) are pairwise; discovery and shared address hints do not grant trust.
+
+The Browser, storage engines and their local application APIs are retired. Existing user data is not migrated, cleaned up or opened by the networking-only app. Installer/package identities and device pairing state remain distinct from the retired storage implementation.
+
+Next target, not implemented: an opt-in three-device LAN mesh. One explicit network admin signs a roster that Services can share without giving forwarding peers membership authority. A device can be listed before its path is verified. Peers authenticate each other on the actual path, and the admin need not be online once membership has propagated. Existing pairings are not promoted automatically. See [acceptance](acceptance.md) for the first physical gate.
+
+## Historical storage proposal
+
+The remainder records earlier design decisions, not current code or a specification to build. Dan approved service-local C# and Kotlin repository engines over the earlier Rust core, and authorized owner-approved offline pin reads with delayed remote revocation. The later peer-to-peer decision superseded the original Windows metadata coordinator. The original local contracts are available in Git history.
 
 ## Scope and environment
 
@@ -27,7 +37,7 @@ Windows Clover Service                Android Clover Service APK
 Device services <====== authenticated TLS device protocol ======> device services
 ```
 
-Browser processes never call a repository engine, read its database, handle peer credentials, or choose blob paths. Each Service owns its engine and repository, alongside the native IPC, OS identity, networking, and lifecycle integration. Both engines implement the same [repository contract](../contracts/first-slice.md) and run the same [conformance scenarios](../contracts/repository-vectors.json); authorization and transactional invariants remain service-owned.
+In that design, Browser processes did not call a repository engine, read its database, handle peer credentials, or choose blob paths. Each Service owned its engine and repository, alongside native IPC, OS identity, networking, and lifecycle integration. The two engines shared a repository contract and conformance scenarios.
 
 ## 2. Technology recommendation and alternatives
 

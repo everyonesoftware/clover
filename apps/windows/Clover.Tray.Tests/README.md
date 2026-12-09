@@ -9,7 +9,7 @@ node --test apps/windows/Clover.Tray.Tests/native-contract.test.mjs
 dotnet build apps/windows/Clover.Service -p:OutputType=Library -p:WindowsAppSDKSelfContained=false -p:SelfContained=false -p:PrepareForRunDependsOn=CopyFilesToOutputDirectory -warnaserror
 ```
 
-`Clover.Tray.Tests.TrayTestSuite.Run(): Task` is public and is called by the normal Clover.Tests executable. It links the production portable controller, popup placement/activation policy and Shell data layouts without creating Windows handles. The actual Service project is compiled against the real WinUI references separately.
+`Clover.Tray.Tests.TrayTestSuite.Run(): Task` is run directly by the executable harness. It links the production portable controller, popup placement/activation policy and Shell data layouts without creating Windows handles. The actual Service project is compiled against the real WinUI references separately.
 
 ## Test-first record
 
@@ -23,7 +23,6 @@ Each new behavior was exercised failing before the corresponding implementation:
 - Live runner failure: timed out waiting for Error; passed after immediate observation and change notification.
 - Shell v4 unpacking: failed signed anchor/id assertion; passed after packed callback decoding.
 - DPI/workarea placement: failed scaled-size assertion; passed after scale and workarea clamping.
-- Browser launch policy: failed fixed sibling assertion; passed after Service-layout validation and fixed sibling resolution.
 - Failed disposal: replacement was incorrectly started; passed after refusing replacement following a cleanup failure.
 - The remaining Win64 Shell structures are checked for native size and notification version offset; no owner-drawn control structures are needed.
 
@@ -38,7 +37,6 @@ The three Node checks were red for console OutputType, the missing native adapte
 - The status text reflects the actual lifecycle state and any failure. The popup is at most 310 × 194 logical pixels and its content can scroll when constrained.
 - On Windows, check the open tray at 100% and a scaled DPI, with both regular and contrast themes. Verify the Running/Stopped colors, icon tooltips and focus. Use mouse and keyboard to open Clover and toggle Startup both ways; check the actual registration after each toggle and reopen the menu to verify display state.
 - The real callback accepts NIN_SELECT, NIN_KEYSELECT and WM_CONTEXTMENU with the version-4 icon-ID packing. No test-only command-line activation exists.
-- The tray no longer launches Browser. Browser keeps its own standalone entry points.
-- Icon content: `Assets/Clover.ico` is embedded in the Service executable and deployed for Explorer and the Clover window; `Assets/Clover.png` is used in the tray header. Browser retains its separate folder icon.
+- Icon content: `Assets/Clover.ico` is embedded in the Service executable and deployed for Explorer and the Clover window; `Assets/Clover.png` is used in the tray header.
 
 Windows native UI, accessibility-provider behavior, notification area appearance, Explorer restart, monitor/DPI transitions and installed shutdown still require actual Windows acceptance. Portable tests and linked-source compilation do not establish those outcomes.

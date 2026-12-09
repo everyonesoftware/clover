@@ -59,7 +59,7 @@ internal sealed class TrayController(Func<Action, CancellationToken, Task> runne
     private async Task ObserveAsync(Task task, CancellationToken token)
     {
         string? failure = null;
-        try { await task.ConfigureAwait(false); if (!token.IsCancellationRequested) failure = "Service listener exited unexpectedly."; }
+        try { await task.ConfigureAwait(false); if (!token.IsCancellationRequested) failure = "Service worker exited unexpectedly."; }
         catch (OperationCanceledException) when (token.IsCancellationRequested) { }
         catch (Exception e)
         {
