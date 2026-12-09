@@ -15,12 +15,10 @@ import android.widget.Button
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
-import android.widget.Switch
 import android.widget.TextView
 import androidx.core.view.ViewCompat
 import com.everyonesoftware.clover.service.R
 import com.everyonesoftware.clover.service.pairing.DeviceHardware
-import com.everyonesoftware.clover.service.pairing.OverviewSharing
 import java.text.NumberFormat
 
 /** Shared local and remote hardware cards. Network and private system fields stay separate. */
@@ -40,9 +38,6 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
     private val modelLabel = label(LocalDeviceSpecs.model.takeIf { peerTitle == null } ?: unknown, 23f, bold = true)
     private val details = vertical()
     private val peerHardware = vertical()
-    private var shareSwitch: Switch? = null
-    private var shareNote: TextView? = null
-    private var renderingSharing = false
 
     init {
         orientation = VERTICAL
@@ -85,32 +80,6 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         card.addView(label(context.getString(R.string.paired_device_saved_routes_note), 13f, muted = true))
         details.addView(card, fullWidth())
         return vertical().also { card.addView(it, fullWidth()) }
-    }
-
-    fun sharing(change: (Boolean) -> Unit) {
-        val note = label("", 13f, muted = true).also { shareNote = it }
-        shareSwitch = Switch(context).apply {
-            setText(R.string.paired_overview_sharing)
-            setTextColor(context.getColor(R.color.service_text))
-            minHeight = dp(48)
-            isEnabled = false
-            setOnCheckedChangeListener { _, checked -> if (!renderingSharing) change(checked) }
-        }.also {
-            details.addView(card(R.string.paired_overview_your_hardware).apply {
-                addView(it, LayoutParams(-1, -2))
-                addView(note)
-            }, fullWidth())
-        }
-    }
-
-    fun updateSharing(sharing: OverviewSharing) {
-        val control = shareSwitch ?: return
-        renderingSharing = true
-        try {
-            control.isEnabled = sharing != OverviewSharing.UNAVAILABLE
-            control.isChecked = sharing == OverviewSharing.ON
-            shareNote?.setText(if (control.isEnabled) R.string.paired_overview_sharing_note else R.string.paired_overview_sharing_unavailable)
-        } finally { renderingSharing = false }
     }
 
     fun showPeer(status: Int, specs: DeviceHardware? = null, retry: (() -> Unit)? = null) {

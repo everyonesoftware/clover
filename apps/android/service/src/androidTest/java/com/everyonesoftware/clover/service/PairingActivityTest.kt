@@ -105,6 +105,7 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertThrows
@@ -216,7 +217,7 @@ class PairingActivityTest {
         }
     }
 
-    @Test fun hardwareSharingCannotBeEnabledWhenResponderStartupFails() {
+    @Test fun pairedOverviewHasNoSharingControlEvenWhenResponderStartupFails() {
         val attempted = CountDownLatch(1)
         fixture(PairingBackend(list = { listOf(peer) }, serveOverview = {
             attempted.countDown()
@@ -228,22 +229,17 @@ class PairingActivityTest {
             scenario.tap(peer.name)
             scenario.awaitText("Couldn’t retrieve hardware details.")
             scenario.onActivity { activity ->
-                val control = activity.window.decorView.views<Switch>().single()
-                assertFalse("No responder opened, so sharing must not be offered", control.isEnabled)
-                assertFalse(control.isChecked)
+                val root = activity.window.decorView.views<ThisDeviceView>().single()
+                assertFalse(root.hasText("Share with this device"))
+                assertTrue("No hardware sharing control should be shown", root.views<Switch>().isEmpty())
             }
         }
     }
 
-    @Test fun peerHardwareIsFreshScopedToSelectionAndSharingExpires() {
+    @Test fun peerHardwareIsFreshAndServingFollowsForegroundInsteadOfSelection() {
         val other = PairingPeer("Other device", "B".repeat(64), emptyNetwork)
         val entered = LinkedBlockingQueue<PairingCancellation>()
-        val serves = LinkedBlockingQueue<Pair<ForegroundOverview, List<OverviewListener>>>()
-        val startListeners = CountDownLatch(1)
-        fun listener(): OverviewListener {
-            val closed = java.util.concurrent.CompletableFuture<Unit>()
-            return OverviewListener(closed) { closed.complete(Unit) }
-        }
+        val serves = LinkedBlockingQueue<Pair<ForegroundOverview, OverviewListener>>()
         val late = CountDownLatch(1)
         val replies = LinkedBlockingQueue<OverviewReply>().apply {
             add(OverviewReply.SharingOff)
@@ -254,10 +250,10 @@ class PairingActivityTest {
         fixture(PairingBackend(list = { listOf(peer, other) },
             routes = { listOf(SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)) },
             serveOverview = { session ->
-                val listeners = List(2) { listener() }
-                serves.add(session to listeners)
-                check(startListeners.await(10, TimeUnit.SECONDS))
-                listeners.forEach { session.own(it, setOf(peer, other)) }
+                val closed = java.util.concurrent.CompletableFuture<Unit>()
+                val listener = OverviewListener(closed) { closed.complete(Unit) }
+                session.own(listener)
+                serves.add(session to listener)
             }, requestOverview = { selected, cancel ->
                 if (selected == other) throw ConnectionUnavailable()
                 entered.add(cancel)
@@ -268,38 +264,16 @@ class PairingActivityTest {
             }))
         launch().use { scenario ->
             try {
-                val (session, listeners) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
-                fun awaitSwitch(enabled: Boolean, checked: Boolean) = waitFor {
-                    var matches = false
-                    scenario.onActivity {
-                        val control = it.window.decorView.views<Switch>().single()
-                        matches = control.isEnabled == enabled && control.isChecked == checked
-                    }
-                    matches
+                val (session, listener) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
+                scenario.onActivity { activity ->
+                    assertTrue(activity.window.decorView.views<ThisDeviceView>().isEmpty())
                 }
+                assertTrue(session.isOpen)
+                assertFalse(listener.finished.isDone)
                 scenario.awaitText(peer.name)
                 scenario.tap(peer.name)
                 scenario.awaitText("Hardware sharing is off on this device.")
                 assertNotNull(entered.poll(10, TimeUnit.SECONDS))
-                awaitSwitch(enabled = false, checked = false)
-                startListeners.countDown()
-                awaitSwitch(enabled = true, checked = false)
-                scenario.onActivity { activity ->
-                    val control = activity.window.decorView.views<Switch>().single()
-                    assertFalse(control.isChecked)
-                    control.performClick()
-                }
-                assertNotNull(session.token(peer))
-                assertNull(session.token(other))
-                listeners.first().close()
-                awaitSwitch(enabled = true, checked = true)
-                listeners.last().close()
-                awaitSwitch(enabled = false, checked = false)
-                assertNull(session.token(peer))
-                session.own(listener(), setOf(peer, other))
-                awaitSwitch(enabled = true, checked = false)
-                scenario.onActivity { it.window.decorView.views<Switch>().single().performClick() }
-                assertNotNull(session.token(peer))
                 scenario.click("Retry hardware details")
                 scenario.awaitText("Hardware details read just now")
                 scenario.awaitText("Fixture CPU")
@@ -328,17 +302,25 @@ class PairingActivityTest {
                     val root = activity.window.decorView
                     assertFalse(root.hasText("Retired model"))
                     assertFalse(root.hasText("Fixture CPU"))
-                    assertFalse(root.views<Switch>().single().isChecked)
+                    assertTrue(root.views<Switch>().isEmpty())
                 }
+                assertTrue(session.isOpen)
+                assertFalse(listener.finished.isDone)
+                assertTrue("Switching peers must not restart serving", serves.isEmpty())
                 scenario.moveToState(Lifecycle.State.CREATED)
                 assertFalse(session.isOpen)
-                assertNull(session.token(peer))
+                listener.finished.get(10, TimeUnit.SECONDS)
                 scenario.moveToState(Lifecycle.State.RESUMED)
-                val (reopened) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
-                assertNull(reopened.token(peer))
-                awaitSwitch(enabled = true, checked = false)
+                val (reopened, reopenedListener) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
+                assertNotSame(session, reopened)
+                assertTrue(reopened.isOpen)
+                scenario.tap("Back to devices")
+                scenario.awaitText(peer.name)
+                scenario.click("Settings")
+                scenario.awaitText("Settings")
+                assertFalse(reopened.isOpen)
+                reopenedListener.finished.get(10, TimeUnit.SECONDS)
             } finally {
-                startListeners.countDown()
                 late.countDown()
             }
         }

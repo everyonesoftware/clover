@@ -26,21 +26,22 @@ If a LAN device reports that it cannot receive pairing requests, its row says **
 Select a paired device in **Devices** to request a fresh hardware snapshot. The
 same cards as **This Device** show the model, system storage, CPU, RAM, sensors
 and system specs reported by the peer. The **Network** card always shows local
-saved routes, not live reachability. An unavailable peer is different from a
-peer that authenticated and said sharing was off. Use **Retry hardware overview**
+saved routes, not live reachability. An unavailable peer is different from an
+older peer that authenticated and said sharing was off. Use **Retry hardware overview**
 to request another snapshot; Clover does not poll or keep a snapshot on disk.
 
-To serve an overview, keep **Devices** open on the other device and enable
-**Share this PC’s hardware** for the requester. Sharing defaults to off, ends
-when leaving Devices, and never sends IP addresses, Wi-Fi details or volume
-paths. Requests use TCP **48556** on an existing verified route (LAN first, with
-a separately saved Tailscale route eligible only on pre-authentication transport
+Keep **Devices** open on the other device. All directly paired devices can read
+its hardware overview while that screen is open and not minimized, even if no
+peer is selected there. The overview never includes IP addresses, Wi-Fi details
+or volume paths and does not grant file access. Requests use TCP **48556** on an
+existing verified route (LAN first, with a separately saved Tailscale route
+eligible only on pre-authentication transport
 failure). There is no pairing-time hardware exchange. Windows only opens an
-isolated listener on an exact eligible adapter address with an unambiguous
-route to a retained reciprocal peer IPv4 address. Hostname-only reciprocal
-routes, absent or generation-unbound legacy routes, changed adapter scope, and
-unavailable isolation or binding fail closed. Reopen Devices after a route or
-adapter change to rebuild the listeners. Legacy scoped requests still require
+isolated listener on an exact eligible adapter address. Inbound requests must
+come from a currently scoped source and match the current direct enrollment;
+the receiver does not need a saved reverse route. Unavailable isolation or
+changed adapter scope fails closed. Reopen Devices after an adapter change to
+rebuild the listeners. Legacy scoped requests still require
 their original network UUID and both enrolled certificates.
 
 1. On the coordinator, open **Devices → Trusted listener**. Choose **Manual LAN**, **Tailscale**, or **LAN and Tailscale**, select one adapter/address per chosen transport and enter a shared TCP port (default **48553**), then choose **Open listener**. In dual mode neither listener stays open if either address fails to bind. Once the screen shows that the listeners are open, use the displayed addresses and port on the already paired device. This is separate from **Add device** and does not advertise nearby, show pairing codes or enroll devices. Both listeners expire together after three minutes, or close together when you close them, close Devices or stop Service.

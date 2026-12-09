@@ -46,7 +46,6 @@ import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
 import com.everyonesoftware.clover.service.pairing.ForegroundOverview
-import com.everyonesoftware.clover.service.pairing.OverviewSharing
 import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
@@ -294,15 +293,6 @@ class PairingActivity : ComponentActivity() {
             peerArt = peerIcon(peer)) { closeOverview?.invoke() }
         openOverview(row, view, notice, moveFocus) { devices(notice, restorePeerFocus = peer) }
         selectedPeer = peer
-        if (canReadRoutes) {
-            view.sharing { enabled ->
-                if (overview === view) {
-                    foregroundOverview?.setSharing(peer, enabled)
-                    refreshOverviewSharing()
-                }
-            }
-            refreshOverviewSharing()
-        }
         resumeHardware = { requestHardware(peer, view) }
         requestHardware(peer, view)
 
@@ -372,16 +362,13 @@ class PairingActivity : ComponentActivity() {
     private fun startServingOverview() {
         if (!resumed || foregroundOverview != null || Build.VERSION.SDK_INT < 29 ||
             (page != Page.DEVICES && page != Page.DEVICE_OVERVIEW)) return
-        val serving = ForegroundOverview { changed ->
-            runOnUiThread { if (foregroundOverview === changed) refreshOverviewSharing() }
-        }
+        val serving = ForegroundOverview()
         foregroundOverview = serving
         servingIo.execute {
             if (!serving.isOpen) return@execute
             try { backend.serveOverview(serving) } catch (_: Exception) {
-                // A partial startup failure must not leave a grant or an advertised responder.
+                // A partial startup failure must not leave a responder running.
                 serving.retire()()
-                runOnUiThread { if (foregroundOverview === serving) refreshOverviewSharing() }
             }
         }
     }
@@ -390,13 +377,7 @@ class PairingActivity : ComponentActivity() {
         val serving = foregroundOverview ?: return
         foregroundOverview = null
         val release = serving.retire()
-        refreshOverviewSharing()
         servingIo.execute(release)
-    }
-
-    private fun refreshOverviewSharing() {
-        val peer = selectedPeer ?: return
-        overview?.updateSharing(foregroundOverview?.sharing(peer) ?: OverviewSharing.UNAVAILABLE)
     }
 
     private fun cancelHardwareRequest() {

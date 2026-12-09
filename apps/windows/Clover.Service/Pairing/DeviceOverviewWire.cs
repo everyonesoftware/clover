@@ -2,6 +2,7 @@ using System.Buffers.Binary;
 using System.Text;
 
 namespace Clover.Service.Pairing;
+// SharingOff (00) is retained for reading replies from older peers.
 internal enum DeviceOverviewStatus : byte { SharingOff, Snapshot, InventoryUnavailable }
 internal sealed record DeviceHardware(string? Model, string? Os, string? Architecture, string? Processor,
     ushort LogicalProcessors, long StorageTotal, long StorageFree, long Ram, IReadOnlyList<string>? Sensors);

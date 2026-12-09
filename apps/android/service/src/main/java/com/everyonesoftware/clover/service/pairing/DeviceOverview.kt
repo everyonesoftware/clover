@@ -35,36 +35,32 @@ internal object DeviceOverview {
     fun request(network: UUID): ByteArray = ByteBuffer.allocate(17).put(1)
         .putLong(network.mostSignificantBits).putLong(network.leastSignificantBits).array()
 
-    fun encode(reply: OverviewReply): ByteArray = when (reply) {
-        OverviewReply.SharingOff -> byteArrayOf(0, 0, 0)
-        OverviewReply.InventoryUnavailable -> byteArrayOf(2, 0, 0)
-        is OverviewReply.Snapshot -> {
-            val specs = reply.hardware
-            val payload = ByteArrayOutputStream()
-            val data = DataOutputStream(payload)
-            for (observation in listOf(specs.model, specs.os, specs.architecture, specs.processor)) data.text(observation)
-            val cpus = specs.logicalProcessors ?: 0
-            if (cpus !in 0..65535) throw ConnectionRejected()
-            data.writeShort(cpus)
-            val total = specs.storageTotal ?: 0
-            val free = specs.storageFree ?: 0
-            val ram = specs.ramBytes ?: 0
-            if ((specs.storageTotal == null) != (specs.storageFree == null)) throw ConnectionRejected()
-            validateStorage(total, free, ram)
-            data.writeLong(total)
-            data.writeLong(free)
-            data.writeLong(ram)
-            val sensors = specs.sensors
-            if (sensors == null) data.writeByte(255) else {
-                if (sensors.size > MAX_SENSORS) throw ConnectionRejected()
-                data.writeByte(sensors.size)
-                for (name in sensors) data.text(name.takeIf(String::isNotEmpty) ?: throw ConnectionRejected())
-            }
-            if (payload.size() > MAX_PAYLOAD) throw ConnectionRejected()
-            val frame = ByteArrayOutputStream(3 + payload.size())
-            DataOutputStream(frame).apply { writeByte(1); writeShort(payload.size()); payload.writeTo(this) }
-            frame.toByteArray()
+    fun encode(specs: DeviceHardware?): ByteArray {
+        if (specs == null) return byteArrayOf(2, 0, 0)
+        val payload = ByteArrayOutputStream()
+        val data = DataOutputStream(payload)
+        for (observation in listOf(specs.model, specs.os, specs.architecture, specs.processor)) data.text(observation)
+        val cpus = specs.logicalProcessors ?: 0
+        if (cpus !in 0..65535) throw ConnectionRejected()
+        data.writeShort(cpus)
+        val total = specs.storageTotal ?: 0
+        val free = specs.storageFree ?: 0
+        val ram = specs.ramBytes ?: 0
+        if ((specs.storageTotal == null) != (specs.storageFree == null)) throw ConnectionRejected()
+        validateStorage(total, free, ram)
+        data.writeLong(total)
+        data.writeLong(free)
+        data.writeLong(ram)
+        val sensors = specs.sensors
+        if (sensors == null) data.writeByte(255) else {
+            if (sensors.size > MAX_SENSORS) throw ConnectionRejected()
+            data.writeByte(sensors.size)
+            for (name in sensors) data.text(name.takeIf(String::isNotEmpty) ?: throw ConnectionRejected())
         }
+        if (payload.size() > MAX_PAYLOAD) throw ConnectionRejected()
+        val frame = ByteArrayOutputStream(3 + payload.size())
+        DataOutputStream(frame).apply { writeByte(1); writeShort(payload.size()); payload.writeTo(this) }
+        return frame.toByteArray()
     }
 
     fun receive(input: InputStream): OverviewReply = try {
@@ -106,25 +102,15 @@ internal object DeviceOverview {
         throw ConnectionRejected()
     }
 
-    fun respond(input: InputStream, output: OutputStream, network: UUID, sharingToken: () -> Any?,
-        collect: () -> DeviceHardware?, authorized: (() -> Unit) -> Unit) {
+    fun respond(input: InputStream, output: OutputStream, network: UUID, collect: () -> DeviceHardware?,
+        authorized: (() -> Unit) -> Unit) {
         for (expected in request(network)) if (input.read() != (expected.toInt() and 255)) throw ConnectionRejected()
-        var grant: Any? = null
-        fun send(frame: ByteArray) { output.write(frame); output.flush() }
-        authorized {
-            grant = sharingToken()
-            if (grant == null) send(encode(OverviewReply.SharingOff))
-        }
-        val original = grant ?: return
+        authorized {} // Verify the same live enrollment, path and foreground before and after collection.
         val reading = collect()
-        val frame = try { encode(reading?.let(OverviewReply::Snapshot) ?: OverviewReply.InventoryUnavailable) }
-        catch (_: ConnectionRejected) { encode(OverviewReply.InventoryUnavailable) }
+        val frame = try { encode(reading) } catch (_: ConnectionRejected) { encode(null) }
         authorized {
-            when (sharingToken()) {
-                null -> send(encode(OverviewReply.SharingOff))
-                original -> send(frame)
-                else -> throw ConnectionRejected()
-            }
+            output.write(frame)
+            output.flush()
         }
     }
 

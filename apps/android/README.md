@@ -136,7 +136,7 @@ The task API-29 image reports night mode locked off: `cmd uimode night yes` stil
 - Read authorization and hash verification happen in the core before the service returns a read-only descriptor. No internal content path is returned in public JSON. Core error messages are replaced with safe platform messages.
 - Argument JSON is bounded at 16 KiB; response JSON at 512 KiB. This local slice has bounded listings, not a production paging API. The Browser exposes actual `hasMore` flags for items, collection contents, collections and versions instead of treating partial results as complete; name search applies only to loaded items. Durable upload jobs/progress and quota scheduling remain future work.
 - Browser exports by copying the service descriptor into the user's chosen destination. “Export and open” opens that destination, not a repository path or a browser-hosted content engine.
-- Backup and device-transfer extraction are disabled; Android application isolation remains the boundary. Browser uses network access for the public release updater. Service uses it for foreground, user-initiated pairing on the LAN or a selected Tailscale VPN path and requests camera access only when scanning.
+- Backup and device-transfer extraction are disabled; Android application isolation remains the boundary. Browser uses network access for the public release updater. Service uses it for foreground device pairing, trusted-route operations and paired hardware over scoped LAN or eligible Tailscale paths. Service requests camera access only when scanning.
 
 ## UI scope
 
@@ -159,26 +159,21 @@ Select a paired device to request its current hardware details. On a phone its
 overview opens as a separate page; on a wide screen it opens beside the list.
 The **Network** card keeps that device’s saved routes and connection actions
 visible even if the request fails. A hardware snapshot is not live reachability.
-Use **Retry hardware details** after an unavailable or sharing-off result.
+Use **Retry hardware details** after an unavailable or legacy sharing-off result.
 
-Hardware sharing is off by default. **Share with this device** allows only that
-paired device to read your model, OS, architecture, processor, memory, system
-storage totals and sensor names while the Clover Devices screen stays in the
-foreground. Clover never sends these readings during pairing or saves a remote
-snapshot. The requester uses its own saved, verified route and a separate pinned
-TLS endpoint. Saved LAN hostnames are resolved only on eligible Wi-Fi or Ethernet
-networks; Tailscale still requires an IPv4 literal. The receiving device does not
-need a saved route back, but it must authenticate the enrolled requester and
+While Clover Devices is in the foreground, any directly paired device can read
+your model, OS, architecture, processor, memory, system storage totals and sensor
+names. No peer needs to be selected on the serving device, and pairing still
+does not grant access to files. Clover never sends these readings during pairing
+or saves a remote snapshot. The requester uses its own saved, verified route and
+a separate pinned TLS endpoint. Saved LAN hostnames are resolved only on eligible
+Wi-Fi or Ethernet networks; Tailscale still requires an IPv4 literal. The receiving
+device does not need a saved route back, but it must authenticate the enrolled requester and
 verify the live path. Android will not accept a request where it cannot enforce
-the required interface binding. The sharing switch stays disabled and off until
-a secure listener is available for the selected peer. Losing the last listener
-revokes the grant; reopening Devices or resuming never restores it.
-
-Pause and switch changes use the same gate as the last consent read and the
-bounded TLS frame write. Revocation that wins the gate prevents a snapshot;
-if the write already won, the frame may finish before revocation takes effect.
-Inventory collection, trust and path checks, and descriptor cleanup do not run
-under this consent gate.
+the required interface binding. Leaving Devices or pausing stops serving; pending
+replies are rechecked against the original enrollment, live path and foreground
+lifetime before publication. A bounded TLS write that already started may finish
+before the foreground session retires.
 
 Pairing requires Android 10 or later. Open **Clover** (not Clover Browser) on Android and open Clover from the system tray on Windows.
 

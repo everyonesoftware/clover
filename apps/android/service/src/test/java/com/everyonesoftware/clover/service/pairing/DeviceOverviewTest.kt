@@ -1,8 +1,7 @@
 package com.everyonesoftware.clover.service.pairing
 
-import java.util.UUID
 import java.io.ByteArrayOutputStream
-import java.util.concurrent.CompletableFuture
+import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.concurrent.thread
@@ -17,11 +16,12 @@ class DeviceOverviewTest {
     @Test fun exactWireBytesAndOptionalValues() {
         assertArrayEquals("0100112233445566778899aabbccddeeff".unhex(), DeviceOverview.request(UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")))
         assertArrayEquals(ByteArray(17).apply { this[0] = 1 }, DeviceOverview.request(UUID(0, 0)))
-        assertArrayEquals(fixture, DeviceOverview.encode(snapshot))
+        assertArrayEquals(fixture, DeviceOverview.encode(snapshot.hardware))
         assertEquals(snapshot, DeviceOverview.receive(fixture.inputStream()))
-        for (reply in listOf(OverviewReply.SharingOff, OverviewReply.InventoryUnavailable,
-            OverviewReply.Snapshot(DeviceHardware()), OverviewReply.Snapshot(DeviceHardware(sensors = emptyList())))) {
-            assertEquals(reply, DeviceOverview.receive(DeviceOverview.encode(reply).inputStream()))
+        assertEquals(OverviewReply.SharingOff, DeviceOverview.receive(byteArrayOf(0, 0, 0).inputStream()))
+        assertEquals(OverviewReply.InventoryUnavailable, DeviceOverview.receive(byteArrayOf(2, 0, 0).inputStream()))
+        for (hardware in listOf(DeviceHardware(), DeviceHardware(sensors = emptyList()))) {
+            assertEquals(OverviewReply.Snapshot(hardware), DeviceOverview.receive(DeviceOverview.encode(hardware).inputStream()))
         }
     }
 
@@ -39,7 +39,7 @@ class DeviceOverviewTest {
             DeviceHardware(model = "\u2069"), DeviceHardware(model = "\uD800"), DeviceHardware(sensors = listOf("")),
             DeviceHardware(sensors = List(33) { "x" }), DeviceHardware(storageTotal = 5, storageFree = 6),
             DeviceHardware(ramBytes = -1))) {
-            assertThrows(ConnectionRejected::class.java) { DeviceOverview.encode(OverviewReply.Snapshot(hardware)) }
+            assertThrows(ConnectionRejected::class.java) { DeviceOverview.encode(hardware) }
         }
     }
 
@@ -52,71 +52,73 @@ class DeviceOverviewTest {
         val text = "µ".repeat(128)
         val cap = DeviceOverview.sensorNames(List(32) { text })
         val largest = OverviewReply.Snapshot(DeviceHardware(text, text, text, text, sensors = cap))
-        assertEquals(largest, DeviceOverview.receive(DeviceOverview.encode(largest).inputStream()))
+        assertEquals(largest, DeviceOverview.receive(DeviceOverview.encode(largest.hardware).inputStream()))
     }
 
-    @Test fun onlyCurrentConsentAndPathCanPublishCollectedHardware() {
+    @Test fun onlyCurrentEnrollmentPathAndForegroundCanPublishCollectedHardware() {
         val network = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
         val request = "0100112233445566778899aabbccddeeff".unhex()
         val result = ByteArrayOutputStream()
-        for (mode in listOf("off", "live", "disable", "regrant", "scope lost", "unpaired")) {
+        for (mode in listOf("live", "unavailable", "scope lost", "unpaired", "re-enrolled", "paused")) {
             result.reset()
-            var token: Any? = if (mode == "off") null else Any()
+            val session = ForegroundOverview()
             var collected = false
             val exchange = {
-                DeviceOverview.respond(request.inputStream(), result, network, { token }, {
+                DeviceOverview.respond(request.inputStream(), result, network, {
                     collected = true
-                    if (mode == "disable") token = null
-                    if (mode == "regrant") token = Any()
-                    snapshot.hardware
+                    if (mode == "paused") session.retire()()
+                    snapshot.hardware.takeUnless { mode == "unavailable" }
                 }) { answer ->
-                    if ((mode == "scope lost" || mode == "unpaired") && collected) throw ConnectionRejected()
-                    answer()
+                    if (collected && mode in listOf("scope lost", "unpaired", "re-enrolled")) throw ConnectionRejected()
+                    session.publish(answer)
                 }
             }
-            if (mode == "scope lost" || mode == "unpaired" || mode == "regrant") {
-                assertThrows(ConnectionRejected::class.java) { exchange() }
-                assertEquals(0, result.size())
-            } else {
-                exchange()
-                assertArrayEquals(if (mode == "live") fixture else byteArrayOf(0, 0, 0), result.toByteArray())
+            when (mode) {
+                "live", "unavailable" -> {
+                    exchange()
+                    assertArrayEquals(if (mode == "live") fixture else byteArrayOf(2, 0, 0), result.toByteArray())
+                }
+                else -> {
+                    assertThrows(ConnectionRejected::class.java) { exchange() }
+                    assertEquals(0, result.size())
+                }
             }
-            assertEquals(mode != "off", collected)
+            assertTrue(collected)
         }
         result.reset()
         assertThrows(ConnectionRejected::class.java) {
-            DeviceOverview.respond(request.inputStream(), result, UUID(0, 0), { Any() }, { error("Collected for wrong network") }) { it() }
+            DeviceOverview.respond(request.inputStream(), result, UUID(0, 0), { error("Collected for wrong network") }) { it() }
         }
         assertEquals(0, result.size())
     }
 
-    @Test fun pauseAndFinalGrantReadCannotRetireBeforeTheAuthorizedWrite() {
+    @Test fun pauseCannotRetireBetweenFinalForegroundCheckAndTheAuthorizedWrite() {
         val session = ForegroundOverview()
         val peer = PairingPeer("Fixture", "AB".repeat(32), UUID(0, 0))
-        session.own(OverviewListener(CompletableFuture()) {}, setOf(peer))
-        session.setSharing(peer, true)
-        val grantRead = CountDownLatch(1)
+        val checked = CountDownLatch(1)
         val resumeWrite = CountDownLatch(1)
         val retired = CountDownLatch(1)
         val output = object : ByteArrayOutputStream() {
             override fun write(bytes: ByteArray) {
-                assertTrue("Retirement passed the final grant read before the frame write began", session.isOpen)
+                assertTrue("Retirement passed the final foreground check before the frame write began", session.isOpen)
                 super.write(bytes)
             }
         }
         val reply = java.util.concurrent.FutureTask {
             var reads = 0
-            DeviceOverview.respond(DeviceOverview.request(peer.networkId).inputStream(), output, peer.networkId, {
-                val token = session.token(peer)
-                if (++reads == 2) {
-                    grantRead.countDown()
-                    assertTrue(resumeWrite.await(5, SECONDS))
+            DeviceOverview.respond(DeviceOverview.request(peer.networkId).inputStream(), output, peer.networkId,
+                { snapshot.hardware }) { answer ->
+                session.publish {
+                    if (++reads == 2) {
+                        checked.countDown()
+                        assertTrue(resumeWrite.await(5, SECONDS))
+                    }
+                    answer()
                 }
-                token
-            }, { snapshot.hardware }, session::publish)
+            }
         }
         thread(isDaemon = true) { reply.run() }
-        assertTrue(grantRead.await(5, SECONDS))
+        assertTrue(checked.await(5, SECONDS))
         val pause = thread(isDaemon = true) {
             val release = session.retire()
             retired.countDown()

@@ -54,7 +54,7 @@ class OverviewRouteTest {
         }
     }
 
-    @Test fun rejectedKernelIngressDoesNotOfferSharingOrFallBackToUnscopedListening() = withFixture { context ->
+    @Test fun rejectedKernelIngressDoesNotFallBackToUnscopedListening() = withFixture { context ->
         val pin = DeviceIdentity.load(createIfMissing = true).fingerprint
         val peer = PairingPeer("Peer", "AB".repeat(32), emptyNetwork)
         PeerTrust(context).save(pin, peer, null)
@@ -86,9 +86,6 @@ class OverviewRouteTest {
                 }
             }) { error("A rejected listener cannot collect hardware") }
             assertTrue(attempted)
-            session.setSharing(peer, true)
-            assertEquals(OverviewSharing.UNAVAILABLE, session.sharing(peer))
-            assertNull(session.token(peer))
         } finally { session.retire()() }
     }
 

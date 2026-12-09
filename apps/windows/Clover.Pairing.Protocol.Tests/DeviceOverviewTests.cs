@@ -30,31 +30,30 @@ internal static class DeviceOverviewTests
         foreach (var (client, expectedServer, requested, scope, behavior) in new[]
         {
             (join, host, Guid.Empty, Guid.Empty, "snapshot"), (join, host, network, network, "snapshot"),
-            (join, host, network, network, "off"), (join, host, network, network, "unavailable"),
+            (join, host, network, network, "unavailable"),
             (join, host, network, Guid.Empty, "wrong scope"), (stranger, host, network, network, "unknown client"),
             (join, stranger, network, network, "wrong server"), (join, host, network, network, "revoked"),
-            (join, host, network, network, "scope lost"), (join, host, network, network, "grant retired"),
+            (join, host, network, network, "scope lost"), (join, host, network, network, "publication rejected"),
         })
         {
             using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
             int collected = 0, published = 0;
-            bool live = true, scoped = true, grant = behavior != "off";
+            bool live = true, scoped = true;
             var serving = Task.Run(async () =>
             {
                 using var socket = await listener.AcceptTcpClientAsync(ct.Token);
                 await DeviceOverviewTls.ServeAsync(socket, host, pin => live && scoped && pin == Pin(join) ? scope : null,
-                    () => grant, () =>
+                    () =>
                     {
                         collected++;
                         if (behavior == "revoked") live = false;
                         if (behavior == "scope lost") scoped = false;
-                        if (behavior == "grant retired") grant = false;
                         return behavior == "unavailable" ? null : snapshot;
-                    }, (hardware, write) =>
+                    }, write =>
                     {
-                        if (hardware && !grant) throw new IOException("Grant retired");
+                        if (behavior == "publication rejected") throw new IOException("Foreground surface retired");
                         published++;
                         return write();
                     }, ct.Token);
@@ -69,13 +68,14 @@ internal static class DeviceOverviewTests
             }
             try { await serving; }
             catch (Exception error) when (error is IOException or InvalidDataException or AuthenticationException) { }
-            var expected = behavior switch { "snapshot" => DeviceOverviewStatus.Snapshot, "off" => DeviceOverviewStatus.SharingOff,
+            var expected = behavior switch { "snapshot" => DeviceOverviewStatus.Snapshot,
                 "unavailable" => DeviceOverviewStatus.InventoryUnavailable, _ => (DeviceOverviewStatus?)null };
             Need(reply?.Status == expected && published == (expected.HasValue ? 1 : 0), "Wrong authenticated TLS result: " + behavior);
-            Need(collected == (behavior is "snapshot" or "unavailable" or "revoked" or "scope lost" or "grant retired" ? 1 : 0), "Incorrect collection: " + behavior);
+            Need(collected == (behavior is "snapshot" or "unavailable" or "revoked" or "scope lost" or "publication rejected" ? 1 : 0), "Incorrect collection: " + behavior);
         }
-        foreach (bool malformed in new[] { false, true })
+        foreach (string behavior in new[] { "wrong ALPN", "trailing bytes", "legacy off" })
         {
+            bool wrongAlpn = behavior == "wrong ALPN";
             using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -90,28 +90,29 @@ internal static class DeviceOverviewTests
                         ServerCertificateContext = SslStreamCertificateContext.Create(host, null, offline: true),
                         ClientCertificateRequired = true,
                         RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && Pin(cert) == Pin(join),
-                        ApplicationProtocols = [new(malformed ? "clover-device-overview/1" : "storage-peer-connection/1")],
+                        ApplicationProtocols = [new(wrongAlpn ? "storage-peer-connection/1" : "clover-device-overview/1")],
                         EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
                     }, ct.Token);
-                    if (!malformed) return;
+                    if (wrongAlpn) return;
                     var actual = new byte[17];
                     await stream.ReadExactlyAsync(actual, ct.Token);
                     Need(actual.SequenceEqual(Convert.FromHexString("0100112233445566778899AABBCCDDEEFF")), "Wrong request from client on the wire.");
-                    await stream.WriteAsync((byte[])[..frame, 0xaa], ct.Token);
+                    await stream.WriteAsync(behavior == "legacy off" ? (byte[])[0, 0, 0] : [..frame, 0xaa], ct.Token);
                     await stream.ShutdownAsync().WaitAsync(ct.Token);
                 }
-                catch (AuthenticationException) when (!malformed) { }
-                catch (IOException) when (!malformed) { }
+                catch (AuthenticationException) when (wrongAlpn) { }
+                catch (IOException) when (wrongAlpn) { }
             });
             using var request = new TcpClient();
             await request.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct.Token);
             try
             {
-                await DeviceOverviewTls.FetchAsync(request, join, Pin(host), network, () => { }, ct.Token);
-                throw new Exception("Invalid TLS ALPN or authenticated response was accepted.");
+                var reply = await DeviceOverviewTls.FetchAsync(request, join, Pin(host), network, () => { }, ct.Token);
+                Need(behavior == "legacy off" && reply.Status == DeviceOverviewStatus.SharingOff && reply.Hardware is null,
+                    "Unexpected TLS reply: " + behavior);
             }
-            catch (AuthenticationException) when (!malformed) { }
-            catch (InvalidDataException) when (malformed) { }
+            catch (AuthenticationException) when (wrongAlpn) { }
+            catch (InvalidDataException) when (behavior == "trailing bytes") { }
             await serving;
         }
         using (var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
@@ -129,7 +130,7 @@ internal static class DeviceOverviewTests
             catch (ConnectionUnavailableException) { /* Only this outcome is eligible for transport fallback. */ }
             await closing;
         }
-        Console.WriteLine("PASS overview wire, malformed frames, TLS pins/ALPN, legacy/role-free scope, pre-auth EOF, sharing off, revoked enrollment/scope/grant");
+        Console.WriteLine("PASS overview wire, malformed frames, TLS pins/ALPN, legacy/role-free scope, pre-auth EOF, legacy sharing-off read, revoked enrollment/scope/publication");
         byte[] Bad(int offset, byte value) { var copy = (byte[])frame.Clone(); copy[offset] = value; return copy; }
         byte[] ReplaceModel(byte[] bytes) => [1, 0, (byte)(frame[2] - 2 + bytes.Length), 0, (byte)bytes.Length, ..bytes, ..frame.AsSpan(7)];
     }

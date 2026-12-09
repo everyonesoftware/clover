@@ -54,7 +54,6 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         {
             RetireOverview();
             page.CancelOverviewRead();
-            page.OverviewReady = false;
             page.PauseOverview?.Invoke();
         }
         else EnsureOverview(page);

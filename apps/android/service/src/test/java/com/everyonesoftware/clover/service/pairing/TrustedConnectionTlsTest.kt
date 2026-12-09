@@ -62,19 +62,20 @@ class TrustedConnectionTlsTest {
     }
 
     @Test fun overviewUsesOwnAlpnMutualPinsAndExactFrames() {
+        val snapshot = "01002a0007466978747572650000000000000000000000000000000000000000000000000000000000000000ff".unhex()
         for (version in listOf("TLSv1.2", "TLSv1.3")) {
             for (id in listOf(network, UUID(0, 0))) {
                 val request = if (id == network) reply else "0100000000000000000000000000000000".unhex()
-                withOverviewResponder(id, grant = null) { port ->
+                withOverviewResponder(id) { port ->
                     androidResponderClient(port, host, "clover-device-overview/1", version) { tls ->
                         tls.outputStream.write(request)
-                        assertArrayEquals("000000".unhex(), tls.inputStream.readNBytes(3))
+                        assertArrayEquals(snapshot, tls.inputStream.readNBytes(snapshot.size))
                         assertEquals(-1, tls.inputStream.read())
                     }
                 }
             }
         }
-        withOverviewResponder(network, grant = Any()) { port ->
+        withOverviewResponder(network) { port ->
             Socket(loopback, port).use { raw ->
                 raw.soTimeout = 3_000
                 assertEquals(OverviewReply.Snapshot(DeviceHardware(model = "Fixture")),
@@ -85,20 +86,20 @@ class TrustedConnectionTlsTest {
     }
 
     @Test fun overviewRejectsWrongUuidPinsAndCheckAlpn() {
-        withOverviewResponder(network, grant = null, reject = true) { port ->
+        withOverviewResponder(network, reject = true) { port ->
             androidResponderClient(port, host, DeviceOverview.ALPN, "TLSv1.2") { tls ->
                 tls.outputStream.write("0100000000000000000000000000000000".unhex())
                 assertEquals(-1, tls.inputStream.read())
             }
         }
         for ((identity, protocol) in listOf(client to DeviceOverview.ALPN, host to TrustedConnection.ALPN)) {
-            withOverviewResponder(network, grant = null, reject = true) { port ->
+            withOverviewResponder(network, reject = true) { port ->
                 assertThrows(IOException::class.java) {
                     androidResponderClient(port, identity, protocol, "TLSv1.2") { error("Unexpected handshake success") }
                 }
             }
         }
-        withOverviewResponder(network, grant = null, reject = true) { port ->
+        withOverviewResponder(network, reject = true) { port ->
             rejectsWithoutFallback {
                 Socket(loopback, port).use { raw ->
                     raw.soTimeout = 3_000
@@ -109,12 +110,13 @@ class TrustedConnectionTlsTest {
         }
     }
 
-    @Test fun sharedOverviewListenerUsesAuthenticatedLeafForUuidAndGrant() {
+    @Test fun sharedOverviewListenerServesBothDirectPeersWithoutLocalAction() {
         val serverIdentity = generate("overview-server")
         val legacy = PairingPeer("Same display name", host.pin, network)
         val roleFree = PairingPeer("Same display name", client.pin, emptyNetwork)
         val peers = listOf(legacy, roleFree).associateBy { it.fingerprint }
-        val token = Any()
+        val foreground = ForegroundOverview()
+        val hardware = DeviceHardware(model = "Foreground hardware")
         ServerSocket(0, 1, loopback).use { server ->
             server.soTimeout = 3_000
             val task = FutureTask {
@@ -122,8 +124,8 @@ class TrustedConnectionTlsTest {
                     server.accept().use { socket ->
                         val serve = {
                             TrustedConnection.serveOverview(socket, serverIdentity.manager, serverIdentity.certificate,
-                                PairingCancellation(), peers::get, { peer -> token.takeIf { peer == roleFree } },
-                                { DeviceHardware(model = "Role-free grant") }) { _, release -> release() }
+                                PairingCancellation(), peers::get,
+                                { hardware }) { _, publish -> foreground.publish(publish) }
                         }
                         if (index == 2) assertThrows(ConnectionRejected::class.java) { serve() } else serve()
                     }
@@ -136,14 +138,19 @@ class TrustedConnectionTlsTest {
                     PairingCancellation(), ConnectionVerification()) {}
             }
             try {
-                assertEquals(OverviewReply.SharingOff, request(host, network))
-                assertEquals(OverviewReply.Snapshot(DeviceHardware(model = "Role-free grant")), request(client, emptyNetwork))
+                val legacyReply = request(host, network)
+                val roleFreeReply = request(client, emptyNetwork)
                 assertThrows(ConnectionRejected::class.java) { request(host, emptyNetwork) }
-            } finally { task.get(10, TimeUnit.SECONDS) }
+                assertEquals(OverviewReply.Snapshot(hardware), legacyReply)
+                assertEquals(OverviewReply.Snapshot(hardware), roleFreeReply)
+            } finally {
+                foreground.retire()()
+                task.get(10, TimeUnit.SECONDS)
+            }
         }
     }
 
-    private fun withOverviewResponder(id: UUID, grant: Any?, reject: Boolean = false, clientWork: (Int) -> Unit) {
+    private fun withOverviewResponder(id: UUID, reject: Boolean = false, clientWork: (Int) -> Unit) {
         val peer = PairingPeer("Peer", host.pin, id)
         ServerSocket(0, 1, loopback).use { server ->
             server.soTimeout = 3_000
@@ -151,8 +158,7 @@ class TrustedConnectionTlsTest {
                 server.accept().use { socket ->
                     val answer = {
                         TrustedConnection.serveOverview(socket, client.manager, client.certificate, PairingCancellation(),
-                            { pin -> peer.takeIf { it.fingerprint == pin } }, { grant }, {
-                            check(grant != null)
+                            { pin -> peer.takeIf { it.fingerprint == pin } }, {
                             DeviceHardware(model = "Fixture")
                         }) { authenticated, respond ->
                             assertEquals(peer, authenticated)

@@ -16,14 +16,13 @@ internal sealed partial class PairingWindowController
         internal bool Confirming { get; set; }
         internal int DetailVersion { get; set; }
         internal CancellationTokenSource? OverviewRead { get; set; }
-        internal Action? UpdateSharing { get; set; }
+        internal Action? UpdateOverviewRetry { get; set; }
         internal Action? PauseOverview { get; set; }
-        internal bool OverviewReady { get; set; }
 
         internal void RetireRead()
         {
             CancelOverviewRead();
-            UpdateSharing = PauseOverview = null;
+            UpdateOverviewRetry = PauseOverview = null;
         }
 
         internal void CancelOverviewRead()
@@ -146,61 +145,31 @@ internal sealed partial class PairingWindowController
         if (minimized || devicesSuspended || !Current(page.Generation) || attempt is not null ||
             page.Peers.Count == 0 || overview is not null || overviewFactory is null) return;
         var surface = overview = overviewFactory();
-        page.UpdateSharing?.Invoke();
-        _ = StartOverviewAsync(page, surface);
+        page.UpdateOverviewRetry?.Invoke();
+        _ = StartOverviewAsync(surface, page.Peers);
     }
 
-    private async Task StartOverviewAsync(DevicesPage page, IDeviceOverviewSurface surface)
+    private static async Task StartOverviewAsync(IDeviceOverviewSurface surface, IReadOnlyList<PairedDevice> peers)
     {
-        try { await surface.StartAsync(page.Peers).ConfigureAwait(false); }
-        catch { /* An absent scoped listener is unavailable, never proof of sharing being off remotely. */ }
-        post(() =>
-        {
-            if (!Current(page.Generation) || !ReferenceEquals(overview, surface)) return;
-            page.OverviewReady = true;
-            page.UpdateSharing?.Invoke();
-        });
+        try { await surface.StartAsync(peers).ConfigureAwait(false); }
+        catch { /* The requester does not depend on a local listener. */ }
     }
 
     private void ShowOverview(DevicesPage page, PairedDevice peer, int version)
     {
         bool CurrentOverview() => CurrentDetail(page, peer, version) && !minimized;
-        var status = view.Label("Sharing defaults to off and ends when you leave Devices.", PairingArea.Overview);
-        IPairingControl enable = null!, disable = null!, retry = null!;
-        enable = Button("Share this PC’s hardware", () => SetSharing(true), PairingArea.Overview);
-        disable = Button("Stop sharing this PC’s hardware", () => SetSharing(false), PairingArea.Overview);
+        IPairingControl retry = null!;
         retry = Button("Retry hardware overview", Request, PairingArea.Overview);
-        page.UpdateSharing = UpdateSharing;
+        page.UpdateOverviewRetry = UpdateRetry;
         page.PauseOverview = () =>
         {
             view.SetPairedHardware("Hardware details paused. Use Retry for a new snapshot.", null);
-            UpdateSharing();
+            UpdateRetry();
         };
-        UpdateSharing();
+        UpdateRetry();
         Request();
 
-        void UpdateSharing()
-        {
-            bool possible = overview?.CanShare(peer) == true, enabled = overview?.IsSharing(peer) == true;
-            retry.Enabled = overview is not null && page.OverviewRead is null;
-            enable.Enabled = possible;
-            enable.Visible = !enabled;
-            disable.Visible = enabled;
-            status.Text = enabled
-                ? "Sharing this PC’s hardware with this device while Devices is open."
-                : possible ? "This PC’s hardware isn’t shared with this device. Sharing ends when you leave Devices."
-                : minimized ? "Sharing is off while Clover is minimized."
-                : !page.OverviewReady ? "Preparing this PC’s hardware sharing. Sharing is off."
-                : "Sharing is off. No scoped listener is available; reopen Devices to try again.";
-        }
-
-        void SetSharing(bool enabled)
-        {
-            if (!CurrentOverview() || page.Confirming || overview is not { } surface) return;
-            surface.SetSharing(peer, enabled);
-            UpdateSharing();
-            (surface.IsSharing(peer) ? disable : enable).Focus();
-        }
+        void UpdateRetry() => retry.Enabled = overview is not null && page.OverviewRead is null;
 
         void Request()
         {

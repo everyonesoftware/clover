@@ -21,13 +21,12 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
     private readonly object gate = new();
     private readonly CancellationTokenSource lifetime = new();
     private readonly Dictionary<PairingEndpoint, PairingDiscovery.PairingTcpListener> listeners = [];
-    private readonly Dictionary<PairedDevice, Grant> grants = [];
+    private readonly HashSet<TcpClient> activeClients = [];
     private IReadOnlyDictionary<string, Admission> admissions = new Dictionary<string, Admission>();
     private bool closed;
 
     private sealed record Enrollment(Guid? Generation, string LocalPin);
     private sealed record Admission(PairedDevice Peer, Enrollment Enrollment);
-    private sealed class Grant { internal readonly HashSet<TcpClient> Clients = []; }
 
     public Task StartAsync(IReadOnlyList<PairedDevice> peers) => Task.Run(() =>
     {
@@ -153,35 +152,14 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
         }
     }
 
-    public bool CanShare(PairedDevice peer)
-    {
-        lock (gate) return !closed && listeners.Count != 0 && admissions.TryGetValue(peer.Fingerprint, out var admission) && admission.Peer == peer;
-    }
-
-    public bool IsSharing(PairedDevice peer) { lock (gate) return grants.ContainsKey(peer); }
-
-    public void SetSharing(PairedDevice peer, bool enabled)
-    {
-        lock (gate)
-        {
-            if (enabled)
-            {
-                if (CanShare(peer)) grants.TryAdd(peer, new Grant());
-            }
-            else if (grants.Remove(peer, out var grant))
-                foreach (var socket in grant.Clients) socket.Dispose();
-        }
-    }
-
     public void Dispose()
     {
         lock (gate)
         {
             if (closed) return;
             closed = true;
-            foreach (var grant in grants.Values)
-                foreach (var socket in grant.Clients) socket.Dispose();
-            grants.Clear();
+            foreach (var socket in activeClients) socket.Dispose();
+            activeClients.Clear();
             foreach (var listener in listeners.Values) listener.Dispose();
             listeners.Clear();
             admissions = new Dictionary<string, Admission>();
@@ -231,38 +209,37 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
         {
             if (closed || !listeners.ContainsKey(endpoint)) return;
             candidates = admissions;
+            activeClients.Add(socket);
         }
-        RequireIngress();
-        // Open only an existing identity through a still-current enrollment. The TLS
-        // client leaf subsequently chooses which enrollment authorizes this response.
-        using var identity = OpenResponderIdentity(candidates.Values, ct);
-        if (identity is null) return;
-        var localPin = DeviceOverviewTls.Pin(identity);
+        string localPin;
         Admission? selected = null;
-        Grant? lease = null;
         try
         {
-            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, Sharing, Collect,
-                (enabled, write) =>
+            RequireIngress();
+            // Open only an existing identity through a still-current enrollment. The TLS
+            // client leaf subsequently chooses which enrollment authorizes this response.
+            using var identity = OpenResponderIdentity(candidates.Values, ct);
+            if (identity is null) return;
+            localPin = DeviceOverviewTls.Pin(identity);
+            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, Collect,
+                write =>
                 {
                     var admission = selected ?? throw Rejected();
                     return ValidateEnrollment(admission, () =>
                     {
                         lock (gate)
                         {
-                            ct.ThrowIfCancellationRequested();
-                            if (closed || !listeners.ContainsKey(endpoint) ||
-                                (enabled && (lease is null || !ReferenceEquals(grants.GetValueOrDefault(admission.Peer), lease))) ||
-                                (!enabled && grants.ContainsKey(admission.Peer))) throw Rejected();
+                            if (closed || !listeners.ContainsKey(endpoint)) throw Rejected();
                             RequireIngress();
-                            // Start the only TLS write while enrollment and grant publication are serialized.
+                            ct.ThrowIfCancellationRequested();
+                            // Serialize write initiation with enrollment and Devices retirement.
                             // Never await socket I/O under these locks.
                             return write();
                         }
                     });
                 }, ct).ConfigureAwait(false);
         }
-        finally { lock (gate) lease?.Clients.Remove(socket); }
+        finally { lock (gate) activeClients.Remove(socket); }
 
         Guid? Authorize(string pin)
         {
@@ -281,17 +258,6 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
                 });
             }
             catch (Exception error) when (Expected(error)) { return null; }
-        }
-
-        bool Sharing()
-        {
-            lock (gate)
-            {
-                if (closed || selected is null) throw Rejected();
-                if (!grants.TryGetValue(selected.Peer, out lease)) return false;
-                lease.Clients.Add(socket);
-                return true;
-            }
         }
 
         T ValidateEnrollment<T>(Admission admission, Func<T> use) => WithEnrollment(admission.Peer, (_, active) =>
@@ -354,7 +320,7 @@ internal sealed class WindowsDeviceOverview(PairingState state, Func<PairedDevic
         finally { InventorySlot.Release(); }
     }
 
-    private static AuthenticationException Rejected() => new("Device overview enrollment, route or sharing is no longer active.");
+    private static AuthenticationException Rejected() => new("Device overview enrollment, route or Devices surface is no longer active.");
     private static bool Expected(Exception error) => error is IOException or InvalidDataException or AuthenticationException or
         SocketException or NetworkInformationException or PairingEndpointException or UnauthorizedAccessException or CryptographicException or
         OperationCanceledException or InvalidOperationException;

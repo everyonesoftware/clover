@@ -17,11 +17,11 @@ internal static class DeviceOverviewWindowTests
         using var window = new PairingWindowController(manager, view, queue.Add, () => true, overviewFactory: surfaces.Dequeue);
         window.Open();
         Until(() => view.DeviceRows.Count == 3);
+        Need(surface.Peers.SequenceEqual([a, b]) && view.HasText("This Device"),
+            "The foreground surface must start for all peers while This Device is selected.");
         view.Select(TestPairingView.PeersName, 1);
         Need(view.HasText("Reading hardware"), "Selecting a peer must immediately show hardware loading.");
-        Until(() => view.HasText("Share this PC’s hardware"));
-        view.Click("Share this PC’s hardware");
-        Need(surface.IsSharing(a) && !surface.IsSharing(b), "Sharing must apply only to the selected peer.");
+        Need(NoSharingControls(), "The paired overview must not show a local hardware sharing control.");
         var first = surface.Take();
         view.Select(TestPairingView.PeersName, 2);
         var second = surface.Take();
@@ -47,15 +47,15 @@ internal static class DeviceOverviewWindowTests
         view.Click("Retry hardware overview");
         var minimized = surface.Take();
         window.SetMinimized(true);
-        Need(surface.Disposed && !surface.IsSharing(a) && minimized.Token.IsCancellationRequested,
-            "Minimizing must cancel the pending read and retire the foreground grants.");
-        Need(!view.IsEnabled("Share this PC’s hardware") && !view.IsEnabled("Retry hardware overview") && surfaces.Count == 2,
-            "Minimizing must not create a replacement or allow a grant.");
+        Need(surface.Disposed && minimized.Token.IsCancellationRequested,
+            "Minimizing must cancel the pending read and retire the foreground surface.");
+        Need(NoSharingControls() && !view.IsEnabled("Retry hardware overview") && surfaces.Count == 2,
+            "Minimizing must not create a replacement or allow a request.");
         Need(view.HasText("Routes from "), "Minimize must preserve the selected peer and its route controls.");
         window.SetMinimized(false);
-        Until(() => view.IsEnabled("Share this PC’s hardware"));
-        Need(!restored.IsSharing(a) && !restored.IsSharing(b) && !view.HasText("FRESH B"),
-            "Restoring must not regrant or republish a cached snapshot.");
+        Until(() => view.IsEnabled("Retry hardware overview"));
+        Need(restored.Peers.SequenceEqual([a, b]) && NoSharingControls() && !view.HasText("FRESH B"),
+            "Restoring must serve all peers again without republishing a cached snapshot.");
         minimized.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("STALE MINIMIZED", null, null, null, 0, 0, 0, 0, null)));
         view.Click("Retry hardware overview");
         restored.Take().Reply.SetResult(new(DeviceOverviewStatus.SharingOff));
@@ -68,7 +68,7 @@ internal static class DeviceOverviewWindowTests
         window.SetMinimized(true);
         window.ResumeDevices();
         Until(() => view.DeviceRows.Count == 3);
-        Need(surfaces.Count == 1, "Returning to Devices while minimized must not start a sharing surface.");
+        Need(surfaces.Count == 1, "Returning to Devices while minimized must not start an overview surface.");
         window.SetMinimized(false);
         view.Click("Add Device");
         window.SetMinimized(true);
@@ -76,7 +76,9 @@ internal static class DeviceOverviewWindowTests
         Need(afterSettings.Disposed && surfaces.Count == 0 && view.HasText("Back to devices"),
             "Restoring in Add Device must retain the workflow, without creating an overview.");
         window.Close();
-        Console.WriteLine("PASS hardware overview selection, sharing isolation, off, invalid reply, Retry, Back, minimize/restore, Settings and Add Device lifetime");
+        Console.WriteLine("PASS hardware overview selection, no sharing controls, legacy off, invalid reply, Retry, Back, minimize/restore, Settings and Add Device lifetime");
+
+        bool NoSharingControls() => !view.HasText("Share this PC’s hardware") && !view.HasText("Stop sharing this PC’s hardware");
 
         void Until(Func<bool> condition)
         {
@@ -94,9 +96,10 @@ internal static class DeviceOverviewWindowTests
     private sealed class Surface : IDeviceOverviewSurface
     {
         private readonly BlockingCollection<Request> requests = new();
-        private readonly HashSet<PairedDevice> grants = [];
+
         internal bool Disposed { get; private set; }
-        public Task StartAsync(IReadOnlyList<PairedDevice> peers) => Task.CompletedTask;
+        internal IReadOnlyList<PairedDevice> Peers { get; private set; } = [];
+        public Task StartAsync(IReadOnlyList<PairedDevice> peers) { Peers = peers; return Task.CompletedTask; }
         public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken ct)
         {
             var request = new Request(peer, ct, new(TaskCreationOptions.RunContinuationsAsynchronously));
@@ -104,9 +107,6 @@ internal static class DeviceOverviewWindowTests
             return request.Reply.Task;
         }
         internal Request Take() => requests.TryTake(out var request, TimeSpan.FromSeconds(5)) ? request : throw new Exception("Missing request.");
-        public bool CanShare(PairedDevice peer) => true;
-        public bool IsSharing(PairedDevice peer) => grants.Contains(peer);
-        public void SetSharing(PairedDevice peer, bool enabled) { if (enabled) grants.Add(peer); else grants.Remove(peer); }
-        public void Dispose() { Disposed = true; grants.Clear(); requests.Dispose(); }
+        public void Dispose() { Disposed = true; requests.Dispose(); }
     }
 }

@@ -53,4 +53,4 @@ Use a fresh mutually authenticated TLS 1.2 or 1.3 connection with `storage-peer-
 
 Save only locally verified routes after receiving Done. Bind publication to the original local identity, peer leaf, live scope, and enrollment generation; deleting a peer or deleting and re-enrolling the same leaf must invalidate an in-flight save. Do not modify legacy routes. Display saved endpoints as verified routes from the local device, not current online state, reciprocal results, or proof of data access. Temporary check listeners close after setup. Rediscovery or manual route repair for an existing role-free pairing is a separate feature.
 
-[Paired device overview](device-overview.md) uses a separate opt-in hardware request over a previously verified route. It does not change enrollment, setup, or the existing check protocols.
+[Paired device overview](device-overview.md) uses a separate hardware request over a previously verified route. Direct pairing authorizes this request without a separate sharing setting. It does not change enrollment, setup, or the existing check protocols.

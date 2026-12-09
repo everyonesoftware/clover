@@ -52,7 +52,7 @@ internal static class DeviceOverviewTls
     }
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,
-        Func<bool> sharing, Func<DeviceHardware?> collect, Func<bool, Func<ValueTask>, ValueTask> publish,
+        Func<DeviceHardware?> collect, Func<Func<ValueTask>, ValueTask> publish,
         CancellationToken ct)
     {
         using var tls = new SslStream(socket.GetStream());
@@ -72,14 +72,12 @@ internal static class DeviceOverviewTls
             throw new AuthenticationException("The device overview scope did not match enrollment.");
 
         ct.ThrowIfCancellationRequested();
-        bool enabled = sharing();
-        var hardware = enabled ? collect() : null;
-        var status = !enabled ? DeviceOverviewStatus.SharingOff : hardware is null
-            ? DeviceOverviewStatus.InventoryUnavailable : DeviceOverviewStatus.Snapshot;
+        var hardware = collect();
+        var status = hardware is null ? DeviceOverviewStatus.InventoryUnavailable : DeviceOverviewStatus.Snapshot;
         byte[] reply = DeviceOverviewWire.Encode(new(status, hardware));
         if (authorize(pin) != scope) throw new AuthenticationException("The device overview scope was retired.");
         ct.ThrowIfCancellationRequested();
-        await publish(enabled, () => tls.WriteAsync(reply, ct)).ConfigureAwait(false);
+        await publish(() => tls.WriteAsync(reply, ct)).ConfigureAwait(false);
         await tls.ShutdownAsync().WaitAsync(ct).ConfigureAwait(false);
     }
 

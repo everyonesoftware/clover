@@ -50,6 +50,7 @@ internal static class WindowsDeviceOverviewTests
                 bool reachable = true;
                 bool isolated = true;
                 Action? duringRead = null;
+                int? ingressChecksSinceRead = null;
                 int collections = 0;
                 var hardware = new DeviceHardware("overview fixture", null, null, null, 0, 0, 0, 0, null);
                 using var receiver = new WindowsDeviceOverview(serverState, _ => behavior == "no reverse route"
@@ -57,19 +58,20 @@ internal static class WindowsDeviceOverviewTests
                     () => { Interlocked.Increment(ref collections); duringRead?.Invoke(); return hardware; }, Network(receiving));
                 using var sender = new WindowsDeviceOverview(clientState, _ => Routes(clientState, clientRoutes, server),
                     () => throw new InvalidOperationException("A requester never collects inventory."), Network(sending));
-                await receiver.StartAsync([peer]);
-                Need(receiver.CanShare(peer), $"{behavior}: no production listener for the known enrollment.");
-                var off = await sender.RequestAsync(server, ct.Token);
-                Need(off.Status == DeviceOverviewStatus.SharingOff && collections == 0,
-                    $"{behavior}: authenticated sharing-off must not collect.");
+                using var another = create();
+                var secondPeer = new PairedDevice("Another client", DeviceOverviewTls.Pin(another), scope, false);
+                if (legacy) serverState.Save(new(secondPeer.Name, secondPeer.Fingerprint, scope, false), host);
+                else serverState.SavePeerEnrollment(new(secondPeer.Name, secondPeer.Fingerprint), host, ct.Token);
+                await receiver.StartAsync([peer, secondPeer]);
                 using var outsider = create();
                 await Reject(() => Fetch(outsider, scope, clientAddress), "unknown pin");
                 await Reject(() => Fetch(client, legacy ? Guid.Empty : Guid.NewGuid(), clientAddress), "wrong network scope");
                 await Reject(() => Fetch(client, scope, IPAddress.Parse("127.0.1.2")), "off-link source");
                 Need(collections == 0, "Rejected request collected hardware.");
-                receiver.SetSharing(peer, true);
                 var reply = await sender.RequestAsync(server, ct.Token);
-                Need(reply.Hardware == hardware && collections == 1, $"{behavior}: authorized snapshot missing.");
+                Need(reply.Hardware == hardware && collections == 1, $"{behavior}: paired peer did not receive a snapshot by default.");
+                Need((await Fetch(another, scope, clientAddress)).Hardware == hardware && collections == 2,
+                    $"{behavior}: a second directly paired peer did not receive a snapshot by default.");
                 Need(originals.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)) &&
                     Directory.GetFiles(clientDir).Length == originals.Count, "Overview rewrote enrollment or route state.");
                 if (legacy)
@@ -100,8 +102,9 @@ internal static class WindowsDeviceOverviewTests
                 reachable = true;
                 await RejectDuringRead(() => isolated = false, "ingress isolation lost during collection");
                 isolated = true;
-                await RejectDuringRead(() => receiver.SetSharing(peer, false), "consent retired during collection");
-                receiver.SetSharing(peer, true);
+                await RejectDuringRead(() => ingressChecksSinceRead = 0, "ingress lost at publication");
+                Need(ingressChecksSinceRead == 2, "Did not reach the final ingress recheck after reauthorization.");
+                ingressChecksSinceRead = null;
                 await RejectDuringRead(() =>
                 {
                     if (legacy)
@@ -117,7 +120,17 @@ internal static class WindowsDeviceOverviewTests
                 }, "same certificate re-enrolled during collection");
                 int before = collections;
                 await Reject(() => Fetch(client, scope, clientAddress), "stale admission cannot serve new enrollment");
-                Need(collections == before, "Re-enrolled peer inherited a foreground grant.");
+                Need(collections == before, "Re-enrolled peer inherited a stale foreground admission.");
+                duringRead = receiver.Dispose;
+                await Reject(() => Fetch(another, scope, clientAddress), "Devices closed during collection");
+                Need(collections == before + 1, "Did not retire the foreground surface inside the responder collection.");
+                using var probe = new TcpClient(new IPEndPoint(clientAddress, 0));
+                try
+                {
+                    await probe.ConnectAsync(serverAddress, DeviceOverviewWire.Port, ct.Token);
+                    throw new Exception("The TCP listener remained open after leaving Devices.");
+                }
+                catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionRefused) { }
                 Console.WriteLine($"PASS production overview listener and requester: {behavior}");
 
                 async Task RejectDuringRead(Action retire, string description)
@@ -129,7 +142,8 @@ internal static class WindowsDeviceOverviewTests
                 }
 
                 WindowsDeviceOverview.Network Network(PairingEndpoint ep) => new(
-                    requested => requested == mode ? [ep] : [], i => i == index && isolated,
+                    requested => requested == mode ? [ep] : [], i => i == index && isolated &&
+                        (!ingressChecksSinceRead.HasValue || ++ingressChecksSinceRead == 1),
                     // A broader route through the same interface can remain after the exact tail route disappears.
                     (i, _) => i == index && (!legacy || reachable), (s, _) => s.InterfaceIndex == index && reachable);
 
@@ -196,7 +210,6 @@ internal static class WindowsDeviceOverviewTests
                 using var receiver = new WindowsDeviceOverview(hostState, _ => throw new InvalidOperationException(), () => null,
                     new(mode => mode == PairingMode.Tailscale ? [tail] : [], _ => true, (_, _) => true, (_, _) => true));
                 await receiver.StartAsync([requester]);
-                Need(receiver.CanShare(requester), "Missing Tailscale fallback listener.");
 
                 using var lanListener = new TcpListener(lan.Scope.Address, DeviceOverviewWire.Port);
                 lanListener.Start();
@@ -215,7 +228,7 @@ internal static class WindowsDeviceOverviewTests
                 Need(lanReads >= (behavior == "post-auth LAN loss" ? 4 : 3), $"{behavior}: did not reach the intended scope check.");
                 if (expected is null)
                 {
-                    Need(failure is null && reply?.Status == DeviceOverviewStatus.SharingOff && tailReads > 0,
+                    Need(failure is null && reply?.Status == DeviceOverviewStatus.InventoryUnavailable && tailReads > 0,
                         $"{behavior}: did not fall back to the saved, pinned Tailscale route. {failure}");
                 }
                 else

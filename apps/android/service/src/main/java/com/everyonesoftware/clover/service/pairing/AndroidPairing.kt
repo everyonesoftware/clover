@@ -122,8 +122,7 @@ internal class AndroidPairing(context: Context) {
         }.toMap()
         if (enrolled.isEmpty()) return
         val key = identity.keyManager(serveChecks = true)
-        val shareablePeers = enrolled.values.mapTo(mutableSetOf()) { it.peer }
-        // Queue other workers before trust/path validation, not inside the UI's short consent gate.
+        // Queue other workers before trust/path validation, not inside the foreground publication gate.
         val replyGate = Any()
         // Incoming reachability is independent of any route this device saved to the caller.
         // Admit a source only on the accepted socket's exact link, then identify it by its TLS leaf.
@@ -141,7 +140,7 @@ internal class AndroidPairing(context: Context) {
                             enrolled[pin]?.takeIf { session.isOpen }?.let { enrollment ->
                                 runCatching { withOverviewEnrollment(enrollment, identity) { enrollment.peer } }.getOrNull()
                             }
-                        }, grant = session::token, collect = collect) { peer, answer ->
+                        }, collect = collect) { peer, answer ->
                         synchronized(replyGate) {
                             withOverviewEnrollment(enrolled.getValue(peer.fingerprint), identity) {
                                 withPath {
@@ -153,7 +152,7 @@ internal class AndroidPairing(context: Context) {
                     }
                 }
             }
-            if (listener != null) session.own(listener, shareablePeers)
+            if (listener != null) session.own(listener)
         }
         for (binding in automaticLan.bindings()) {
             listen(PairingMode.LAN, binding.local, binding.device, { binding in automaticLan.bindings() }) { remote ->
