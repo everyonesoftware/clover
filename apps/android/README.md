@@ -126,53 +126,30 @@ In Windows Clover Service, open the temporary trusted connections listener for t
 
 For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installation, pass `-e expectedHost 'Fixture PC' -e trustedPhase save -e trustedLan 10.0.2.2:48889` to instrumentation with a matching synthetic coordinator listener, optionally adding `-e trustedTailscale <Tailscale-IPv4-endpoint>` on a configured VPN. Force-stop Service between invocations to verify persistence: run phase `fallback` with LAN unreachable and Tailscale still listening, `reject` with a wrong certificate or authenticated reply at the saved LAN endpoint, or `remove` to delete only the saved LAN route. These checks do not substitute for native Windows and physical Android on a real tailnet.
 
-## Join a LAN network
+## Automatically connected devices on the local network
 
-First pair with the Windows network administrator and ask them to add this
-phone to their network. Open **Devices → LAN network → Join network**, select
-the paired administrator and choose **Join network**. Both devices must be on
-the same local network with a verified saved LAN route and Clover running on
-Windows. The phone verifies the selected pairing, both LAN addresses and its
-membership in the current signed roster before saving. Android does not create
-networks or admit other members. Both devices need a Clover version that
-supports paired join; Android requires TLS 1.3. Ordinary pairing and Tailscale
-are unchanged.
+Pair two people through **Devices → Add Device** and confirm the matching code
+on both devices. Compatible devices in the same connected group of ordinary
+pairings can appear in Devices automatically. Clover distinguishes a discovered
+device from a direct local network connection that passed a mutual identity
+check. Devices learned this way do not receive hardware overview, saved-route
+management, or other direct-pair permissions.
 
-The member list is not an online-device list. **Check connection** verifies a
-direct outgoing path, separately from an observed incoming check. While Devices
-is open, Clover syncs with the administrator and with members whose outgoing path
-it has already verified in that session. Closing Devices or losing the link
-clears verification evidence. On Android devices that cannot safely bind the
-listener to the exact interface, outgoing checks can still work but incoming
-checks are unavailable.
+Android exchanges signed pairing statements only while Devices is in the
+foreground and only on a scoped Wi-Fi or Ethernet path. Android requires TLS 1.3
+for these exchanges; if the platform cannot safely bind an inbound listener,
+it may still make outgoing checks. Forgetting a pairing changes the local trust
+graph; it does not remove the other device from someone else's pairings or
+instantly revoke every remote path. Existing pairings, saved routes and the
+retired roster files are preserved. See the
+[paired-device transitivity contract](../../contracts/paired-device-transitivity.md).
 
-Use **Leave network** in the LAN network section of **Devices** and confirm to
-clear this device's mesh state, including when the local roster cannot be read.
-This leaves the device identity, direct pairings and saved connections intact.
-It does not remove the device from the administrator's roster. To participate
-again, explicitly select the paired administrator and join while still admitted.
-
-For mixed-runtime tests, run
-`com.everyonesoftware.clover.service.pairing.LanMeshCrossRuntime` with the Android
-Service's JVM test classes, runtime app classes JAR, test resources and Kotlin
-stdlib on the JVM classpath. Arguments are `client|server PORT P12 PASSWORD
-TARGET-PIN ROSTER-FILE EXPECTED-REVISION`. Only use disposable test identities.
-The socket is loopback; the signed file is raw roster bytes. As client the
-expected revision is the reply; as server it is the request. To drive the
-production Android UI over emulator Wi-Fi, the same runner accepts `avd
-ANDROID-PIN ANDROID-IP ADMIN-PIN-FILE`. Run
-`LanMeshInteropDeviceTest#prepareOwnedIdentity` on a fresh owned emulator with
-`-e ownedMeshEmulator true` and read `files/mesh-fixture-pin` with package-scoped
-`run-as`. Start the host fixture, copy its disposable admin pin to
-`files/mesh-fixture-admin-pin` in the app via `run-as`, and run
-`LanMeshInteropDeviceTest#confirmAndSyncOverScopedWifi` with the same opt-in flag.
-The host must print its `PASS` line and the instrumented method must pass.
-This checks the explicit selection, join-only ALPN and request, safe rejection
-feedback, emulator-to-host TLS, signed third-member removal, and the foreground
-port lifecycle, not physical LAN interoperability. On the same owned emulator,
-the separate `LanMeshInteropDeviceTest#confirmedLeaveRecoversUnreadableMeshWithoutRemovingIdentityPairingOrRoutes`
-method with `-e ownedMeshEmulator true` checks cancel/confirm and durable
-preservation of pairing and routes without the host fixture.
+`PairedLanTest` checks the shared signed vectors and durable state;
+`PairedLanProtocolTest` exercises the production exchange over JVM loopback TLS.
+The existing CI `LanMeshDeviceTest` selector checks that Add Device remains and
+the separate network workflow is gone. Run `PairedLanDeviceTest` on an owned
+emulator to check the learned row and the AndroidKeyStore TLS roles. Loopback
+or emulator tests do not replace the physical three-device LAN gate.
 
 ## Application updates
 

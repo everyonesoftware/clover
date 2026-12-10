@@ -4,6 +4,7 @@ using Clover.Service.Pairing;
 
 LocalSystemVolumeTests.Run();
 DeviceOverviewWindowTests.Run();
+PairedLanWindowTests.Run();
 
 // Execute the real controller and posted callbacks through a portable semantic view.
 foreach (string outcome in new[] { "Peer", "Empty", "Failed read" })

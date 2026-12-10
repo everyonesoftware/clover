@@ -32,7 +32,7 @@ internal static class Program
             string pairingDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Everyonesoftware", "Clover", "pairing");
             var pairing = new PairingManager(pairingDirectory);
-            var controller = new TrayController(pairing.LanMesh.RunServiceAsync);
+            var controller = new TrayController(pairing.PairedLan.RunServiceAsync);
             using var tray = new NativeTrayWindow(controller, pairing);
             var stopRegistration = ThreadPool.RegisterWaitForSingleObject(stopEvent, (_, _) => tray.RequestQuit(), null, Timeout.Infinite, true);
             try

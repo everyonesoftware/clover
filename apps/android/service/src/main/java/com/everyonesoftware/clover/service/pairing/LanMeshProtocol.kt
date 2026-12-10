@@ -71,7 +71,7 @@ internal object LanMeshProtocol {
     }
 
     @SuppressLint("CustomX509TrustManager") // Admission is pinned to an exact leaf, not a public CA identity.
-    private fun <T> exchange(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
+    internal fun <T> exchange(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
         client: Boolean, admits: (String) -> Boolean, configure: (SSLSocket) -> Unit, alpn: String = LanMeshWire.ALPN,
         operate: (SSLSocket, String) -> T): T {
         val local = sha256(certificate.encoded).hex()

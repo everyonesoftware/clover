@@ -1,20 +1,14 @@
 # Clover acceptance checklist
 
-## Three-device LAN mesh (physical acceptance pending)
+## Automatic peer introductions (physical acceptance pending)
 
-These checks require two Windows PCs and a physical Android phone, with Tailscale and other relay paths excluded from the test. A compile, loopback test or emulator result is not physical acceptance.
+Use two Windows PCs and a physical Android phone on an isolated test profile and trusted LAN with peer traffic allowed. Use Windows 11 for Android TLS 1.3 interoperability and Android API 29+ with scoped ingress capability. Tailscale may remain connected; verify actual test traffic stays on Ethernet/Wi-Fi. Do not disable the firewall or bypass Clover approval. See the [protocol](../contracts/paired-device-transitivity.md).
 
-- [ ] Preflight: use a disposable Clover profile/installation on each device and a trusted LAN that permits peer connections (guest isolation off). Use Windows 11 for Android TLS 1.3 interoperability, and Android API 29 or newer with a device that permits scoped TCP listening. Keep each LAN mesh screen in the foreground. Record the executable and confirm private-network consent if Windows prompts for TCP 48558; do not disable the firewall or bypass either device's Clover approval. See the [LAN mesh contract](../contracts/lan-mesh.md).
-- [ ] Explicitly join the first Windows PC to the test network managed by the second PC, without promoting any existing pairings.
-- [ ] Add the phone on the second PC with confirmation on both devices. The first PC discovers membership without a second approval and distinguishes an unverified path from a verified path.
-- [ ] Take the second PC offline before the first PC attempts to reach the phone. Verify a new mutually authenticated direct LAN connection in both directions and confirm no forwarding through the second PC.
-- [ ] Restart and verify saved membership. Reject older revisions and invalid signatures; never treat an endpoint hint as identity proof.
-
-### Paired join and admin listener regression
-
-- [ ] On TOWER and the phone, select the already paired and admitted FRAMEWORK and choose **Join network** without copying or pasting anything. Keep the joining screen open, but close FRAMEWORK's Devices window so that only Clover in the tray remains running. Verify the joined roster on each. Repeat after a normal Clover restart on FRAMEWORK without opening its Devices window. For previously admitted but not joined devices, remove and re-admit on the upgraded admin without forgetting the direct pairing.
-- [ ] Quit Clover on FRAMEWORK and confirm a new join cannot complete. Reopen Clover and retry without changing firewall settings or clearing pairings. A removed member with an ordinary pairing must still be denied.
-- [ ] Once TOWER and the phone are joined and have the same roster, take FRAMEWORK offline and run the two directional direct checks. Do not treat closing Devices as taking FRAMEWORK offline in a build with the tray listener.
+- [ ] Update all three devices. Check that **Devices** opens normally and there is no separate LAN Mesh action or Android LAN network panel. Existing direct pairings remain.
+- [ ] Pair TOWER with FRAMEWORK and the phone with FRAMEWORK via **Add Device**, with approval on both sides. Do not pair TOWER with the phone. Keep Devices open on the phone and Windows tray services running.
+- [ ] TOWER and the phone learn about each other in ordinary Devices. Learned devices expose no hardware or route management reserved for paired devices.
+- [ ] After both have learned each other, quit Clover on FRAMEWORK or disconnect it. Reopen Devices on TOWER and the phone to get fresh verification evidence, and verify their direct LAN connections in both directions, without FRAMEWORK's traffic or approval.
+- [ ] Restart and verify durable introductions. Forget a direct pairing on a disposable profile and check propagation: a peer without a remaining trusted path disappears; an alternate path may keep it listed. Reject older or forged updates; seeing a device does not prove reachability.
 
 ## Historical storage acceptance (retired)
 

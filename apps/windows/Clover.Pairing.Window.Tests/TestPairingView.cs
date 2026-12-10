@@ -8,6 +8,12 @@ internal sealed class TestPairingView : IPairingView
     internal const string PeersName = "Devices", Adapters = "This PC’s adapter and IPv4 address";
     public void AddLocalDeviceRow() => Peers.Add("This Device");
     public void ShowLocalDevice() => Label("This Device", PairingArea.Detail, PairingTextStyle.Heading);
+    public void ShowLearnedDevice(PairedLanDevice device)
+    {
+        learnedStatus ??= Label("", PairingArea.Detail);
+        learnedStatus.Text = device.Subtitle;
+    }
+    private IPairingText? learnedStatus;
     public void ShowPairedDevice(string name, string hardwareNotice)
     {
         Label(name, PairingArea.Detail, PairingTextStyle.Heading);
@@ -70,6 +76,7 @@ internal sealed class TestPairingView : IPairingView
 
     public void ClearDetails()
     {
+        learnedStatus = null;
         hardwareStatus = hardwareModel = null;
         menuOpen = false;
         controls.RemoveAll(control => control.Area is PairingArea.Detail or PairingArea.DetailCommands or PairingArea.Overview);
@@ -80,6 +87,7 @@ internal sealed class TestPairingView : IPairingView
 
     private void Reset()
     {
+        learnedStatus = null;
         hardwareStatus = hardwareModel = null;
         focused = null;
         menuOpen = false;
@@ -205,6 +213,11 @@ internal sealed class TestPairingView : IPairingView
         public event Action? SelectionChanged;
         public void Clear() { labels.Clear(); SelectedIndex = -1; }
         public void Add(string label) => labels.Add(label);
+        public void ReplaceLearned(int start, IReadOnlyList<PairedLanDevice> peers)
+        {
+            labels.RemoveRange(start, labels.Count - start);
+            labels.AddRange(peers.Select(p => p.Name));
+        }
     }
     private sealed class TestInput : IPairingInput { public string Text { get; set; } = ""; }
 }

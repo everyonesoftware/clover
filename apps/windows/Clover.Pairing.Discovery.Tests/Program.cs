@@ -24,6 +24,7 @@ using Clover.Service.Pairing;
     ("manual resolution filters candidates and opens an owned TCP client", TestTcp),
     ("TCP admission requires the exact local destination subnet", TestTcpAdmission),
     ("manual IPv4 literal skips DNS", TestTcpLiteral),
+    ("final scoped connect rejection never dials and reports unavailable", TestFinalConnectRejection),
     ("manual clover endpoint uses the embedded TCP port", TestCustomPort),
     ("manual address validation and deadline", TestManualRejections),
     ("Tailscale adapter is identified, isolated and revalidated", TestTailscale),
@@ -54,6 +55,20 @@ if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TE
 }
 
 static IPAddress Ip(string text) => IPAddress.Parse(text);
+
+static async Task TestFinalConnectRejection()
+{
+    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+        .GetIPProperties().GetIPv4Properties().Index;
+    var scope = new PairingLanScope(Ip("127.0.73.1"), 24, index);
+    using var listener = new TcpListener(Ip("127.0.73.2"), 0);
+    listener.Start();
+    int checks = 0;
+    await Throws<NoScopedPairingRouteException>(() => PairingDiscovery.ConnectAsync("127.0.73.2", () => [scope],
+        ((IPEndPoint)listener.LocalEndpoint).Port, TimeSpan.FromSeconds(2), CancellationToken.None,
+        PairingMode.Lan, bound => { Check(bound == scope, "Wrong bound source"); checks++; return false; }));
+    Check(checks == 1 && !listener.Pending(), "A rejected final path must not reach TCP");
+}
 
 static async Task TestRecoveryUdp()
 {
@@ -86,6 +101,7 @@ static async Task TestRecoveryUdp()
         PairingLanProtocol.PeerReply(nonce, "Clover", enrolled),
         PairingLanProtocol.CapabilityReply(Guid.NewGuid(), "Clover", enrolled, true),
         PairingLanProtocol.CapabilityReply(nonce, "Not Clover", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover paired LAN", enrolled, true),
         PairingLanProtocol.CapabilityReply(nonce, "Clover", unknown, true),
         PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, false),
     }) await replySocket.SendAsync(frame, query.RemoteEndPoint, ct.Token);
@@ -94,7 +110,7 @@ static async Task TestRecoveryUdp()
     await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
     await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
     var result = await search;
-    Check(result is [var found] && found.Address.Equals(target) && found.Fingerprint == enrolled &&
+    Check(result is [var found] && found.Name == "Clover" && found.Address.Equals(target) && found.Fingerprint == enrolled &&
         found.DiscoveryScope == source && found.AcceptsIncomingPairing == true,
         "Recovery admitted an invalid reply or discarded the valid candidate.");
 }

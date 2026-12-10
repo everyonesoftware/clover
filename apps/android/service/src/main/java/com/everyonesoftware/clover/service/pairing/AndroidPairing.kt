@@ -122,7 +122,7 @@ internal class AndroidPairing(context: Context) {
             current()
             withOverviewEnrollment(enrollment, identity) {}
             cancellation.awaitUntil(session.lanRecovery, 700)
-            session.lanRecovery.getNow(null)?.find(peer.fingerprint, initial, cancellation, scan).orEmpty()
+            session.lanRecovery.getNow(null)?.find(peer.fingerprint, initial, cancellation, scan = scan).orEmpty()
         }, probe = { route, candidate, exactLan, attempt ->
             current()
             withOverviewEnrollment(enrollment, identity) { attempt.check() }
@@ -198,11 +198,17 @@ internal class AndroidPairing(context: Context) {
         }.groupBy { it.peer.fingerprint }.mapNotNull { (pin, matches) ->
             matches.singleOrNull()?.let { pin to it }
         }.toMap()
-        if (enrolled.isEmpty()) { session.lanRecovery.complete(null); return }
+        // Older role-free pairings without route generations can use LAN address hints for the
+        // paired statement protocol, not the overview protocol or its route/hardware permissions.
+        val hintOnly = peers.filter { it.isRoleFree && it.fingerprint !in enrolled }.mapTo(hashSetOf()) { it.fingerprint }
+        if (enrolled.isEmpty() && hintOnly.isEmpty()) { session.lanRecovery.complete(null); return }
         val key = identity.keyManager(serveChecks = true)
+        fun knownHint(pin: String): Boolean = pin in hintOnly && runCatching {
+            peerTrust.enrollment(peers.single { it.fingerprint == pin }) { requireSessionIdentity(identity).fingerprint }.generation == null
+        }.getOrDefault(false)
         val recovery = LanRecovery(session, automaticLan, vpn, identity.fingerprint.hex(),
             allowedNetwork = { it !in overviewBlocked }) { pin ->
-            enrolled[pin]?.let { runCatching { withOverviewEnrollment(it, identity) {} }.isSuccess } == true
+            enrolled[pin]?.let { runCatching { withOverviewEnrollment(it, identity) {} }.isSuccess } == true || knownHint(pin)
         }
         if (!session.ownResource(recovery)) return
         // Queue other workers before trust/path validation, not inside the foreground publication gate.
@@ -242,14 +248,14 @@ internal class AndroidPairing(context: Context) {
             return listener
         }
         for (binding in automaticLan.bindings().take(6)) {
-            val listener = listen(PairingMode.LAN, binding.local, binding.device,
+            val listener = if (enrolled.isEmpty()) null else listen(PairingMode.LAN, binding.local, binding.device,
                 { binding.network !in overviewBlocked && binding in automaticLan.bindings() }) { remote ->
                 val scope = automaticLan.select(remote)?.takeIf(binding::matches) ?: return@listen null
                 OverviewIngress({ automaticLan.select(remote) == scope }, { lost -> automaticLan.monitorIngress(scope, remote, lost) })
             }
-            if (listener != null) recovery.respond(binding, listener)
+            if (listener != null || hintOnly.isNotEmpty()) recovery.respond(binding, listener) { hintOnly.any(::knownHint) }
         }
-        vpn.binding()?.let { binding ->
+        vpn.binding()?.takeIf { enrolled.isNotEmpty() }?.let { binding ->
             listen(PairingMode.TAILSCALE, binding.local, binding.device,
                 { binding.network !in overviewBlocked && vpn.binding() == binding }) { remote ->
                 val scope = vpn.ingress(remote)?.takeIf(binding::matches) ?: return@listen null

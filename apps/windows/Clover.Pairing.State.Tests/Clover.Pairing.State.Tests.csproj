@@ -7,7 +7,7 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="../Clover.Service/Pairing/LanMesh*.cs;../Clover.Service/Pairing/WindowsLanMesh.cs" Link="%(Filename)%(Extension)" />
+    <Compile Include="../Clover.Service/Pairing/PairedLan*.cs" Link="%(Filename)%(Extension)" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <Compile Include="../Clover.Service/Pairing/PairingProtocol.cs" Link="PairingProtocol.cs" />
     <Compile Include="../Clover.Service/Pairing/PairingQrOffer.cs" Link="PairingQrOffer.cs" />

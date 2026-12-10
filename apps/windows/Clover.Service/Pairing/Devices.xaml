@@ -140,38 +140,7 @@
     <StackPanel x:Name="DeviceStatus" Grid.Row="1" Grid.ColumnSpan="3" AutomationProperties.LiveSetting="Polite" />
     <Button x:Name="SettingsButton" Grid.Row="2" HorizontalAlignment="Left" Content="Settings"
             Style="{StaticResource ServiceSecondaryButton}" />
-    <Button x:Name="MeshButton" Grid.Row="2" HorizontalAlignment="Right" Content="LAN mesh"
-            Style="{StaticResource ServiceSecondaryButton}" />
   </Grid>
-  <ScrollViewer x:Name="MeshSection" Visibility="Collapsed" Padding="20"
-                HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
-    <StackPanel Spacing="12">
-      <Button x:Name="BackFromMesh" Content="Back to Devices" Style="{StaticResource ServiceSecondaryButton}" />
-      <TextBlock Text="LAN mesh" FontSize="26" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level1" />
-      <TextBlock Text="An optional same-LAN connection test. Membership does not grant file or device access. Keep Clover running on the administrator and Devices open on other members for direct checks." TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
-      <TextBlock x:Name="MeshSummary" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" AutomationProperties.LiveSetting="Polite" />
-      <TextBlock x:Name="MeshNotice" TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" AutomationProperties.LiveSetting="Polite" />
-      <StackPanel x:Name="MeshEnrollment" Visibility="Collapsed" Spacing="8">
-        <ComboBox x:Name="MeshBinding" Header="Local LAN address" MinWidth="220" />
-        <Button x:Name="MeshCreate" Content="Create network" Style="{StaticResource ServiceSecondaryButton}" />
-        <ComboBox x:Name="MeshJoinPeer" Header="Paired administrator" MinWidth="220" />
-        <Button x:Name="MeshJoin" Content="Join network" Style="{StaticResource ServiceSecondaryButton}" />
-      </StackPanel>
-      <StackPanel x:Name="MeshRoster" Visibility="Collapsed" Spacing="8">
-        <TextBlock Text="Members" Style="{StaticResource ServiceLabel}" FontWeight="SemiBold" AutomationProperties.HeadingLevel="Level2" />
-        <ListView x:Name="MeshMembers" SelectionMode="Single" MaxHeight="280" AutomationProperties.Name="LAN mesh members and direct verification statuses" />
-        <Button x:Name="MeshCheck" Content="Check connection" Style="{StaticResource ServiceSecondaryButton}" />
-        <StackPanel x:Name="MeshAdmin" Visibility="Collapsed" Spacing="8">
-          <TextBlock Text="Pair on both devices and verify a LAN route first. After admission, the other device can select this administrator and join while Clover is running." TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
-          <Button x:Name="MeshRefreshCandidates" Content="Find eligible paired devices" Style="{StaticResource ServiceSecondaryButton}" />
-          <ComboBox x:Name="MeshCandidate" Header="Eligible paired device" MinWidth="220" />
-          <Button x:Name="MeshAdmit" Content="Admit selected device" Style="{StaticResource ServiceSecondaryButton}" />
-          <Button x:Name="MeshRemove" Content="Remove from network" Style="{StaticResource ServiceSecondaryButton}" />
-        </StackPanel>
-        <Button x:Name="MeshResetLocal" Style="{StaticResource ServiceSecondaryButton}" />
-      </StackPanel>
-    </StackPanel>
-  </ScrollViewer>
   <ScrollViewer x:Name="WorkflowSection" Visibility="Collapsed" Padding="20"
                 HorizontalScrollMode="Disabled" HorizontalScrollBarVisibility="Disabled" HorizontalContentAlignment="Stretch">
     <StackPanel Spacing="12">

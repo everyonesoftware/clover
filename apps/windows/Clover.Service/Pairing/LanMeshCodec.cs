@@ -36,8 +36,7 @@ internal static class LanMeshCodec
         return Sign(identity, Convert.ToHexString(network), 1, new LanMeshMember[] { new(Pin(identity), name, address) });
     }
 
-    internal static bool ValidAddress(IPAddress address) => address.GetAddressBytes() is
-        [> 0 and < 224, _, _, _] and not ([127, _, _, _] or [169, 254, _, _] or [100, >= 64 and <= 127, _, _]);
+    internal static bool ValidAddress(IPAddress address) => PairingLanStatementSecurity.ValidAddress(address);
 
     internal static LanMeshRoster Sign(X509Certificate2 identity, string network, uint revision, IEnumerable<LanMeshMember> entries)
     {
@@ -57,7 +56,7 @@ internal static class LanMeshCodec
         stream.WriteByte((byte)members.Length);
         foreach (var member in members)
         {
-            if (member.Pin.Length != 64 || !ValidName(member.Name) || !ValidAddress(member.Address)) throw Invalid();
+            if (member.Pin.Length != 64 || !ValidName(member.Name) || !PairingLanStatementSecurity.ValidAddress(member.Address)) throw Invalid();
             var name = Utf8.GetBytes(member.Name);
             stream.Write(Convert.FromHexString(member.Pin));
             stream.WriteByte((byte)name.Length);
@@ -99,7 +98,7 @@ internal static class LanMeshCodec
             try { name = Utf8.GetString(reader.Take(nameLength)); }
             catch (DecoderFallbackException) { throw Invalid(); }
             var address = new IPAddress(reader.Take(4));
-            if (!ValidName(name) || !ValidAddress(address)) throw Invalid();
+            if (!ValidName(name) || !PairingLanStatementSecurity.ValidAddress(address)) throw Invalid();
             members[i] = new(pin, name, address);
         }
         int bodyLength = reader.Offset;
@@ -107,9 +106,7 @@ internal static class LanMeshCodec
         if (reader.Offset != packet.Length) throw Invalid();
         try
         {
-            var certificate = new AsnReader(der.ToArray(), AsnEncodingRules.DER);
-            RequireDer(certificate.ReadSequence(), depth: 0);
-            certificate.ThrowIfNotEmpty();
+            PairingLanStatementSecurity.RequireLeafDer(der);
             using var cert = X509CertificateLoader.LoadCertificate(der);
             using var rsa = cert.GetRSAPublicKey();
             var admin = Pin(cert);
@@ -118,37 +115,6 @@ internal static class LanMeshCodec
             return new(packet.ToArray(), Convert.ToHexString(network), revision, admin, members);
         }
         catch (Exception error) when (error is AsnContentException or CryptographicException) { throw Invalid(); }
-    }
-
-    // The certificate provider may accept BER. Require DER framing, sizes and
-    // SET ordering independently before hashing or verifying the exact leaf bytes.
-    private static void RequireDer(AsnReader reader, int depth)
-    {
-        if (depth > 16) throw Invalid();
-        while (reader.HasData)
-        {
-            var tag = reader.PeekTag();
-            if (tag.IsConstructed)
-            {
-                if (tag.HasSameClassAndValue(Asn1Tag.SetOf)) RequireDer(reader.ReadSetOf(), depth + 1);
-                else if (tag.TagClass != TagClass.Universal || tag.HasSameClassAndValue(Asn1Tag.Sequence))
-                    RequireDer(reader.ReadSequence(tag), depth + 1);
-                else throw Invalid();
-            }
-            else if (tag.TagClass == TagClass.Universal)
-            {
-                switch ((UniversalTagNumber)tag.TagValue)
-                {
-                    case UniversalTagNumber.Integer: _ = reader.ReadIntegerBytes(); break;
-                    case UniversalTagNumber.ObjectIdentifier: _ = reader.ReadObjectIdentifier(); break;
-                    case UniversalTagNumber.Boolean: _ = reader.ReadBoolean(); break;
-                    case UniversalTagNumber.BitString: _ = reader.ReadBitString(out _); break;
-                    case UniversalTagNumber.Null: reader.ReadNull(); break;
-                    default: _ = reader.ReadEncodedValue(); break;
-                }
-            }
-            else _ = reader.ReadEncodedValue();
-        }
     }
 
     internal static string Export(LanMeshRoster roster) => InvitationPrefix + Convert.ToBase64String(roster.Packet.Span);

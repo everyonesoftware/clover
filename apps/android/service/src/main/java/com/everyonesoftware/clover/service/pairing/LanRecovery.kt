@@ -28,12 +28,19 @@ internal fun scopedUdpIngress(fd: Int, device: String, index: Int, allowFilter: 
 internal object RecoveryPackets {
     const val PORT = 48557
     private val version = PeerLanPackets.Version.CAPABILITY
+    private const val PAIRED_HINT = "Clover paired LAN"
     fun query() = PeerLanPackets.Query(UUID.randomUUID(), version)
     fun answer(bytes: ByteArray, pin: String): ByteArray? = PeerLanPackets.readQuery(bytes)
         ?.takeIf { it.version == version }?.let { PeerLanPackets.answer(it, "Clover", pin, true) }
+    fun pairedAnswer(bytes: ByteArray, pin: String): ByteArray? = PeerLanPackets.readQuery(bytes)
+        ?.takeIf { it.version == version }?.let { PeerLanPackets.answer(it, PAIRED_HINT, pin, true) }
     fun hint(bytes: ByteArray, query: PeerLanPackets.Query, allowed: (String) -> Boolean): String? =
         PeerLanPackets.readReply(bytes, mapOf(version to query))?.takeIf {
             it.name == "Clover" && it.acceptsIncomingPairing == true && allowed(it.fingerprint)
+        }?.fingerprint
+    fun pairedHint(bytes: ByteArray, query: PeerLanPackets.Query, allowed: (String) -> Boolean): String? =
+        PeerLanPackets.readReply(bytes, mapOf(version to query))?.takeIf {
+            it.name == PAIRED_HINT && it.acceptsIncomingPairing == true && allowed(it.fingerprint)
         }?.fingerprint
 }
 
@@ -64,7 +71,7 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
     private val sockets = mutableSetOf<DatagramSocket>()
     private val scanGate = Any()
     private var closed = false
-    private data class Hint(val pin: String, val address: InetAddress, val binding: AutomaticLanPath.Binding)
+    private data class Hint(val pin: String, val address: InetAddress, val binding: AutomaticLanPath.Binding, val pairedOnly: Boolean)
     data class Candidate(val route: SavedConnection, val path: AutomaticLanPath.Scope)
     private var hints = emptySet<Hint>()
     private var expires = 0L
@@ -104,12 +111,14 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
         socket.close()
     }
 
-    fun respond(binding: AutomaticLanPath.Binding, listener: OverviewListener) {
-        if (!live(binding) || listener.finished.isDone) return
+    fun respond(binding: AutomaticLanPath.Binding, listener: OverviewListener?,
+        pairedLanHint: () -> Boolean = { false }) {
+        fun available() = live(binding) && (listener?.finished?.isDone == false || pairedLanHint())
+        if (!available()) return
         val receiver = runCatching { openSocket(binding, true) }.getOrNull() ?: return
         val sender = runCatching { openSocket(binding, false) }.getOrElse { release(receiver); return }
         val stop = { release(receiver); release(sender) }
-        listener.finished.whenComplete { _, _ -> stop() }
+        if (listener != null && !pairedLanHint()) listener.finished.whenComplete { _, _ -> stop() }
         try {
             responders.execute {
                 val bytes = ByteArray(PeerLanPackets.SIZE + 1)
@@ -117,14 +126,19 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
                 var sent = 0
                 val broadcast = broadcast(binding)
                 try {
-                    while (live(binding) && !listener.finished.isDone) {
+                    while (available()) {
                         val packet = receiveRecoveryDatagram(receiver, bytes, binding.index, binding.local, broadcast) ?: continue
                         if (packet.length != PeerLanPackets.SIZE) continue
-                        val reply = RecoveryPackets.answer(bytes.copyOf(packet.length), localPin) ?: continue
+                        val query = bytes.copyOf(packet.length)
+                        // Recovery's existing `Clover` capability must continue to mean TCP 48556.
+                        val hasOverview = listener?.finished?.isDone == false
+                        val reply = if (hasOverview) RecoveryPackets.answer(query, localPin)
+                            else if (pairedLanHint()) RecoveryPackets.pairedAnswer(query, localPin) else null
+                        if (reply == null) continue
                         val now = SystemClock.elapsedRealtime()
                         if (now - window >= 1000) { window = now; sent = 0 }
                         if (sent >= 8 || !binding.matches(path.select(packet.address))) continue
-                        if (!listener.finished.isDone && live(binding)) {
+                        if (live(binding) && (if (hasOverview) listener?.finished?.isDone == false else pairedLanHint())) {
                             sender.send(DatagramPacket(reply, reply.size, packet.address, packet.port))
                             sent++
                         }
@@ -137,7 +151,7 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
     }
 
     /** Per-surface coalescing. No address sweep; target only existing literal routes and link broadcasts. */
-    fun find(pin: String, previous: List<SavedConnection>, cancel: PairingCancellation,
+    fun find(pin: String, previous: List<SavedConnection>, cancel: PairingCancellation, pairedHints: Boolean = false,
         scan: () -> Boolean): List<Candidate> = synchronized(scanGate) {
         cancel.check()
         if (!session.isOpen) throw ConnectionRejected()
@@ -175,8 +189,12 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
                         } catch (_: IOException) { null } ?: continue
                         if (--budget < 0) break
                         if (packet.length != PeerLanPackets.SIZE) continue
-                        val peer = RecoveryPackets.hint(bytes.copyOf(packet.length), query, allowed) ?: continue
-                        if (live(binding) && binding.matches(path.select(packet.address))) found.add(Hint(peer, packet.address, binding))
+                        val payload = bytes.copyOf(packet.length)
+                        val recovery = RecoveryPackets.hint(payload, query, allowed)
+                        val peer = recovery ?: RecoveryPackets.pairedHint(payload, query, allowed) ?: continue
+                        if (live(binding) && binding.matches(path.select(packet.address))) {
+                            found.add(Hint(peer, packet.address, binding, pairedOnly = recovery == null))
+                        }
                     }
                 }
                 if (session.isOpen) {
@@ -186,10 +204,13 @@ internal class LanRecovery(private val session: ForegroundOverview, private val 
                 }
             } finally { scanners.forEach { release(it.second) } }
         }
-        return@synchronized hints.asSequence().filter { it.pin == pin && session.isOpen && allowed(it.pin) && live(it.binding) }
+        return@synchronized hints.asSequence().filter {
+            (pairedHints || !it.pairedOnly) && it.pin == pin && session.isOpen && allowed(it.pin) && live(it.binding)
+        }
             .mapNotNull { hint ->
                 val scope = path.select(hint.address)?.takeIf(hint.binding::matches) ?: return@mapNotNull null
-                Candidate(SavedConnection(PairingMode.LAN, checkNotNull(hint.address.hostAddress), DeviceOverview.PORT), scope)
+                val port = if (hint.pairedOnly) PairedLanProtocol.PORT else DeviceOverview.PORT
+                Candidate(SavedConnection(PairingMode.LAN, checkNotNull(hint.address.hostAddress), port), scope)
             }.distinctBy { it.route }.take(3).toList()
     }
 

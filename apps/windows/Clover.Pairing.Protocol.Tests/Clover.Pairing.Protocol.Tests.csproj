@@ -8,6 +8,8 @@
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Include="../Clover.Service/Pairing/PairedLan*.cs" Link="%(Filename)%(Extension)" />
+    <None Include="../../../contracts/paired-device-vectors.tsv" Link="paired-device-vectors.tsv" CopyToOutputDirectory="IfDifferent" />
     <Compile Include="../Clover.Service/TrayController.cs" Link="TrayController.cs" />
     <Compile Include="../Clover.Service/Pairing/LanMesh*.cs;../Clover.Service/Pairing/WindowsLanMesh.cs;../Clover.Service/Pairing/PairingIdentity.cs" Link="%(Filename)%(Extension)" />
     <None Include="../../../contracts/lan-mesh-vectors.tsv" Link="lan-mesh-vectors.tsv" CopyToOutputDirectory="IfDifferent" />

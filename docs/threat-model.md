@@ -5,7 +5,7 @@
 - [Pairing](../contracts/peer-enrollment.md) binds approval to the device identities and the current encrypted session. Discovery does not establish trust; both devices must approve.
 - [Saved route recovery](../contracts/route-recovery.md) requires scoped, mutually authenticated connections to the expected paired identity. Reject mismatches and stale routes rather than retrying on an unscoped connection.
 - No storage API, file access or replication is offered. Windows installation lifecycle controls are local. Keep native update verification separate from device trust.
-- [LAN mesh](../contracts/lan-mesh.md) is opt-in. A directly paired admin must sign membership; a pasted invitation is not sufficient without a live pinned exchange. Both ends authenticate the expected leaves; an address hint does not authorize connectivity. Physical acceptance remains separate from replay, membership and wrong-identity fixture checks.
+- In the [automatic-introduction test](../contracts/paired-device-transitivity.md), role-free pairings intentionally connect wider trust groups. Require both signed claims for forwarded links and a pinned live connection before reporting verification. Learned devices do not acquire direct-pair privileges. Removing one pairing is not global revocation if another path remains. Physical acceptance remains separate from fixture checks.
 
 ## Historical local-storage threat model
 

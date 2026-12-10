@@ -2,7 +2,6 @@ package com.everyonesoftware.clover.service.pairing.ui
 
 import android.Manifest
 import android.app.AlertDialog
-import androidx.annotation.RequiresApi
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.pm.PackageManager
@@ -46,13 +45,7 @@ import androidx.core.view.WindowInsetsCompat
 import com.everyonesoftware.clover.service.R
 import com.everyonesoftware.clover.service.updates.ServiceUpdateView
 import com.everyonesoftware.clover.service.pairing.AndroidPairing
-import com.everyonesoftware.clover.service.pairing.AndroidLanMesh
-import com.everyonesoftware.clover.service.pairing.LanMeshSession
-import com.everyonesoftware.clover.service.pairing.LanMeshSessions
-import com.everyonesoftware.clover.service.pairing.PairingEnrollment
-import com.everyonesoftware.clover.service.pairing.MeshJoinResult
-import com.everyonesoftware.clover.service.pairing.MeshOutgoing
-import com.everyonesoftware.clover.service.pairing.MeshView
+import com.everyonesoftware.clover.service.pairing.AndroidPairedLan
 import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
@@ -70,6 +63,7 @@ import com.everyonesoftware.clover.service.pairing.PairingPortError
 import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
 import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
+import com.everyonesoftware.clover.service.pairing.LearnedPairedDevice
 import com.everyonesoftware.clover.service.pairing.ManualLanRequest
 import com.everyonesoftware.clover.service.pairing.ManualLanStatus
 import com.everyonesoftware.clover.service.pairing.NearbyLanRequest
@@ -93,7 +87,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 class PairingActivity : ComponentActivity() {
-    private enum class Page { DEVICES, DEVICE_OVERVIEW, MESH_JOIN, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
+    private enum class Page { DEVICES, DEVICE_OVERVIEW, SETTINGS, NEARBY, SCAN, CONNECTION_FORM, CONNECTION_WORK, LISTENER_FORM }
     private data class PeerFeedback(val peer: PairingPeer, val message: String)
 
     private lateinit var backend: PairingBackend
@@ -113,13 +107,14 @@ class PairingActivity : ComponentActivity() {
     private var overview: ThisDeviceView? = null
     private var closeOverview: (() -> Unit)? = null
     private var selectedPeer: PairingPeer? = null
-    private var foregroundOverview: ForegroundOverview? = null
-    private var meshSession: LanMeshSession? = null
-    private var meshPanel: LinearLayout? = null
-    private var meshRendered: Pair<MeshView, Boolean>? = null
-    private var refreshMeshJoin: (() -> Unit)? = null
-    private var meshLeaveDialog: AlertDialog? = null
-    private var observedMeshLeave: CompletableFuture<Boolean>? = null
+    @Volatile private var foregroundOverview: ForegroundOverview? = null
+    private var pairedLan: AutoCloseable? = null
+    private var pairedLanGeneration = 0
+    private var pairedLanRows: LinearLayout? = null
+    private var learnedDevices: List<LearnedPairedDevice> = emptyList()
+    private var renderedLearned: List<LearnedPairedDevice>? = null
+    private var pairedRowPins = emptySet<String>()
+
     private var networkWatch: AutoCloseable? = null
     private var networkWatchGeneration = 0
     private val overviewMain = Handler(Looper.getMainLooper())
@@ -154,7 +149,6 @@ class PairingActivity : ComponentActivity() {
                 when (page) {
                     Page.DEVICES -> closeOverview?.invoke() ?: finish()
                     Page.DEVICE_OVERVIEW -> closeOverview?.invoke()
-                    Page.MESH_JOIN -> cancelMeshJoin()
                     Page.SETTINGS -> devices(visibleNotice)
                     Page.NEARBY -> if (nearbyAttempt == null) devices() else stopNearby()
                     Page.SCAN -> backFromPeerScan()
@@ -188,15 +182,14 @@ class PairingActivity : ComponentActivity() {
             devices(notice)
         }
         startServingOverview()
-        startMesh()
+        startPairedLan()
         resumeHardware?.invoke()
     }
 
     override fun onPause() {
         resumed = false
+        stopPairedLan()
         stopServingOverview()
-        stopMesh()
-        if (page == Page.MESH_JOIN) devices(reopenPeer = null)
         cancelHardwareRequest()
         overview?.takeIf { selectedPeer != null }?.showPeer(R.string.paired_overview_unavailable)
         if (nearbyAttempt != null) stopNearby()
@@ -211,8 +204,8 @@ class PairingActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        stopPairedLan()
         stopServingOverview()
-        stopMesh()
         cancelHardwareRequest()
         addDeviceView?.close()
         stopScanner()
@@ -296,14 +289,13 @@ class PairingActivity : ComponentActivity() {
                         open(row, detail)
                     }
                 }
+                pairedRowPins = peers.orEmpty().mapTo(hashSetOf()) { it.fingerprint }
                 if (supported) {
-                    meshPanel = LinearLayout(this).apply {
+                    pairedLanRows = LinearLayout(this).apply {
                         orientation = LinearLayout.VERTICAL
-                        setPadding(0, dp(18), 0, 0)
                         content.addView(this, LinearLayout.LayoutParams(-1, -2))
                     }
-                    meshRendered = null
-                    renderMesh()
+                    renderLearnedDevices()
                 }
                 if (overview == null) reopenOverview?.invoke()
             }
@@ -412,212 +404,40 @@ class PairingActivity : ComponentActivity() {
         if (moveFocus) view.backButton.requestFocus()
     }
 
-    private fun startMesh() {
-        if (Build.VERSION.SDK_INT < 29 || !resumed || !meshPage(page)) return
-        val leaving = LanMeshSessions.leaving
-        if (leaving != null) observeMeshLeave(leaving)
-        else if (meshSession?.isOpen != true) {
-            meshSession = LanMeshSessions.start({ AndroidLanMesh(applicationContext) }) {
-                overviewMain.post {
-                    if (meshSession?.isOpen != true) startMesh()
-                    renderMesh()
-                }
+    private fun startPairedLan() {
+        if (Build.VERSION.SDK_INT < 29 || !resumed || !devicesPage(page) || pairedLan != null) return
+        val start = backend.startPairedLan ?: return
+        val owner = ++pairedLanGeneration
+        pairedLan = start({ foregroundOverview }) { learned ->
+            overviewMain.post {
+                if (!resumed || isFinishing || isDestroyed || owner != pairedLanGeneration || !devicesPage(page)) return@post
+                learnedDevices = learned
+                renderLearnedDevices()
             }
         }
-        renderMesh()
     }
 
-    private fun stopMesh() {
-        meshLeaveDialog?.dismiss()
-        meshLeaveDialog = null
-        if (Build.VERSION.SDK_INT >= 29) meshSession?.close()
-        meshSession = null
-        renderMesh()
+    private fun stopPairedLan() {
+        pairedLanGeneration++
+        pairedLan?.close()
+        pairedLan = null
+        learnedDevices = emptyList()
+        renderLearnedDevices()
     }
 
-    private fun meshPage(page: Page) = page == Page.DEVICES || page == Page.DEVICE_OVERVIEW || page == Page.MESH_JOIN
+    private fun devicesPage(page: Page) = page == Page.DEVICES || page == Page.DEVICE_OVERVIEW
 
-    private fun renderMesh() {
-        if (Build.VERSION.SDK_INT < 29) return
-        if (page == Page.MESH_JOIN) refreshMeshJoin?.invoke()
-        val panel = meshPanel?.takeIf { page == Page.DEVICES } ?: return
-        val leaving = LanMeshSessions.leaving != null
-        val view = meshSession?.takeIf { it.isOpen }?.view ?: MeshView()
-        val rendered = view to leaving
-        if (rendered == meshRendered) return
-        meshRendered = rendered
-        val oldFocus = panel.findFocus()?.tag as? String
+    private fun renderLearnedDevices() {
+        val panel = pairedLanRows?.takeIf { page == Page.DEVICES } ?: return
+        val devices = learnedDevices.filterNot { it.pin in pairedRowPins }
+        if (devices == renderedLearned) return
+        renderedLearned = devices
         panel.removeAllViews()
-        panel.addView(label(getString(R.string.mesh_title), 21f, bold = true).apply { ViewCompat.setAccessibilityHeading(this, true) })
-        when {
-            leaving -> status(R.string.mesh_leaving, panel)
-            view.loading -> status(R.string.pairing_loading, panel)
-            view.unavailable -> status(R.string.mesh_state_unavailable, panel)
-            view.revision == null -> {
-                text(getString(R.string.mesh_opt_in), 14f, panel)
-                deviceAction(R.string.mesh_join, container = panel) { showMeshJoin() }.apply {
-                    tag = "mesh-join"
-                    if (tag == oldFocus) requestFocus()
-                }
-            }
-            else -> {
-                text(getString(R.string.mesh_revision, view.revision), 14f, panel)
-                status(if (view.listening) R.string.mesh_listener_ready else R.string.mesh_listener_unavailable, panel)
-                for (member in view.rows) {
-                    val title = when {
-                        member.local -> getString(R.string.mesh_local, member.name)
-                        member.admin -> getString(R.string.mesh_admin, member.name)
-                        else -> member.name
-                    }
-                    panel.addView(label(title, 16f, bold = true))
-                    if (member.local) continue
-                    status(when (member.outgoing) {
-                        MeshOutgoing.UNKNOWN -> R.string.mesh_outgoing_unknown
-                        MeshOutgoing.CHECKING -> R.string.mesh_outgoing_checking
-                        MeshOutgoing.UNAVAILABLE -> R.string.mesh_outgoing_unavailable
-                        MeshOutgoing.VERIFIED -> R.string.mesh_outgoing_verified
-                    }, panel)
-                    status(if (member.inbound) R.string.mesh_inbound_verified else R.string.mesh_inbound_unknown, panel)
-                    deviceAction(R.string.mesh_check, container = panel) { meshSession?.checkPeer(member.pin) }.apply {
-                        contentDescription = getString(R.string.mesh_check_peer, member.name)
-                        tag = member.pin
-                        if (tag == oldFocus) requestFocus()
-                    }
-                }
-            }
+        for (device in devices) {
+            val status = getString(if (device.verified) R.string.paired_lan_verified else R.string.paired_lan_unverified)
+            // Learned peers are display-only: never adapt them to a PairingPeer or open a paired inspector.
+            compactRow(R.drawable.ic_pairing_lan, device.name, status, container = panel)
         }
-        if (!leaving && (view.revision != null || view.unavailable)) {
-            val session = meshSession ?: return
-            deviceAction(R.string.mesh_leave, container = panel) { confirmMeshLeave(session) }.apply {
-                tag = "mesh-leave"
-                if (tag == oldFocus) requestFocus()
-            }
-        }
-    }
-
-    @RequiresApi(29)
-    private fun confirmMeshLeave(session: LanMeshSession) {
-        if (!resumed || meshLeaveDialog != null || meshSession !== session) return
-        meshLeaveDialog = AlertDialog.Builder(this)
-            .setTitle(R.string.mesh_leave_title)
-            .setMessage(R.string.mesh_leave_help)
-            .setNegativeButton(R.string.mesh_cancel, null)
-            .setPositiveButton(R.string.mesh_leave) { _, _ ->
-                if (resumed && page == Page.DEVICES && meshSession === session) {
-                    observeMeshLeave(LanMeshSessions.leave(session))
-                    renderMesh()
-                }
-            }.setOnDismissListener { meshLeaveDialog = null }.show()
-    }
-
-    private fun observeMeshLeave(leaving: CompletableFuture<Boolean>) {
-        if (observedMeshLeave === leaving) return
-        observedMeshLeave = leaving
-        val owner = java.lang.ref.WeakReference(this)
-        leaving.whenComplete { cleared, _ ->
-            owner.get()?.overviewMain?.post { owner.get()?.meshLeaveSettled(leaving, cleared == true) }
-        }
-    }
-
-    private fun meshLeaveSettled(leaving: CompletableFuture<Boolean>, cleared: Boolean) {
-        if (observedMeshLeave !== leaving || isDestroyed || isFinishing) return
-        observedMeshLeave = null
-        val notice = if (cleared) R.string.mesh_left else R.string.mesh_leave_failed
-        when {
-            resumed && page == Page.DEVICES -> devices(notice)
-            resumed && page == Page.MESH_JOIN -> devices(notice, reopenPeer = null)
-            !resumed && page == Page.DEVICES -> resumeNotice = notice
-            else -> startMesh()
-        }
-    }
-
-    private fun showMeshJoin() {
-        if (!resumed || Build.VERSION.SDK_INT < 29) return
-        val session = meshSession?.takeIf { it.isOpen && LanMeshSessions.leaving == null } ?: return
-        layout(Page.MESH_JOIN, R.string.mesh_join)
-        val owner = content
-        text(getString(R.string.mesh_join_help), 15f)
-        val group = android.widget.RadioGroup(this).apply { owner.addView(this, LinearLayout.LayoutParams(-1, -2)) }
-        val empty = status(R.string.mesh_join_route_needed)
-        val feedback = text("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
-        val submit = deviceAction(R.string.mesh_join, filled = true) {}
-        var choices: List<PairingEnrollment>? = null
-        var busy = false
-        val rows = mutableMapOf<Int, PairingEnrollment>()
-        fun updateControls() {
-            for (id in rows.keys) group.findViewById<View>(id).isEnabled = !busy
-            submit.isEnabled = !busy && rows[group.checkedRadioButtonId] != null
-        }
-        group.setOnCheckedChangeListener { _, _ -> updateControls() }
-        fun refreshChoices() {
-            if (busy) return
-            val current = session.view.joinChoices
-            if (current == choices) return
-            val selected = rows[group.checkedRadioButtonId]
-            val focused = rows[group.findFocus()?.id]
-            choices = current
-            group.clearCheck()
-            group.removeAllViews()
-            rows.clear()
-            val names = current.groupingBy { it.peer.name }.eachCount()
-            for (choice in current) {
-                val peer = choice.peer
-                val row = android.widget.RadioButton(this).apply {
-                    id = View.generateViewId()
-                    text = if (names[peer.name] == 1) peer.name
-                    else getString(R.string.mesh_join_distinct_peer, peer.name, peer.fingerprint.takeLast(8))
-                    setTextColor(getColor(R.color.service_text))
-                    minHeight = dp(48)
-                }
-                rows[row.id] = choice
-                group.addView(row, android.widget.RadioGroup.LayoutParams(-1, -2))
-                if (selected == choice) group.check(row.id)
-                if (focused == choice) row.requestFocus()
-            }
-            empty.visibility = if (current.isEmpty()) View.VISIBLE else View.GONE
-            updateControls()
-        }
-        refreshMeshJoin = ::refreshChoices
-        refreshChoices()
-        submit.setOnClickListener {
-            val selected = rows[group.checkedRadioButtonId] ?: return@setOnClickListener
-            if (busy) return@setOnClickListener
-            feedback.setText(R.string.mesh_join_checking)
-            busy = true
-            updateControls()
-            if (!session.join(selected) { result ->
-                runOnUiThread {
-                    if (page != Page.MESH_JOIN || content !== owner || meshSession !== session || !resumed) return@runOnUiThread
-                    if (result == MeshJoinResult.JOINED) devices(R.string.mesh_joined, reopenPeer = null)
-                    else {
-                        feedback.setText(when (result) {
-                            MeshJoinResult.ROUTE_NEEDED -> R.string.mesh_join_route_needed
-                            MeshJoinResult.NOT_ADMITTED -> R.string.mesh_not_admitted
-                            MeshJoinResult.ADMIN_PAIRING_MISSING -> R.string.mesh_admin_pairing_missing
-                            MeshJoinResult.UNAVAILABLE -> R.string.mesh_join_unavailable
-                            MeshJoinResult.AUTHENTICATION -> R.string.mesh_join_authentication
-                            MeshJoinResult.CONFIRMATION -> R.string.mesh_join_confirmation
-                            MeshJoinResult.STATE_ERROR -> R.string.mesh_join_state_error
-                            MeshJoinResult.JOINED -> R.string.mesh_joined
-                        })
-                        busy = false
-                        refreshChoices()
-                        updateControls()
-                    }
-                }
-            }) {
-                feedback.setText(R.string.mesh_join_busy)
-                busy = false
-                refreshChoices()
-                updateControls()
-            }
-        }
-        button(R.string.mesh_cancel) { cancelMeshJoin() }
-    }
-
-    private fun cancelMeshJoin() {
-        stopMesh()
-        devices(reopenPeer = null)
     }
 
     private fun startServingOverview() {
@@ -1302,16 +1122,18 @@ class PairingActivity : ComponentActivity() {
         stopScanner()
         cancelHardwareRequest()
         resumeHardware = null
-        if (next != Page.DEVICES && next != Page.DEVICE_OVERVIEW) stopServingOverview()
-        if (!meshPage(next)) stopMesh()
-        meshPanel = null
-        meshRendered = null
-        refreshMeshJoin = null
+        if (!devicesPage(next)) {
+            stopPairedLan()
+            stopServingOverview()
+        }
+        pairedLanRows = null
+        renderedLearned = null
+        pairedRowPins = emptySet()
         overview = null
         closeOverview = null
         page = next
         startServingOverview()
-        startMesh()
+        startPairedLan()
         visibleNotice = null
         generation++
         content = LinearLayout(this).apply {
@@ -1578,7 +1400,10 @@ class PairingActivity : ComponentActivity() {
                 listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
                 requestOverview = pairing::requestOverview, recoverOverview = pairing::recoverPeerOverview,
-                watchOverviewNetworks = pairing::watchOverviewNetworks, serveOverview = { surface ->
+                watchOverviewNetworks = pairing::watchOverviewNetworks,
+                startPairedLan = { overview, changed ->
+                    if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context, overview, changed) else AutoCloseable {}
+                }, serveOverview = { surface ->
                     pairing.serveOverviews(surface) { runCatching { LocalDeviceSpecs.readShareable(context) }.getOrNull() }
                 })
         }
@@ -1609,6 +1434,7 @@ internal class PairingBackend(
     val serveOverview: (ForegroundOverview) -> Unit = {},
     val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
+    val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit) -> AutoCloseable)? = null,
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

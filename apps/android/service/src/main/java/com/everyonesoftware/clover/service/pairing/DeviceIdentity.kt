@@ -10,6 +10,7 @@ import java.security.KeyStore
 import java.security.Principal
 import java.security.PrivateKey
 import java.security.SecureRandom
+import java.security.Signature
 import java.security.cert.X509Certificate
 import java.util.Date
 import javax.net.ssl.X509KeyManager
@@ -17,6 +18,14 @@ import javax.security.auth.x500.X500Principal
 
 internal class DeviceIdentity private constructor(val certificate: X509Certificate, private val key: PrivateKey) {
     val fingerprint: ByteArray = sha256(certificate.encoded)
+
+    fun signPairedLan(body: ByteArray): ByteArray = Signature.getInstance("SHA256withRSA/PSS").run {
+        // The digest-specific AndroidKeyStore operation uses the digest for MGF1 and its size for the salt.
+        // Never export the key or fall back to a raw RSA primitive. The resulting packet is verified before commit.
+        initSign(key)
+        update(body)
+        sign()
+    }
 
     // An empty/unrelated accepted-issuer list is normal for this enrollment protocol.
     // There is only one local TLS identity, selected for RSA client authentication.

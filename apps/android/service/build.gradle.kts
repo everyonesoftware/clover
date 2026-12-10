@@ -8,6 +8,7 @@ android {
  kotlinOptions { jvmTarget = "17" }
  sourceSets["main"].jniLibs.srcDir(layout.buildDirectory.dir("generated/descriptorLibs"))
  sourceSets["androidTest"].assets.srcDir(layout.buildDirectory.dir("update-fixtures"))
+ sourceSets["androidTest"].assets.srcDir("src/test/resources") // Public TLS fixtures; never product assets.
 }
 tasks.withType<Test>().configureEach {
  val vectors = rootProject.file("../../contracts/route-recovery-vectors.json")
@@ -16,6 +17,9 @@ tasks.withType<Test>().configureEach {
  val meshVectors = rootProject.file("../../contracts/lan-mesh-vectors.tsv")
  inputs.file(meshVectors)
  systemProperty("clover.meshVectors", meshVectors.absolutePath)
+ val pairedLanVectors = rootProject.file("../../contracts/paired-device-vectors.tsv")
+ inputs.file(pairedLanVectors)
+ systemProperty("clover.pairedLanVectors", pairedLanVectors.absolutePath)
 }
 
 // Scoped network sockets require ingress binding, UDP filters and packet metadata.

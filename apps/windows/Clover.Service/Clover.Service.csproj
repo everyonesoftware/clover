@@ -20,6 +20,7 @@
     <ApplicationManifest>app.manifest</ApplicationManifest>
   </PropertyGroup>
   <ItemGroup>
+    <Compile Remove="Pairing/LanMesh*.cs;Pairing/WindowsLanMesh.cs" />
     <PackageReference Include="ZXing.Net" Version="0.16.11" />
     <PackageReference Include="Velopack" Version="1.2.161" />
     <PackageReference Include="EveryoneSoftware.WindowsCommon" Version="[0.1.15]" />

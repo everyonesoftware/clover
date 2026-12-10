@@ -3,9 +3,6 @@ package com.everyonesoftware.clover.service.pairing
 import android.net.ConnectivityManager
 import android.view.View
 import android.view.ViewGroup
-import android.view.inspector.WindowInspector
-import android.widget.Button
-import android.widget.EditText
 import android.widget.TextView
 import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
@@ -13,246 +10,229 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.filters.SdkSuppress
 import androidx.test.platform.app.InstrumentationRegistry
 import com.everyonesoftware.clover.service.pairing.ui.PairingActivity
+import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
 import java.io.File
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.KeyStore
+import java.security.Signature
+import java.security.cert.X509Certificate
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertThrows
-import org.junit.Assert.assertTrue
+import java.util.concurrent.atomic.AtomicInteger
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.X509KeyManager
+import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
+/** Kept at the existing exact CI instrumentation target. */
 @RunWith(AndroidJUnit4::class)
 @SdkSuppress(minSdkVersion = 29)
 class LanMeshDeviceTest {
-    @Test fun joinWithoutAQualifiedPairingOffersNoTextEntryOrSubmit() {
+    @Test fun devicesKeepsAddDeviceAndRetiresTheSeparateNetworkWorkflow() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File(context.noBackupFilesDir, "clover-lan-mesh-v1")
-        assertFalse(file.exists())
+        val before = file.takeIf { it.isFile }?.readBytes()
         ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
-            scenario.awaitText("Join network", click = true)
+            scenario.awaitView { it.contentDescription == "Add device" && it.isEnabled }
+            scenario.awaitView { it is TextView && it.text == "This Device" }
             scenario.onActivity { activity ->
-                val views = activity.window.decorView.children()
-                assertFalse("Join must not accept pasted text", views.any { it is EditText })
-                assertFalse(views.filterIsInstance<Button>().any { it.text == "Join network" && it.isEnabled })
+                assertFalse("The separate LAN network card must not render", activity.window.decorView.descendants()
+                    .filterIsInstance<TextView>().any { it.text in listOf("Join network", "Leave network", "LAN network") })
             }
-            scenario.awaitText("A verified local network route to a paired device is needed.")
         }
-        assertFalse(file.exists())
+        assertArrayEquals(before, file.takeIf { it.isFile }?.readBytes())
     }
-
 }
 
-/** Explicitly opt-in: populate and delete only disposable mesh state on a task-owned emulator. */
 @RunWith(AndroidJUnit4::class)
 @SdkSuppress(minSdkVersion = 29)
-class LanMeshInteropDeviceTest {
-    private val context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val arguments get() = InstrumentationRegistry.getArguments()
-    private val meshFile get() = File(context.noBackupFilesDir, "clover-lan-mesh-v1")
-
-    @Test fun confirmedLeaveRecoversUnreadableMeshWithoutRemovingIdentityPairingOrRoutes() {
-        assumeTrue("Requires a fresh, explicitly owned emulator.", arguments.getString("ownedMeshEmulator") == "true")
-        assertFalse(meshFile.exists())
-        val local = DeviceIdentity.load(createIfMissing = true).fingerprint
-        val trusted = PeerTrust(context)
-        assertTrue(trusted.read { local }.isEmpty())
-        val peer = PairingPeer("Fixture peer", "A".repeat(64), emptyNetwork)
-        val enrollment = trusted.save(local, peer, null)
-        val route = SavedConnection(PairingMode.LAN, "192.168.12.13", AutomaticRouteSetup.PORT)
-        val routes = ConnectionStore(context)
-        val invalid = byteArrayOf(1, 2, 3)
-        try {
-            routes.savePeer(enrollment, PairingCancellation(), listOf(route)) { }
-            meshFile.writeBytes(invalid)
-            ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
-                scenario.awaitText("Leave network", click = true)
-                scenario.clickMeshDialogButton(android.R.id.button2)
-                assertTrue(meshFile.readBytes().contentEquals(invalid))
-                val watchStarted = CompletableFuture<Unit>()
-                val retireWatch = CompletableFuture<Unit>()
-                // Hold a different foreground's startup across activity recreation. Leave must
-                // retire it before deleting even though the activity that confirmed has gone away.
-                val other = checkNotNull(LanMeshSessions.start({
-                    object : LanMeshBackend by AndroidLanMesh(context) {
-                        override fun watch(changed: () -> Unit): AutoCloseable {
-                            watchStarted.complete(Unit)
-                            retireWatch.join()
-                            return AutoCloseable {}
-                        }
-                    }
-                }, {}))
-                try {
-                    watchStarted.get(5, TimeUnit.SECONDS)
-                    scenario.awaitText("Leave network", click = true)
-                    scenario.clickMeshDialogButton(android.R.id.button1)
-                    scenario.recreate()
-                    scenario.awaitText(context.getString(com.everyonesoftware.clover.service.R.string.mesh_leaving))
-                    scenario.onActivity { activity ->
-                        assertFalse(activity.window.decorView.children().filterIsInstance<Button>().any {
-                            it.text == "Join network" || it.text == "Leave network"
-                        })
-                    }
-                    assertTrue(meshFile.readBytes().contentEquals(invalid))
-                } finally {
-                    val leaving = LanMeshSessions.leaving
-                    retireWatch.complete(Unit)
-                    other.close()
-                    leaving?.get(5, TimeUnit.SECONDS)
-                }
-                scenario.awaitText("Left the LAN network on this device.")
-                scenario.awaitText("Join network")
-            }
-            assertFalse(meshFile.exists())
-            assertTrue(DeviceIdentity.load(createIfMissing = false).fingerprint.contentEquals(local))
-            assertEquals(enrollment, PeerTrust(context).enrollment(peer) { local })
-            assertEquals(listOf(route), ConnectionStore(context).readPeer(enrollment))
-        } finally {
-            meshFile.delete()
-            routes.retirePeer(enrollment)
-            trusted.remove({ local }, peer.fingerprint)
+class PairedLanDeviceTest {
+    @Test fun learnedRowHasNoPairedActionsAndLateVerificationCannotRenderAfterPause() {
+        val closed = AtomicInteger()
+        val callbacks = mutableListOf<(List<LearnedPairedDevice>) -> Unit>()
+        val fixture = LearnedPairedDevice("a".repeat(64), "Learned device", false)
+        val previous = PairingActivity.backendFactory
+        PairingActivity.backendFactory = {
+            PairingBackend({ emptyList() }, startPairedLan = { _, publish ->
+                callbacks += publish
+                publish(listOf(fixture))
+                AutoCloseable { closed.incrementAndGet() }
+            })
         }
+        try {
+            ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
+                scenario.awaitView { it is TextView && it.text == "Discovered · LAN not verified" }
+                scenario.onActivity { activity ->
+                    val label = activity.window.decorView.descendants().filterIsInstance<TextView>().single { it.text == fixture.name }
+                    val row = (label.parent as View).parent as ViewGroup
+                    assertFalse(row.isClickable)
+                    assertFalse(row.descendants().any { it.isClickable || it.contentDescription == "Options for ${fixture.name}" })
+                    callbacks.single()(listOf(fixture.copy(verified = true)))
+                }
+                scenario.awaitView { it is TextView && it.text == "Direct LAN connection verified" }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                assertEquals(1, closed.get())
+                callbacks.single()(listOf(fixture.copy(verified = true)))
+                scenario.moveToState(Lifecycle.State.RESUMED)
+                scenario.awaitView { it is TextView && it.text == "Discovered · LAN not verified" }
+                scenario.onActivity { activity ->
+                    callbacks.first()(listOf(fixture.copy(verified = true)))
+                    assertFalse(activity.window.decorView.descendants().filterIsInstance<TextView>().any { it.text == "Direct LAN connection verified" })
+                }
+                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                scenario.onActivity { activity ->
+                    assertFalse(activity.window.decorView.descendants().filterIsInstance<TextView>().any { it.text == "Direct LAN connection verified" })
+                }
+            }
+        } finally { PairingActivity.backendFactory = previous }
     }
 
-    @Test fun prepareOwnedIdentity() {
-        assumeTrue("Requires a fresh, explicitly owned emulator.", arguments.getString("ownedMeshEmulator") == "true")
-        assertFalse(meshFile.exists())
+    @Test fun protectedIdentitySignsPersistsAndAuthenticatesBothNativeTlsRoles() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val identity = DeviceIdentity.load(createIfMissing = true)
+        val secret = "fixture-pass".toCharArray()
+        val fixture = KeyStore.getInstance("PKCS12").apply {
+            instrumentation.context.assets.open("peer-exchange/receiver.p12").use { load(it, secret) }
+        }
+        val alias = fixture.aliases().nextElement()
+        val leaf = fixture.getCertificate(alias) as X509Certificate
+        val fixtureKey = fixture.getKey(alias, secret) as java.security.PrivateKey
+        val keyManager = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).run {
+            init(fixture, secret)
+            keyManagers.filterIsInstance<X509KeyManager>().single()
+        }
+        val a = identity.fingerprint.hex()
+        val b = sha256(leaf.encoded).hex()
+        val directory = java.nio.file.Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "paired-lan-").toFile()
+        val file = File(directory, "statements")
+        try {
+            val store = PairedLanStore(file)
+            val addr = InetAddress.getByAddress(byteArrayOf(10, 0, 2, 16))
+            val packet = store.local(identity.certificate, "Protected Android", listOf(addr), setOf(b), identity::signPairedLan)
+            assertArrayEquals(packet.bytes(), PairedLanStore(file).read(identity.certificate).getValue(a).bytes())
+            val other = PairedLanWire.signed(PairedLanWire.body(leaf, 1, "Fixture", emptyList(), setOf(a))) { bytes ->
+                Signature.getInstance("SHA256withRSA/PSS").run { initSign(fixtureKey); update(bytes); sign() }
+            }
+            fun exchange(androidServes: Boolean) {
+                val loop = InetAddress.getLoopbackAddress()
+                ServerSocket(0, 1, loop).use { listener ->
+                    listener.soTimeout = 4_000
+                    val server = CompletableFuture.runAsync {
+                        listener.accept().use { raw ->
+                            raw.soTimeout = 4_000
+                            PairedLanProtocol.server(raw, if (androidServes) identity.keyManager(true) else keyManager,
+                                if (androidServes) identity.certificate else leaf, { it == if (androidServes) b else a }, {}, accept = { peer, request, reply ->
+                                assertEquals(peer, request.single().pin)
+                                reply(listOf(if (androidServes) packet else other))
+                            })
+                        }
+                    }
+                    Socket(loop, listener.localPort).use { raw ->
+                        raw.soTimeout = 4_000
+                        val expected = if (androidServes) a else b
+                        PairedLanProtocol.client(raw, if (androidServes) keyManager else identity.keyManager(),
+                            if (androidServes) leaf else identity.certificate, expected, { it == expected }, {},
+                            { listOf(if (androidServes) other else packet) }, { peer, reply -> assertEquals(peer, reply.single().pin) })
+                    }
+                    server.get(6, TimeUnit.SECONDS)
+                }
+            }
+            exchange(androidServes = false)
+            exchange(androidServes = true)
+        } finally { directory.deleteRecursively() }
+    }
+}
+
+@RunWith(AndroidJUnit4::class)
+@SdkSuppress(minSdkVersion = 29)
+class PairedLanScopedDeviceTest {
+    private val instrumentation get() = InstrumentationRegistry.getInstrumentation()
+    private val context get() = instrumentation.targetContext
+
+    private fun requireOwned() = assumeTrue("Requires a disposable owned AVD and host fixture",
+        InstrumentationRegistry.getArguments().getString("ownedPairedLanEmulator") == "true")
+
+    @Test fun prepareFixture() {
+        requireOwned()
         assertFalse(File(context.noBackupFilesDir, "clover-peer-trust-v1").exists())
         val identity = DeviceIdentity.load(createIfMissing = true)
-        File(context.filesDir, "mesh-fixture-pin").writeText(identity.fingerprint.hex())
+        File(context.filesDir, "paired-lan-fixture-pin").writeText(identity.fingerprint.hex())
     }
 
-    @Test fun confirmAndSyncOverScopedWifi() {
-        assumeTrue("Requires a fresh, explicitly owned emulator.", arguments.getString("ownedMeshEmulator") == "true")
-        val local = DeviceIdentity.load(createIfMissing = false).fingerprint
-        val trusted = PeerTrust(context)
-        val admin = PairingPeer("Admin", File(context.filesDir, "mesh-fixture-admin-pin").readText(), emptyNetwork)
-        val manager = context.getSystemService(ConnectivityManager::class.java)
-        val lan = AutomaticLanPath(manager, PairingVpn(manager))
-        val remote = InetAddress.getByAddress(byteArrayOf(10, 0, 2, 2))
-        val scope = checkNotNull(lan.select(remote))
-        val guest = scope.local
-        assertFalse(meshFile.exists())
-        assertTrue(trusted.read { local }.isEmpty())
+    @Test fun learnsThenVerifiesWithoutTheIntroducerOverTheScopedWifiPath() {
+        requireOwned()
+        val identity = DeviceIdentity.load(createIfMissing = false)
+        val trust = PeerTrust(context)
         val routes = ConnectionStore(context)
-        val enrollment = trusted.save(local, admin, null)
-        val noLan = trusted.save(local, PairingPeer("Tailscale only", "A".repeat(64), emptyNetwork), null)
-        val offLink = trusted.save(local, PairingPeer("Off link", "B".repeat(64), emptyNetwork), null)
-        val capability = ScopedRouteListener.openMesh(guest, scope.device, { false }, { true }) { _, _ -> error("No input") }
-        val canListen = capability != null
-        capability?.close()
+        assertTrue(trust.read { identity.fingerprint }.isEmpty())
+        val legacy = File(context.noBackupFilesDir, "clover-lan-mesh-v1")
+        val graph = File(context.noBackupFilesDir, "clover-paired-lan-v1")
+        val marker = File(context.filesDir, "paired-lan-fixture-ready")
+        assertFalse(legacy.exists() || graph.exists() || marker.exists())
+        val obsolete = byteArrayOf(7, 2, 5)
+        legacy.writeBytes(obsolete)
+        val fixture = KeyStore.getInstance("PKCS12").apply {
+            instrumentation.context.assets.open("peer-exchange/receiver.p12").use { load(it, "fixture-pass".toCharArray()) }
+        }
+        val pin = sha256(fixture.getCertificate(fixture.aliases().nextElement()).encoded).hex()
+        val enrollment = trust.save(identity.fingerprint, PairingPeer("Fixture introducer", pin, emptyNetwork), null)
+        val route = SavedConnection(PairingMode.LAN, "10.0.2.2", AutomaticRouteSetup.PORT)
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val path = AutomaticLanPath(cm, PairingVpn(cm))
+        val scope = checkNotNull(path.select(InetAddress.getByAddress(byteArrayOf(10, 0, 2, 2))))
+        fun claim() = ScopedRouteListener.openPairedLan(scope.local, scope.device, { false }, { true }) { _, _ -> }
+        val eligibleListener = claim()?.let { it.close(); it.finished.get(4, TimeUnit.SECONDS); true } ?: false
         try {
-            routes.savePeer(enrollment, PairingCancellation(), listOf(SavedConnection(PairingMode.LAN, "10.0.2.2", 48555))) { }
-            routes.savePeer(noLan, PairingCancellation(), listOf(SavedConnection(PairingMode.TAILSCALE, "100.80.2.3", 48555))) { }
-            routes.savePeer(offLink, PairingCancellation(), listOf(SavedConnection(PairingMode.LAN, "192.168.88.91", 48555))) { }
+            routes.savePeer(enrollment, PairingCancellation(), listOf(route)) { }
             ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
-                scenario.awaitText("Join network", click = true)
-                scenario.onActivity { activity ->
-                    val views = activity.window.decorView.children()
-                    assertEquals(listOf("Admin"), views.filterIsInstance<android.widget.RadioButton>().map { it.text.toString() }.toList())
-                    assertFalse(views.any { it is EditText })
-                    assertFalse(views.filterIsInstance<Button>().single { it.text == "Join network" }.isEnabled)
-                }
-                scenario.awaitText("Admin", click = true)
-                assertFalse(meshFile.exists())
-                fun failure(feedback: Int) {
-                    scenario.awaitText("Join network", click = true)
-                    scenario.awaitText(context.getString(feedback))
-                    assertFalse(meshFile.exists())
-                }
-                failure(com.everyonesoftware.clover.service.R.string.mesh_join_authentication)
-                failure(com.everyonesoftware.clover.service.R.string.mesh_join_authentication)
-                failure(com.everyonesoftware.clover.service.R.string.mesh_not_admitted)
-                failure(com.everyonesoftware.clover.service.R.string.mesh_join_confirmation)
-                failure(com.everyonesoftware.clover.service.R.string.mesh_join_confirmation)
-                scenario.awaitText("Join network", click = true)
-                scenario.awaitText("Members · revision 2")
-                scenario.awaitText("Members · revision 3")
-                scenario.awaitText("Offline member")
-                scenario.awaitText("From this device: not verified")
-                scenario.awaitText(if (canListen) "This device can receive checks while Devices is open."
-                    else "Unable to receive checks on this local network.")
-                scenario.onActivity { activity ->
-                    activity.window.decorView.children().filterIsInstance<Button>().single {
-                        it.contentDescription == "Check connection to Admin"
-                    }.performClick()
-                }
-                scenario.awaitText("From this device: checking…")
-                scenario.awaitText("From this device: verified this session")
-                scenario.awaitText("Members · revision 4")
-                scenario.onActivity { activity ->
-                    assertFalse(activity.window.decorView.children().filterIsInstance<TextView>().any { it.text == "Offline member" })
-                }
-                scenario.awaitText("To this device: no check received")
-                assertEquals(4L, LanMeshStore(meshFile, trusted).read { local }!!.revision)
-                assertEquals(setOf(admin, noLan.peer, offLink.peer), trusted.read { local }.toSet())
-                fun claim() = ScopedRouteListener.openMesh(guest, scope.device, { false }, { true }) { _, _ -> }
-                if (canListen) {
-                    assertEquals(null, claim()?.also { it.close() })
-                    scenario.moveToState(Lifecycle.State.CREATED)
-                    var reopened = false
-                    repeat(40) {
-                        if (!reopened) {
-                            reopened = claim()?.let { it.close(); true } ?: false
-                            if (!reopened) Thread.sleep(50)
-                        }
+                scenario.awaitView(18) { it is TextView && it.text == "Fixture learned" }
+                scenario.awaitView { it is TextView && it.text == "Discovered · LAN not verified" }
+                if (eligibleListener) assertNull(claim()?.also { it.close() })
+                assertArrayEquals(obsolete, legacy.readBytes())
+                assertEquals(listOf(enrollment.peer), trust.read { identity.fingerprint })
+                marker.writeText("switch to the learned peer")
+                scenario.awaitView(22) { it is TextView && it.text == "Direct LAN connection verified" }
+                scenario.moveToState(Lifecycle.State.CREATED)
+                if (eligibleListener) {
+                    val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                    var released = false
+                    while (!released && System.nanoTime() < end) {
+                        released = claim()?.let { it.close(); true } ?: false
+                        if (!released) Thread.sleep(50)
                     }
-                    assertTrue("Leaving foreground must close the exact scoped port", reopened)
-                    scenario.moveToState(Lifecycle.State.RESUMED)
-                    scenario.awaitText("This device can receive checks while Devices is open.")
-                    assertEquals(null, claim()?.also { it.close() })
+                    assertTrue("Pausing released the exact scoped listener port", released)
                 }
-                scenario.awaitText("Leave network", click = true)
-                scenario.clickMeshDialogButton(android.R.id.button1)
-                scenario.awaitText("Left the LAN network on this device.")
-                assertFalse(meshFile.exists())
-                assertEquals(setOf(admin, noLan.peer, offLink.peer), trusted.read { local }.toSet())
-                if (canListen) {
-                    assertTrue("Confirmed Leave must close the exact scoped port before reporting success",
-                        claim()?.let { it.close(); true } ?: false)
-                }
-                scenario.awaitText("Join network", click = true)
-                scenario.awaitText("Admin", click = true)
-                failure(com.everyonesoftware.clover.service.R.string.mesh_join_unavailable)
             }
+            assertEquals(listOf(enrollment.peer), trust.read { identity.fingerprint })
+            assertEquals(listOf(route), routes.readPeer(enrollment))
+            val stored = PairedLanStore(graph).read(identity.certificate)
+            assertEquals(3, stored.size)
+            assertEquals(setOf(pin), stored.getValue(identity.fingerprint.hex()).neighbors)
         } finally {
-            meshFile.delete()
-            for (saved in listOf(enrollment, noLan, offLink)) {
-                routes.retirePeer(saved)
-                trusted.remove({ local }, saved.peer.fingerprint)
-            }
-            File(context.filesDir, "mesh-fixture-pin").delete()
-            File(context.filesDir, "mesh-fixture-admin-pin").delete()
+            routes.retirePeer(enrollment)
+            trust.remove({ identity.fingerprint }, pin)
+            legacy.delete()
+            marker.delete()
         }
     }
 }
 
-private fun ActivityScenario<PairingActivity>.clickMeshDialogButton(id: Int) = onActivity {
-    WindowInspector.getGlobalWindowViews().mapNotNull { root -> root.findViewById<Button>(id) }.single().performClick()
-}
-
-private fun ActivityScenario<PairingActivity>.awaitText(text: String, click: Boolean = false) {
-    repeat(180) {
+private fun ActivityScenario<PairingActivity>.awaitView(seconds: Long = 8, match: (View) -> Boolean) {
+    val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+    do {
         var found = false
-        onActivity { activity ->
-            val view = activity.window.decorView.children().filterIsInstance<TextView>().firstOrNull {
-                it.text == text && (!click || it.isEnabled && it.isClickable)
-            }
-            if (view != null) {
-                found = true
-                if (click) view.performClick()
-            }
-        }
+        onActivity { found = it.window.decorView.descendants().any(match) }
         if (found) return
-        Thread.sleep(50)
-    }
-    throw AssertionError("Missing control or status: $text")
+        Thread.sleep(25)
+    } while (System.nanoTime() < deadline)
+    throw AssertionError("Expected Devices label or action did not render")
 }
 
-private fun View.children(): Sequence<View> = sequence {
-    yield(this@children)
-    if (this@children is ViewGroup) for (index in 0 until childCount) yieldAll(getChildAt(index).children())
+private fun View.descendants(): Sequence<View> = sequence {
+    yield(this@descendants)
+    if (this@descendants is ViewGroup) for (index in 0 until childCount) yieldAll(getChildAt(index).descendants())
 }

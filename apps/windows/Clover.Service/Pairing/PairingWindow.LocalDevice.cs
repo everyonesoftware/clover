@@ -28,6 +28,15 @@ internal sealed partial class PairingWindow
             C<Border>("PeerNetworkCard").Visibility = Visibility.Visible;
         }
 
+        public void ShowLearnedDevice(PairedLanDevice device)
+        {
+            ShowDeviceSummary(device.Name, "Learned through pairing · Not directly paired", local: false);
+            C<TextBlock>("DeviceSummaryInfo").Visibility = Visibility.Visible;
+            var status = C<TextBlock>("DeviceSnapshotStatus");
+            status.Text = device.Status;
+            status.Visibility = Visibility.Visible;
+        }
+
         public void SetPairedHardware(string notice, DeviceHardware? hardware)
         {
             var status = C<TextBlock>("DeviceSnapshotStatus");

@@ -6,7 +6,7 @@ Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Ko
 
 The Browser, storage engines and their local application APIs are retired. Existing user data is not migrated, cleaned up or opened by the networking-only app. Installer/package identities and device pairing state remain distinct from the retired storage implementation.
 
-The opt-in [three-device LAN mesh](../contracts/lan-mesh.md) is implemented in development builds. One explicit Windows network admin signs a roster that Services can share without giving forwarding peers membership authority. A device can be listed before its path is verified. Peers authenticate each other on the actual path, and the admin need not be online once membership has propagated. Existing pairings are not promoted automatically. See [acceptance](acceptance.md) for the remaining physical gate.
+[Automatic peer introductions](../contracts/paired-device-transitivity.md) replace the experimental [admin-signed LAN mesh](../contracts/lan-mesh.md). Current ordinary role-free pairing links are the roots of a graph derived from signed direct-pair statements; no old mesh data is reused. Devices can appear before their paths verify. A direct mutually authenticated check does not require the introducer to be online once both endpoints have learned the graph. See [acceptance](acceptance.md) for the remaining physical gate.
 
 ## Historical storage proposal
 

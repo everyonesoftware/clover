@@ -463,7 +463,36 @@ internal sealed partial class PairingWindow
                 if (!deviceRows) { list.Items.Add(label); return; }
                 AddDeviceRow(label, "\uE770");
             }
+            public void ReplaceLearned(int start, IReadOnlyList<PairedLanDevice> peers)
+            {
+                int index = start;
+                foreach (var peer in peers)
+                {
+                    if (index < list.Items.Count && list.Items[index] is ListViewItem item && item.Tag is PairedLanDevice prior && prior.Pin == peer.Pin)
+                    {
+                        if (prior != peer && item.Content is Grid row && row.Children[1] is StackPanel text)
+                        {
+                            ((TextBlock)text.Children[0]).Text = peer.Name;
+                            ((TextBlock)text.Children[1]).Text = peer.Subtitle;
+                            AutomationProperties.SetName(item, $"{peer.Name}, {peer.Subtitle}");
+                            item.Tag = peer;
+                        }
+                    }
+                    else
+                    {
+                        var replacement = DeviceRow(peer.Name, "\uE8A7", peer.Subtitle);
+                        replacement.Tag = peer;
+                        if (index == list.Items.Count) list.Items.Add(replacement);
+                        else list.Items[index] = replacement;
+                    }
+                    index++;
+                }
+                while (list.Items.Count > index) list.Items.RemoveAt(list.Items.Count - 1);
+            }
             internal void AddDeviceRow(string label, string glyph, string? subtitle = null)
+                => list.Items.Add(DeviceRow(label, glyph, subtitle));
+
+            private static ListViewItem DeviceRow(string label, string glyph, string? subtitle)
             {
                 var row = new Grid { ColumnSpacing = 8 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -478,8 +507,8 @@ internal sealed partial class PairingWindow
                 Grid.SetColumn(text, 1);
                 row.Children.Add(text);
                 var item = new ListViewItem { Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                AutomationProperties.SetName(item, label);
-                list.Items.Add(item);
+                AutomationProperties.SetName(item, subtitle is null ? label : $"{label}, {subtitle}");
+                return item;
             }
         }
     }

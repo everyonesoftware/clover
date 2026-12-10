@@ -307,7 +307,7 @@ internal static class PairingDiscovery
     internal static async Task<IReadOnlyList<NearbyDevice>> FindAsync(IReadOnlyList<PairingLanScope> scopes,
         Func<PairingLanScope, IPAddress?> destination, int port, TimeSpan window, CancellationToken ct, bool peerMode = false,
         Func<PairingLanScope, IPAddress, string, bool>? acceptRecovery = null,
-        Func<PairingLanScope, IPAddress, bool>? sendRecovery = null)
+        Func<PairingLanScope, IPAddress, bool>? sendRecovery = null, bool acceptPairedLanHint = false)
     {
         ct.ThrowIfCancellationRequested();
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -355,7 +355,8 @@ internal static class PairingDiscovery
                         capabilityNonce, out name, out fingerprint, out accepts);
                     bool valid = capability || (peerMode ? PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name, out fingerprint)
                         : PairingLanProtocol.TryReadReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name));
-                    if (!valid || (acceptRecovery is not null && (!capability || !accepts || name != "Clover" || fingerprint is null ||
+                    bool recoveryName = name == "Clover" || (acceptPairedLanHint && name == "Clover paired LAN");
+                    if (!valid || (acceptRecovery is not null && (!capability || !accepts || !recoveryName || fingerprint is null ||
                         !acceptRecovery(scope, sender.Address, fingerprint)))) continue;
                     lock (devices)
                     {
@@ -448,7 +449,7 @@ internal static class PairingDiscovery
                 finally { if (!handedOff) client.Dispose(); }
             }
             deadline.Token.ThrowIfCancellationRequested();
-            throw lastFailure!; // At least one eligible attempt failed.
+            throw lastFailure ?? new NoScopedPairingRouteException("The selected network path is no longer available.");
         }
         catch (Exception error) when (deadline.IsCancellationRequested && error is OperationCanceledException or SocketException)
         {

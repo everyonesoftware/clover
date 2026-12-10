@@ -11,6 +11,7 @@ internal interface IPairingView
     void AddLocalDeviceRow();
     void ShowLocalDevice();
     void ShowPairedDevice(string name, string hardwareNotice);
+    void ShowLearnedDevice(PairedLanDevice device);
     void SetPairedHardware(string notice, DeviceHardware? hardware);
     void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice);
     void Clear();
@@ -49,6 +50,7 @@ internal interface IPairingList : IPairingControl
 {
     int SelectedIndex { get; set; }
     void Add(string label);
+    void ReplaceLearned(int start, IReadOnlyList<PairedLanDevice> peers);
     void Clear();
     event Action? SelectionChanged;
 }

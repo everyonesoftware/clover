@@ -3,8 +3,9 @@ namespace Clover.Service.Pairing;
 // All UI state is owned by the UI thread. Background callbacks are posted and generation-checked.
 internal sealed partial class PairingWindowController(PairingManager pairing, IPairingView view, Action<Action> post,
     Func<bool> running, Func<PairingMode, IReadOnlyList<PairingEndpoint>>? endpointInventory = null,
-    TimeProvider? timeProvider = null, Func<IDeviceOverviewSurface>? overviewFactory = null) : IDisposable
+    TimeProvider? timeProvider = null, Func<IDeviceOverviewSurface>? overviewFactory = null, IPairedLanDevices? learned = null) : IDisposable
 {
+    private readonly IPairedLanDevices? learnedDevices = learned;
     private IDeviceOverviewSurface? overview;
     private const string UncertainNotice = "Pairing could not be confirmed. Check the paired-device lists on both devices before trying again.";
     private bool open, disposed, minimized, devicesSuspended;
@@ -29,6 +30,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
     private void ResetPage()
     {
         generation++;
+        devicesPage?.RetireLearned?.Invoke();
         devicesPage?.RetireRead();
         RetireOverview();
         devicesPage = null;
@@ -50,6 +52,7 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         if (!open || minimized == value) return;
         minimized = value;
         if (devicesPage is not { } page) return; // Settings and pairing workflows keep their own lifetime.
+        if (page.RetireLearned is not null) learnedDevices?.SetDevicesAvailable(!value);
         if (value)
         {
             RetireOverview();

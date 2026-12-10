@@ -76,6 +76,8 @@ test('service networking and updater checks run before packaging without buildin
  const android = job(text, 'android');
  const mesh = windows.indexOf('Clover.Pairing.Protocol.Tests --configuration Release -- --lan-mesh');
  assert.ok(mesh >= 0 && mesh < installer, 'The separate Windows mesh harness must run before packaging');
+ const pairedLan = windows.indexOf('Clover.Pairing.Protocol.Tests --configuration Release -- --paired-lan');
+ assert.ok(pairedLan >= 0 && pairedLan < installer, 'Transitive Devices must be exercised before packaging');
  const device = android.indexOf('validate-device.sh emulator-5554');
  assert.ok(device >= 0 && device < android.indexOf('name: Build signed Android release APK'));
 });

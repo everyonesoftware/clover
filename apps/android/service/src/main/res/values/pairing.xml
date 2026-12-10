@@ -9,6 +9,8 @@
     <string name="pairing_app_name">Clover</string>
     <string name="pairing_devices">Devices</string>
     <string name="pairing_add_device">Add device</string>
+    <string name="paired_lan_unverified">Discovered · LAN not verified</string>
+    <string name="paired_lan_verified">Direct LAN connection verified</string>
 
 
     <string name="pairing_loading">Checking paired devices…</string>

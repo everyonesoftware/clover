@@ -73,10 +73,12 @@ test('service readiness and quit only use the installation lifecycle signal', ()
   assert.match(program, /ServiceLifetime\.StopEventName\(executable\)/);
   assert.match(program, /args is \["--stop"\].*ServiceLifetime\.StopBundled\(executable\)/);
   assert.match(program, /RegisterWaitForSingleObject\(stopEvent, \(_, _\) => tray\.RequestQuit\(\)/);
-  assert.match(program, /new TrayController\(pairing\.LanMesh\.RunServiceAsync\)/);
-  const mesh = source('Pairing/LanMeshWindowsJoin.cs');
-  assert.match(mesh, /StartService\(\);\s*ready\(\);\s*await Task\.Delay\(Timeout\.Infinite, token\)/);
-  assert.match(mesh, /finally \{ await StopServiceAsync\(\)\.ConfigureAwait\(false\); \}/);
+  assert.match(program, /new TrayController\(pairing\.PairedLan\.RunServiceAsync\)/);
+  assert.doesNotMatch(program, /LanMesh/);
+  const pairedLan = source('Pairing/PairedLanService.cs');
+  assert.match(pairedLan, /var listener = ReconcileAsync\(ready, life\.Token\);\s*var sync = SyncAsync\(life\.Token\);/);
+  assert.match(pairedLan, /finally \{ await Task\.WhenAll\(listeners\.Values\.Select\(DrainAsync\)\)\.ConfigureAwait\(false\); \}/);
+  assert.match(pairedLan, /listener\.Life\.Cancel\(\);\s*listener\.Socket\.Stop\(\);\s*await listener\.Run/);
 });
 test('terminal worker failure enters the same shutdown drain as Quit', () => {
   const native = source('NativeTrayWindow.cs').replaceAll('\r\n', '\n');

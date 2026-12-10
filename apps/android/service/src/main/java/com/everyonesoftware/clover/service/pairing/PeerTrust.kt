@@ -29,6 +29,11 @@ internal class PeerTrust(
 
     fun read(identity: () -> ByteArray): List<PairingPeer> = enrollments(identity).map { it.peer }
 
+    // The signed direct-neighbor set must never race an ordinary pairing save or removal.
+    fun <T> withPairedLanRoots(identity: () -> ByteArray, use: (List<PairingEnrollment>) -> T): T = synchronized(lock) {
+        use(enrollments(identity).filter { it.peer.isRoleFree })
+    }
+
     fun enrollment(peer: PairingPeer, identity: () -> ByteArray): PairingEnrollment = synchronized(lock) {
         if (!peer.isRoleFree) throw ConnectionRejected()
         enrollments(identity).singleOrNull { it.peer.fingerprint == peer.fingerprint } ?: throw ConnectionRejected()

@@ -5,6 +5,11 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Clover.Service.Pairing;
 
+if (args is ["--paired-lan"])
+{
+    await PairedLanTests.RunAsync(CreateIdentity);
+    return;
+}
 if (args is ["--lan-mesh"])
 {
     await MeshHarness.RunAsync();
@@ -54,6 +59,7 @@ await DeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
 await RouteRecoveryTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 if (args is ["--device-overview"]) return;
+await PairedLanTests.RunAsync(CreateIdentity);
 var network = Guid.NewGuid();
 await ReciprocalTrust();
 Console.WriteLine("PASS reciprocal trust after matching codes and both approvals");

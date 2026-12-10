@@ -95,6 +95,7 @@ test('The device inventory excludes retired apps and checks exact Service counts
   ['updates-restart', 'UpdateRestartTest', 5],
   ['service-pairing', 'PairingActivityTest', 39],
   ['service-lan-mesh', 'LanMeshDeviceTest', 1],
+  ['service-paired-lan', 'PairedLanDeviceTest', 2],
   ['service-overview-routes', 'OverviewRouteTest', 7],
   ['service-scoped-mdns', 'ScopedLanMdnsDeviceTest', 1],
  ]);

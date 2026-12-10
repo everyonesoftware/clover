@@ -50,6 +50,25 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         }
     }
 
+    // Hold the enrollment gate through graph authorization and publication. A
+    // local unpair cannot interleave with a statement merge or counter advance.
+    internal T WithPairedLanRoots<T>(Func<X509Certificate2, IReadOnlyList<PairingPeer>, T> use)
+    {
+        lock (gate)
+        {
+            var saved = LoadPeerEnrollments();
+            using var identity = openIdentity(false);
+            if (saved is null) return use(identity, []);
+            ValidateLocalFingerprint(saved.LocalFingerprint, identity);
+            if (saved.Peers.Count != 0 && Load() is { } legacy)
+            {
+                ValidateBinding(legacy, identity);
+                ValidateSeparateTrust(legacy.Peers, saved.Peers);
+            }
+            return use(identity, saved.Peers);
+        }
+    }
+
     internal Guid SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct)
     {
         lock (gate)
@@ -331,7 +350,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     private static bool IsFingerprint(string? value) => value is { Length: 64 } &&
         value.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
 
-    private static bool IsPeerName(string? value)
+    internal static bool IsPeerName(string? value)
     {
         if (string.IsNullOrWhiteSpace(value) || value.Length > 128 || value.AsSpan().Trim().Length != value.Length) return false;
         foreach (var rune in value.EnumerateRunes())

@@ -13,6 +13,10 @@ internal sealed partial class PairingWindowController
         internal IPairingList List { get; } = list;
         internal IReadOnlyList<PairedDevice> Peers { get; set; } = Array.Empty<PairedDevice>();
         internal PairedDevice? Selected { get; set; }
+        internal PairedLanDevice[] Learned { get; set; } = [];
+        internal PairedLanDevice? SelectedLearned { get; set; }
+        internal Action? RetireLearned { get; set; }
+        internal bool UpdatingRows { get; set; }
         internal bool Confirming { get; set; }
         internal int DetailVersion { get; set; }
         internal CancellationTokenSource? OverviewRead { get; set; }
@@ -49,10 +53,13 @@ internal sealed partial class PairingWindowController
 
         list.SelectionChanged += () =>
         {
-            if (!Current(page.Generation) || page.Confirming || attempt is not null) return;
+            if (!Current(page.Generation) || page.Confirming || page.UpdatingRows || attempt is not null) return;
             int index = list.SelectedIndex - FirstPeerIndex;
             var peer = index >= 0 && index < page.Peers.Count ? page.Peers[index] : null;
-            if (!ReferenceEquals(page.Selected, peer)) RenderDevice(page, peer);
+            int learnedIndex = index - page.Peers.Count;
+            if (learnedIndex >= 0 && learnedIndex < page.Learned.Length)
+                RenderLearned(page, page.Learned[learnedIndex]);
+            else if (page.SelectedLearned is not null || !ReferenceEquals(page.Selected, peer)) RenderDevice(page, peer);
         };
         view.AddLocalDeviceRow();
         list.SelectedIndex = LocalDeviceIndex;
@@ -77,6 +84,7 @@ internal sealed partial class PairingWindowController
                 page.Peers = devices;
                 foreach (var device in devices) page.List.Add(device.Name);
                 if (attempt is not null) return;
+                if (!peerStoreUnavailable) StartLearned(page);
                 EnsureOverview(page);
                 view.PairAction(OnCurrentPage(() => ShowAddPeers()));
                 const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
@@ -101,6 +109,62 @@ internal sealed partial class PairingWindowController
     private static bool SameDevice(PairedDevice first, PairedDevice second) =>
         first.Fingerprint == second.Fingerprint && first.NetworkId == second.NetworkId && first.IsCoordinator == second.IsCoordinator;
 
+    private void StartLearned(DevicesPage page)
+    {
+        if (learnedDevices is not { } surface) return;
+        void Changed() => post(Refresh);
+        void Refresh()
+        {
+            if (!Current(page.Generation) || attempt is not null) return;
+            var rows = surface.Devices.Where(row => !page.Peers.Any(peer => peer.Fingerprint == row.Pin)).ToArray();
+            if (page.Learned.SequenceEqual(rows)) return;
+            page.Learned = rows;
+            int start = FirstPeerIndex + page.Peers.Count;
+            int index = page.SelectedLearned is { } selected ? Array.FindIndex(rows, row => row.Pin == selected.Pin) : -1;
+            page.UpdatingRows = true;
+            try
+            {
+                page.List.ReplaceLearned(start, rows);
+                if (page.SelectedLearned is not null) page.List.SelectedIndex = index < 0 ? LocalDeviceIndex : start + index;
+            }
+            finally { page.UpdatingRows = false; }
+            if (page.SelectedLearned is not null)
+            {
+                if (index < 0) RenderDevice(page, null);
+                else if (page.SelectedLearned != rows[index])
+                {
+                    page.SelectedLearned = rows[index];
+                    view.ShowLearnedDevice(rows[index]);
+                }
+            }
+        }
+
+        surface.Changed += Changed;
+        page.RetireLearned = () =>
+        {
+            surface.Changed -= Changed;
+            surface.SetDevicesAvailable(false);
+        };
+        surface.SetDevicesAvailable(!minimized);
+        Refresh();
+    }
+
+    private void RenderLearned(DevicesPage page, PairedLanDevice peer)
+    {
+        page.RetireRead();
+        int version = ++page.DetailVersion;
+        page.Selected = null;
+        page.SelectedLearned = peer;
+        view.ClearDetails();
+        view.ShowLearnedDevice(peer);
+        view.CloseDetails(() =>
+        {
+            if (!Current(page.Generation) || page.DetailVersion != version) return;
+            page.List.SelectedIndex = LocalDeviceIndex;
+            page.List.Focus();
+        });
+    }
+
     private static bool IsCoordinatorFree(PairedDevice peer) => peer.NetworkId == Guid.Empty &&
         peer.Fingerprint.Length == 64 && peer.Fingerprint.All(c => c is >= '0' and <= '9' or >= 'A' and <= 'F');
 
@@ -113,6 +177,7 @@ internal sealed partial class PairingWindowController
         page.RetireRead();
         page.DetailVersion++;
         page.Selected = peer;
+        page.SelectedLearned = null;
         view.ClearDetails();
         if (peer is null)
         {
