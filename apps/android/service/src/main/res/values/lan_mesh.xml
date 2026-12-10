@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="mesh_title">LAN network</string>
+    <string name="mesh_opt_in">Join a network to check direct connections to its members. Pairing alone does not join a network.</string>
+    <string name="mesh_join">Join network</string>
+    <string name="mesh_join_help">First pair with the network administrator and ask them to add this device. Paste the invitation they share with you while they have Devices open on the same local network.</string>
+    <string name="mesh_invitation">Network invitation</string>
+    <string name="mesh_invalid">Invalid network invitation.</string>
+    <string name="mesh_not_admitted">Could not join. Pair with the administrator and ask them for an invitation that includes this device.</string>
+    <string name="mesh_join_checking">Checking the administrator…</string>
+    <string name="mesh_join_unavailable">Could not confirm the invitation. Check that the administrator has Devices open on this local network.</string>
+    <string name="mesh_joined">Joined the LAN network.</string>
+    <string name="mesh_cancel">Cancel</string>
+    <string name="mesh_state_unavailable">Could not open the LAN network. Check that this device is still paired with the administrator.</string>
+    <string name="mesh_revision">Members · revision %1$d</string>
+    <string name="mesh_local">%1$s (this device)</string>
+    <string name="mesh_admin">%1$s (administrator)</string>
+    <string name="mesh_listener_ready">This device can receive checks while Devices is open.</string>
+    <string name="mesh_listener_unavailable">Unable to receive checks on this local network.</string>
+    <string name="mesh_check">Check connection</string>
+    <string name="mesh_check_peer">Check connection to %1$s</string>
+    <string name="mesh_outgoing_unknown">From this device: not verified</string>
+    <string name="mesh_outgoing_checking">From this device: checking…</string>
+    <string name="mesh_outgoing_unavailable">From this device: unable to verify</string>
+    <string name="mesh_outgoing_verified">From this device: verified this session</string>
+    <string name="mesh_inbound_unknown">To this device: no check received</string>
+    <string name="mesh_inbound_verified">To this device: verified this session</string>
+</resources>

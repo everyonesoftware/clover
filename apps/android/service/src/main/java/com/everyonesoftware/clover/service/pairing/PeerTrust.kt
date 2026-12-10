@@ -39,6 +39,13 @@ internal class PeerTrust(
         action()
     }
 
+    /** Mesh bootstrap authorizes a current role-free leaf, including older role-free records without routes. */
+    fun <T> withMeshAdmin(adminPin: String, localPin: ByteArray, action: (PairingEnrollment) -> T): T = synchronized(lock) {
+        val admin = enrollments { localPin }.singleOrNull { it.peer.isRoleFree && it.peer.fingerprint == adminPin }
+            ?: throw IOException("The network administrator is not directly paired.")
+        action(admin)
+    }
+
     fun devices(legacy: PairingPeer?, identity: () -> ByteArray): PairingDevices {
         val legacyPeers = listOfNotNull(legacy)
         return try {

@@ -57,6 +57,7 @@ if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
 run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 39
+run_test service-lan-mesh "$package" "$package.pairing.LanMeshDeviceTest" 1
 run_test service-overview-routes com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.OverviewRouteTest 7
 sdk=$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')
 if [[ ! "$sdk" =~ ^[0-9]+$ ]]; then

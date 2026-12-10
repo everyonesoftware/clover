@@ -11,6 +11,8 @@ internal sealed partial class PairingManager(string directory)
 {
     private static readonly TimeSpan OfferLifetime = TimeSpan.FromMinutes(3);
     private readonly PairingState state = new(directory, allowCreate => PairingIdentity.Open(directory, allowCreate));
+    private WindowsLanMesh? lanMesh;
+    internal WindowsLanMesh LanMesh => lanMesh ??= new(directory, state, allowCreate => PairingIdentity.Open(directory, allowCreate));
     private int inProgress;
 
     internal IReadOnlyList<PairedDevice> List(out bool peerStoreUnavailable)

@@ -144,6 +144,37 @@ internal static class WindowsPairingIngress
         GetBestInterface(BinaryPrimitives.ReadUInt32LittleEndian(peer.GetAddressBytes()), out uint index) == 0 &&
         index == expected;
 
+    // MIB_IF_ROW2: do not treat a virtual Ethernet or TAP VPN as a LAN just
+    // because it owns a private subnet and advertises an on-link route.
+    [StructLayout(LayoutKind.Sequential)]
+    private unsafe struct HardwareRow
+    {
+        internal ulong Luid;
+        internal uint Index;
+        internal Guid Guid;
+        private fixed ushort alias[257], description[257];
+        internal uint PhysicalAddressLength;
+        private fixed byte physicalAddress[32], permanentAddress[32];
+        internal uint Mtu, Type, TunnelType, MediaType, PhysicalMedium, AccessType, DirectionType;
+        internal byte Flags; // InterfaceAndOperStatusFlags bit field
+        internal uint OperStatus, AdminStatus, MediaConnectState;
+        internal Guid NetworkGuid;
+        internal uint ConnectionType;
+        private fixed ulong speedsAndCounters[20];
+    }
+
+    [DllImport("iphlpapi.dll", ExactSpelling = true)]
+    private static extern uint GetIfEntry2Ex(int level, ref HardwareRow row);
+
+    internal static bool IsPhysicalLan(int index)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 15063) || index <= 0) return false;
+        const int MibIfEntryNormalWithoutStatistics = 2;
+        var row = new HardwareRow { Index = (uint)index };
+        return GetIfEntry2Ex(MibIfEntryNormalWithoutStatistics, ref row) == 0 && row.Index == (uint)index &&
+            row.Luid != 0 && row.Type is 6 or 71 && row.TunnelType == 0 && (row.Flags & 1) != 0 && row.OperStatus == 1;
+    }
+
     // IP_UNICAST_IF restricts egress only. With strong receive on all other
     // interfaces, a packet for this exact bound local IP cannot arrive on them.
     // Do not change machine settings or rely on TCP exposing the ingress index.

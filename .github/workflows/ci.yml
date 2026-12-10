@@ -203,6 +203,8 @@ jobs:
             dotnet run --project "apps/windows/Clover.Pairing.$suite.Tests" --configuration Release
             if ($LASTEXITCODE -ne 0) { throw "Windows pairing $suite assertions failed." }
           }
+          dotnet run --project apps/windows/Clover.Pairing.Protocol.Tests --configuration Release -- --lan-mesh
+          if ($LASTEXITCODE -ne 0) { throw 'Windows LAN mesh assertions failed.' }
       - name: Test Windows release and installer contracts
         run: node --test tests/windows-release.test.mjs tests/windows-updates.test.mjs
       - name: Build complete native Windows installer and update inventory

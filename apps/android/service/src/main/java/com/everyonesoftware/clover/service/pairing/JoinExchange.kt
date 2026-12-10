@@ -138,6 +138,7 @@ internal class PairingCancellation {
     private val lostNetwork = AtomicReference<IOException?>()
     private val publicationGate = Any()
     private var publicationStarted = false
+    private var lateStop: Throwable? = null
 
     fun cancel() = stop(CancellationException("Pairing was cancelled."))
     fun networkLost(reason: IOException? = null) {
@@ -148,7 +149,12 @@ internal class PairingCancellation {
     }
     fun checkNetwork() { lostNetwork.get()?.let { throw it } }
     private fun stop(reason: Throwable) {
-        val accepted = synchronized(publicationGate) { !publicationStarted && stopped.complete(reason) }
+        val accepted = synchronized(publicationGate) {
+            if (publicationStarted) {
+                if (lateStop == null) lateStop = reason
+                false
+            } else stopped.complete(reason)
+        }
         if (accepted) {
             activeChildren.get()?.forEach { it.stop(reason) }
             socket.get()?.let { runCatching { it.close() } }
@@ -156,12 +162,19 @@ internal class PairingCancellation {
     }
     fun check() { stopped.getNow(null)?.let { throw it } }
 
+    fun checkPublicationPath() = synchronized(publicationGate) {
+        check()
+        checkNetwork()
+        lateStop?.let { throw it }
+    }
+
     /** Cancellation and publication compete here. Never hold the gate during disk I/O:
      * once publication wins, the worker must report its actual success or failure.
      */
     fun publish(write: () -> Unit) {
         synchronized(publicationGate) {
             check()
+            checkNetwork()
             check(!publicationStarted) { "Route publication has already started." }
             publicationStarted = true
         }

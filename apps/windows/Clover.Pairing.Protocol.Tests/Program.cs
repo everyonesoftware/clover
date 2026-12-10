@@ -5,6 +5,17 @@ using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Clover.Service.Pairing;
 
+if (args is ["--lan-mesh"])
+{
+    await MeshHarness.RunAsync();
+    return;
+}
+if (args is ["--mesh-probe", .. var probe])
+{
+    await MeshProbe.RunAsync(probe);
+    return;
+}
+
 using var hostIdentity = CreateIdentity();
 using var joinIdentity = CreateIdentity();
 if (args is ["--simultaneous-transports"])

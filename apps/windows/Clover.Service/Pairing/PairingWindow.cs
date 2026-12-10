@@ -13,9 +13,11 @@ internal sealed partial class PairingWindow : IDisposable
 {
     private readonly DevicesView view;
     private readonly PairingWindowController controller;
+    private readonly WindowsLanMesh lanMesh;
     private readonly Func<bool> running;
     private readonly Action quit;
     private CloverUpdateSettings? updates;
+    private MeshPage? meshPage;
     private Func<bool>? backFromSettings;
     private Window? window;
     private bool disposed;
@@ -24,6 +26,7 @@ internal sealed partial class PairingWindow : IDisposable
     {
         this.running = running;
         this.quit = quit;
+        lanMesh = pairing.LanMesh;
         view = new DevicesView(() => window is { } owner ? WindowNative.GetWindowHandle(owner) : 0);
         controller = new(pairing, view, post, running, overviewFactory: pairing.OpenDeviceOverview);
     }
@@ -58,12 +61,13 @@ internal sealed partial class PairingWindow : IDisposable
             next.Content = root;
             view.ThemeTitleBar(next, root);
             BindSettings(root);
+            meshPage = new(lanMesh, next, root, controller.SuspendDevices, controller.ResumeDevices);
             root.KeyDown += (_, key) =>
             {
                 // Native flyout/dialog own Escape while open. Never route it to the underlying window.
                 if (key.Key != VirtualKey.Escape || view.HasOpenPopup) return;
                 key.Handled = true;
-                if (backFromSettings?.Invoke() != true) Close();
+                if (meshPage?.Back() != true && backFromSettings?.Invoke() != true) Close();
             };
             var handle = WindowNative.GetWindowHandle(next);
             next.AppWindow.SetIcon(Path.Combine(AppContext.BaseDirectory, "Assets", "Clover.ico"));
@@ -122,6 +126,8 @@ internal sealed partial class PairingWindow : IDisposable
 
     private void ReleaseSettings()
     {
+        meshPage?.Dispose();
+        meshPage = null;
         backFromSettings = null;
         updates?.Dispose();
         updates = null;

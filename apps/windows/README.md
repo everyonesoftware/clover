@@ -47,6 +47,12 @@ their original network UUID and both enrolled certificates.
 2. On a joined Windows PC, open **Devices → Saved connections → Add connection**. Choose the same transport, then select the local adapter and enter the coordinator's address and port. **Verify and save** authenticates against the existing pairing and saves one endpoint per transport. Replacing an endpoint requires a successful check; **Remove route** only removes the selected local preference.
 3. **Test connections** prefers LAN and tries a saved Tailscale route only after LAN transport unavailability or a timeout before the peer certificate is received. It stops on cancellation, invalid Tailscale input, identity/network mismatch, or an invalid authenticated reply. If a saved Tailscale route uses a hostname, remove it or verify and save the coordinator's Tailscale IPv4 address to replace it. The reported transport is a check result, not live status. Saved routes are local and do not enable replication.
 
+## LAN mesh
+
+Open **Devices → LAN mesh** to set up the optional same-LAN test. The administrator selects its exact LAN address and chooses **Create network**. Pair each member separately through **Add Device**, approving the matching code on both devices. In LAN mesh, **Find eligible paired devices** lists role-free pairings with a saved verified LAN route on the administrator's binding. Select a device and choose **Admit selected device**, then select it in **Members** and explicitly copy its private invitation. On the admitted device, paste it in **LAN mesh → Private invitation** and choose **Join network** while the administrator's Devices window is active. The live join checks both identities against the signed roster before saving anything.
+
+Members listed without a verified route have not been reached directly. Select a member and use **Check connection** to verify its LAN path from this device, including with the administrator offline after the roster has arrived. Keep both Devices windows active. Mesh uses scoped TCP **48558** only; it neither uses Tailscale nor creates a firewall rule. Verification is temporary and directional; normal Add Device trust and hardware requests stay independent.
+
 ## Build and validate
 
 On Windows, from the repository root:
@@ -63,6 +69,15 @@ Run each executable harness using `dotnet run --project apps/windows/<suite> -c 
 - `Clover.Tray.Tests`: lifecycle, exact-path stop signal, native tray structures and isolated registry tests.
 - `Clover.Update.Tests`: production controller/backend, verified manifests and package bytes, updater notes and real Devices XAML. Optional `-- --live` does a read-only production inventory check without installing anything.
 - `Clover.Pairing.Protocol.Tests`, `Clover.Pairing.Discovery.Tests`, `Clover.Pairing.State.Tests` and `Clover.Pairing.Window.Tests`: dedicated peer, native Windows and UI-controller harnesses.
+
+Run `dotnet run --project apps/windows/Clover.Pairing.Protocol.Tests -c Release -- --lan-mesh` for shared signed vectors and the three-principal mesh fixture. On Windows this uses disposable DPAPI identities and Schannel over loopback. It stops B before the first A→C and C→A checks. It does not verify the host firewall or physical network paths.
+
+The same test executable exposes loopback-only mixed-runtime probes using the production codec and TLS protocol. Only pass disposable fixture keys. Set `CLOVER_MESH_PROBE_PASSWORD` to the fixture PKCS#12 password (unset for a passwordless fixture):
+
+- `--mesh-probe identity <new-pfx>` creates a disposable PKCS#12 key and prints its pin.
+- `--mesh-probe sign <admin-pfx> <32-hex-network-id> <revision> <members.tsv>` prints a signed roster as Base64. TSV rows are uppercase pin, display name, and IPv4 address; include the admin.
+- `--mesh-probe serve <pfx> <roster-file>` listens once on an ephemeral loopback port and prints `READY <port> <pin>` then `DONE <revision>`.
+- `--mesh-probe fetch <pfx> <roster-file> <target-pin> <port>` uses loopback and prints the authenticated reply as Base64. Both probe roles accept a raw `CLM1` packet, Base64, or invitation text; either may represent an admin or a member.
 
 `apps/windows/validate-linux.sh` exercises the portable harnesses and only compiles the Windows project. It does not verify native WinUI resources, Explorer behavior or live two-device pairing.
 

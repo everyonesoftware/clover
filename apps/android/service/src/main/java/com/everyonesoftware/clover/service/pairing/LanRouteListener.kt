@@ -101,6 +101,15 @@ internal class ScopedRouteListener private constructor(
             Thread(it, "clover-device-overview-listener").apply { isDaemon = true }
         }
 
+        private val meshWorkers = ThreadPoolExecutor(0, 2, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+            Thread(it, "clover-lan-mesh-listener").apply { isDaemon = true }
+        }
+
+        fun openMesh(local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, live: () -> Boolean,
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit): OverviewListener? =
+            openScoped(PairingMode.LAN, local, device, admitsRemote, LanMeshWire.PORT, live, null, meshWorkers, respond)
+                ?.let { OverviewListener(it.finished, it::close) }
+
         fun open(mode: PairingMode, local: InetAddress, device: String, remote: InetAddress, port: Int,
             live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)? = null, control: Boolean = false,
             respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? =

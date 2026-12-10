@@ -2,6 +2,12 @@
 
 For current gates, use the [Windows](../apps/windows/README.md) and [Android](../apps/android/README.md) instructions and the checks in `.github/workflows/ci.yml`. Report compilation, installed Windows lifecycle, Android emulator execution and physical device pairing separately. Shared [route recovery vectors](../contracts/route-recovery-vectors.json) remain applicable.
 
+## First LAN mesh slice
+
+- Windows: the native Release build produced a merged PRI. The mesh harness passed all 11 shared packet vectors and used three disposable DPAPI identities over Schannel loopback. It exercised roster propagation, restart, rejection of an unauthorized peer, and fresh A→C and C→A connections after stopping B. Admission also handles multiple saved LAN paths, respecting the existing preferred route order. The existing Windows pairing protocol suite passed.
+- Android: 199 JVM tests passed with no skips; lint and both debug APK builds passed. The API 36 owned emulator exercised invitation rejection, AndroidKeyStore-backed join, periodic roster sync and direct checking using scoped Wi-Fi. One existing hardware-overview UI test timed out on both the baseline and mesh build; the full API 36 device suite is not green.
+- The production Kotlin/JVM and Windows Schannel protocol implementations exchanged the signed roster in both TLS directions over loopback. This and the emulator do not replace the [physical three-device gate](acceptance.md).
+
 ## Historical local-storage evidence
 
 The entries below describe earlier revisions with storage and Browser components. Commands and artifacts in the historical record are not current gates, and their results do not carry forward to the networking-only app.

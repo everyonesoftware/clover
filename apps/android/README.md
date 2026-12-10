@@ -39,7 +39,7 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater restart **5**, pairing UI and socket
-fixtures **39**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
+fixtures **39**, mesh invitation rejection **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
 later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
 
@@ -125,6 +125,43 @@ In Windows Clover Service, open the temporary trusted connections listener for t
 **Test connections** checks saved LAN first and tries saved Tailscale only if LAN is unavailable before certificate verification. A certificate or authenticated reply failure stops the check. The result reports which route passed this check; it is not an online indicator and does not enable transfers. See the [trusted connection contract](../../contracts/device-connections.md).
 
 For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installation, pass `-e expectedHost 'Fixture PC' -e trustedPhase save -e trustedLan 10.0.2.2:48889` to instrumentation with a matching synthetic coordinator listener, optionally adding `-e trustedTailscale <Tailscale-IPv4-endpoint>` on a configured VPN. Force-stop Service between invocations to verify persistence: run phase `fallback` with LAN unreachable and Tailscale still listening, `reject` with a wrong certificate or authenticated reply at the saved LAN endpoint, or `remove` to delete only the saved LAN route. These checks do not substitute for native Windows and physical Android on a real tailnet.
+
+## Join a LAN network
+
+First pair with the Windows network administrator. When the administrator adds
+this phone and shares an invitation, open **Devices → LAN network → Join
+network** and paste it while the administrator's Devices surface is open. The
+phone verifies its own membership, the existing administrator pin, and the
+administrator's current signed roster over the local link before saving. Android
+does not create networks or admit other members. Android's mesh uses TLS 1.3 to
+prohibit renegotiation; it cannot join a TLS-1.2-only host. Ordinary pairing and
+Tailscale are unchanged.
+
+The member list is not an online-device list. **Check connection** verifies a
+direct outgoing path, separately from an observed incoming check. While Devices
+is open, Clover syncs with the administrator and with members whose outgoing path
+it has already verified in that session. Closing Devices or losing the link
+clears verification evidence. On Android devices that cannot safely bind the
+listener to the exact interface, outgoing checks can still work but incoming
+checks are unavailable.
+
+For mixed-runtime tests, run
+`com.everyonesoftware.clover.service.pairing.LanMeshCrossRuntime` with the Android
+Service's JVM test classes, runtime app classes JAR, test resources and Kotlin
+stdlib on the JVM classpath. Arguments are `client|server PORT P12 PASSWORD
+TARGET-PIN ROSTER-FILE EXPECTED-REVISION`. Only use disposable test identities.
+The socket is loopback; the signed file is raw roster bytes. As client the
+expected revision is the reply; as server it is the request. To drive the
+production Android UI over emulator Wi-Fi, the same runner accepts `avd
+ANDROID-PIN ANDROID-IP INVITATION-FILE ADMIN-PIN-FILE`. Run
+`LanMeshInteropDeviceTest#prepareOwnedIdentity` on a fresh owned emulator with
+`-e ownedMeshEmulator true` and read `files/mesh-fixture-pin` with package-scoped
+`run-as`. Start the host fixture, copy its invitation to
+`files/mesh-fixture-invitation` in the app via `run-as`, and run
+`LanMeshInteropDeviceTest#confirmAndSyncOverScopedWifi` with the same opt-in flag.
+The host must print its `PASS` line and the instrumented method must pass. This
+exercises emulator-to-host TLS and the foreground port lifecycle, not physical
+LAN interoperability.
 
 ## Application updates
 

@@ -1,9 +1,10 @@
 # Clover acceptance checklist
 
-## Three-device LAN mesh (planned)
+## Three-device LAN mesh (physical acceptance pending)
 
 These checks require two Windows PCs and a physical Android phone, with Tailscale and other relay paths excluded from the test. A compile, loopback test or emulator result is not physical acceptance.
 
+- [ ] Preflight: use a disposable Clover profile/installation on each device and a trusted LAN that permits peer connections (guest isolation off). Use Windows 11 for Android TLS 1.3 interoperability, and Android API 29 or newer with a device that permits scoped TCP listening. Keep each LAN mesh screen in the foreground. Record the executable and confirm private-network consent if Windows prompts for TCP 48558; do not disable the firewall or bypass either device's Clover approval. See the [LAN mesh contract](../contracts/lan-mesh.md).
 - [ ] Explicitly join the first Windows PC to the test network managed by the second PC, without promoting any existing pairings.
 - [ ] Add the phone on the second PC with confirmation on both devices. The first PC discovers membership without a second approval and distinguishes an unverified path from a verified path.
 - [ ] Take the second PC offline before the first PC attempts to reach the phone. Verify a new mutually authenticated direct LAN connection in both directions and confirm no forwarding through the second PC.

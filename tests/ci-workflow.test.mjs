@@ -74,6 +74,8 @@ test('service networking and updater checks run before packaging without buildin
   assert.ok(testRun >= 0 && testRun < installer, `${target} must run before packaging`);
  }
  const android = job(text, 'android');
+ const mesh = windows.indexOf('Clover.Pairing.Protocol.Tests --configuration Release -- --lan-mesh');
+ assert.ok(mesh >= 0 && mesh < installer, 'The separate Windows mesh harness must run before packaging');
  const device = android.indexOf('validate-device.sh emulator-5554');
  assert.ok(device >= 0 && device < android.indexOf('name: Build signed Android release APK'));
 });

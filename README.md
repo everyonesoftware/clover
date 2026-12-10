@@ -8,7 +8,7 @@ Clover connects devices through native Windows and Android apps.
 
 Windows and Android support **Add Device** over LAN, including a matching code both devices must approve. A short-lived QR invitation can offer LAN and Tailscale endpoints. Android scans with its camera; Windows opens a QR image file. Paired devices verify and save routes independently and can request a hardware overview where supported. See the [peer enrollment](contracts/peer-enrollment.md) and [route recovery](contracts/route-recovery.md) contracts.
 
-Pairing is still between two devices. The planned three-device LAN mesh, shared membership roster, and internet relay are not implemented. See [application updates](contracts/application-updates.md) for each platform's updater.
+Development builds also include an opt-in [LAN mesh](contracts/lan-mesh.md). A Windows administrator can explicitly admit paired devices; Windows and Android members learn about other members from a signed roster and can verify a direct LAN path. Ordinary pairing is unchanged. The physical three-device test is still outstanding. There is no relay, automatic address recovery for mesh members, or network-wide removal in this slice. See [application updates](contracts/application-updates.md) for each platform's updater.
 
 The Browser and storage engines have been retired. Existing repository files are neither migrated nor deleted by this change, but this version does not open or export them. If you need to export existing content, use a compatible older build first. Do not clear app data or uninstall an Android Service to update it. The older Storage product and Clover have different Windows installer and Android package identities; installing Clover does not migrate Storage's state.
 

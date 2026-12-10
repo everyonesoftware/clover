@@ -13,6 +13,9 @@ tasks.withType<Test>().configureEach {
  val vectors = rootProject.file("../../contracts/route-recovery-vectors.json")
  inputs.file(vectors)
  systemProperty("clover.routeVectors", vectors.absolutePath)
+ val meshVectors = rootProject.file("../../contracts/lan-mesh-vectors.tsv")
+ inputs.file(meshVectors)
+ systemProperty("clover.meshVectors", meshVectors.absolutePath)
 }
 
 // Scoped network sockets require ingress binding, UDP filters and packet metadata.
