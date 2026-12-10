@@ -480,7 +480,7 @@ internal sealed partial class PairingWindow
                     }
                     else
                     {
-                        var replacement = DeviceRow(peer.Name, "\uE8A7", peer.Subtitle);
+                        var replacement = DeviceRow(peer.Name, "\uE8A7", peer.Subtitle, $"{peer.Name}, {peer.Subtitle}");
                         replacement.Tag = peer;
                         if (index == list.Items.Count) list.Items.Add(replacement);
                         else list.Items[index] = replacement;
@@ -492,7 +492,7 @@ internal sealed partial class PairingWindow
             internal void AddDeviceRow(string label, string glyph, string? subtitle = null)
                 => list.Items.Add(DeviceRow(label, glyph, subtitle));
 
-            private static ListViewItem DeviceRow(string label, string glyph, string? subtitle)
+            private static ListViewItem DeviceRow(string label, string glyph, string? subtitle, string? automationName = null)
             {
                 var row = new Grid { ColumnSpacing = 8 };
                 row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -507,7 +507,7 @@ internal sealed partial class PairingWindow
                 Grid.SetColumn(text, 1);
                 row.Children.Add(text);
                 var item = new ListViewItem { Content = row, HorizontalContentAlignment = HorizontalAlignment.Stretch };
-                AutomationProperties.SetName(item, subtitle is null ? label : $"{label}, {subtitle}");
+                AutomationProperties.SetName(item, automationName ?? label);
                 return item;
             }
         }
