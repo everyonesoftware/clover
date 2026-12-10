@@ -21,6 +21,7 @@ internal static class MeshHarness
             var ct = budget.Token;
             if (OperatingSystem.IsWindows()) Check(new[] { a, b, c }.All(d => File.Exists(Path.Combine(d.Path, "identity.dpapi"))));
             b.Mesh.Create(b.Binding, b.Name, ct);
+            var bStart = b.Read();
             Check(b.Read().Revision == 1 && b.Read().Find(b.Pin)?.Address.Equals(b.Address) == true);
             await PairAsync(a, b, ct);
             b.SaveRoute(a, PairingMode.Tailscale, "100.99.12.8", ct);
@@ -48,12 +49,25 @@ internal static class MeshHarness
             using var bTcp = Listen();
             await RejectAsync(() => c.Mesh.JoinAsync(LanMeshCodec.Export(offerA), ct));
             Check(c.Store.Read(c.Identity) is null);
+            await JoinDiagnosticAsync(() => c.Mesh.JoinAsync("fixture-private-input", ct), "Invalid invitation");
+            await JoinDiagnosticAsync(() => c.Mesh.JoinAsync(LanMeshCodec.Export(offerA), ct), "This device is not admitted");
+            await JoinDiagnosticAsync(() => a.Mesh.JoinCoreAsync(LanMeshCodec.Export(offerA),
+                (_, _, _) => throw new System.Security.Authentication.AuthenticationException("fixture-private-input"), ct), "TLS authentication failed");
+            a.PathLive = false;
+            await JoinDiagnosticAsync(() => a.Mesh.JoinAsync(LanMeshCodec.Export(offerA), ct), "Scoped LAN route unavailable");
+            a.PathLive = true;
+            await JoinDiagnosticAsync(() => a.Mesh.JoinCoreAsync(LanMeshCodec.Export(offerA),
+                (_, _, _) => throw new SocketException((int)SocketError.ConnectionRefused), ct), "Could not connect");
+            await JoinDiagnosticAsync(() => a.Mesh.JoinCoreAsync(LanMeshCodec.Export(offerA), (_, _, _) => Task.FromResult((bStart,
+                (Action)(() => { }))), ct), "Roster rejected");
             await JoinLoopbackAsync(a, b, bTcp, offerA, ct);
             await PairAsync(c, b, ct);
             b.SaveRoute(c, PairingMode.Lan, c.Address.ToString(), ct);
             b.Mesh.Admit(b.Mesh.Candidates(ct).Single(), ct);
             var offerC = LanMeshCodec.Import(b.Mesh.Export(c.Pin));
             Check(offerC.Revision == 3 && offerC.Find(a.Pin) is not null);
+            var unpaired = new WindowsLanMesh(c.Path, new PairingState(Path.Combine(c.Path, "no-trust"), c.Open), c.Open);
+            await JoinDiagnosticAsync(() => unpaired.JoinAsync(LanMeshCodec.Export(offerC), ct), "Administrator pairing missing");
             await JoinLoopbackAsync(c, b, bTcp, offerC, ct);
             var fromAdmin = await CheckAsync(a, b, bTcp, a.Read(), ct);
             a.Store.Accept(a.Identity, b.Pin, fromAdmin, false, () => { }, ct);
@@ -82,8 +96,125 @@ internal static class MeshHarness
             await RejectAsync(() => wrong);
             Check(c.Read().Revision == 3);
             Console.WriteLine($"PASS three disposable {(OperatingSystem.IsWindows() ? "DPAPI/Schannel" : "portable TLS")} principals, A↔C after B stopped");
+            await StaleCheckAfterRejoinAsync(a, b, offerA, offerC, ct);
+            await RemovalAndResetAsync(a, b, c, offerC, ct);
+            await ReopenDuringResetAsync(b, ct);
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task ReopenDuringResetAsync(Device admin, CancellationToken ct)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int held = 0;
+        var mesh = new WindowsLanMesh(admin.Path, admin.Pairing, allowCreate =>
+        {
+            if (Interlocked.Exchange(ref held, 1) == 0)
+            {
+                entered.SetResult();
+                release.Task.WaitAsync(ct).GetAwaiter().GetResult();
+            }
+            return admin.Open(allowCreate);
+        }, new(() => [admin.Binding], _ => false, (_, _) => true, (_, _) => true));
+        // Seed the real store; block only the first identity open, at reset before deletion.
+        admin.Store.Create(admin.Identity, LanMeshCodec.Create(admin.Identity, admin.Name, admin.Address),
+            new(admin.Binding.AdapterId, admin.Binding.Scope.PrefixLength), () => { }, ct);
+        var resetting = mesh.ResetLocalAsync(true, ct, 0);
+        Task? pendingReset;
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            Check(admin.Store.Read(admin.Identity) is not null, "Reset fixture must still have the old roster on disk.");
+            await using var reopened = mesh.OpenForeground(out pendingReset);
+            Check(reopened is null && pendingReset is { IsCompleted: false },
+                "Reopened Devices started a foreground while the old mesh was still pending deletion.");
+        }
+        finally
+        {
+            release.TrySetResult();
+            await resetting;
+        }
+        await pendingReset!.WaitAsync(ct);
+        await using var resumed = mesh.OpenForeground(out var stillPending);
+        Check(resumed is not null && stillPending is null && resumed.Read() is { Roster: null, Listening: false },
+            "Reopened Devices did not see the cleared mesh.");
+        Console.WriteLine("PASS reopened Devices cannot start mesh foreground before local reset settles");
+    }
+
+    private static async Task JoinDiagnosticAsync(Func<Task> join, string prefix)
+    {
+        try { await join(); }
+        catch (Exception error) when (WindowsLanMesh.Expected(error))
+        {
+            Check(error.Message.StartsWith(prefix, StringComparison.Ordinal) &&
+                !error.Message.Contains("fixture-private-input", StringComparison.Ordinal) &&
+                !error.Message.Contains("firewall", StringComparison.OrdinalIgnoreCase), $"Missing safe join diagnostic: {prefix}.");
+            return;
+        }
+        throw new Exception($"Expected join diagnostic: {prefix}.");
+    }
+
+    private static async Task StaleCheckAfterRejoinAsync(Device a, Device b, LanMeshRoster old, LanMeshRoster current, CancellationToken ct)
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var mesh = new WindowsLanMesh(a.Path, a.Pairing, a.Open, new(() => [a.Binding], _ => false, (_, _) => true,
+            (_, _) => true, async (_, _, _, _) =>
+            {
+                entered.SetResult();
+                await release.Task.WaitAsync(ct);
+                return LanMeshCodec.Sign(b.Identity, current.Network, 4, current.Members);
+            }));
+        // Bypass foreground retirement here to exercise the store's independent epoch fence.
+        await using var foreground = new WindowsLanMesh.Foreground(mesh, watchNetwork: false, runPoll: false);
+        var checking = foreground.CheckAsync(b.Pin, ct);
+        try
+        {
+            await entered.Task.WaitAsync(ct);
+            // Same network ID and exact snapshot bytes: neither ID nor revision is an incarnation fence.
+            await mesh.ResetLocalAsync(false, ct, foreground.Read().Epoch);
+            await mesh.JoinCoreAsync(LanMeshCodec.Export(old), (_, _, _) => Task.FromResult((current, (Action)(() => { }))), ct);
+        }
+        finally { release.TrySetResult(); }
+        await RejectAsync(() => checking);
+        Check(a.Read().Revision == 3, "Retired foreground overwrote the same-ID rejoin.");
+        Console.WriteLine("PASS in-flight foreground rejected after same-ID rejoin");
+    }
+
+    private static async Task RemovalAndResetAsync(Device a, Device b, Device c, LanMeshRoster offer, CancellationToken ct)
+    {
+        Reject<IOException>(() => a.Mesh.Remove(c.Pin, ct, 2));
+        Reject<IOException>(() => b.Mesh.Remove(b.Pin, ct, 1));
+        b.Mesh.Remove(c.Pin, ct, 1);
+        Check(b.Read().Revision == 4 && b.Read().Find(c.Pin) is null, "Admin did not publish a signed removal revision.");
+        using var listener = Listen();
+        var received = await CheckAsync(a, b, listener, a.Read(), ct);
+        a.Store.Accept(a.Identity, b.Pin, received, false, () => { }, ct);
+        var restarted = new LanMeshStore(a.Path).Read(a.Identity)?.Roster;
+        Check(restarted?.Revision == 4 && restarted.Find(c.Pin) is null);
+        await RejectAsync(async () => { _ = await CheckAsync(c, b, listener, offer, ct); });
+        using var remaining = Listen();
+        await RejectAsync(async () => { _ = await CheckAsync(c, a, remaining, offer, ct); });
+
+        c.SaveRoute(b, PairingMode.Lan, b.Address.ToString(), ct);
+        var peers = c.Pairing.ListPeerEnrollments().Select(p => p.Fingerprint).ToArray();
+        var routes = c.Pairing.ListPeerRoutes(b.Pin).ToArray();
+        await RejectAsync<IOException>(() => c.Mesh.ResetLocalAsync(true, ct, 1));
+        Check(c.Read().Revision == 3, "A member cannot use the administrator reset.");
+        await c.Mesh.ResetLocalAsync(false, ct, 1);
+        Check(new LanMeshStore(c.Path).Read(c.Identity) is null, "Local leave did not remove durable mesh state.");
+        await RejectAsync(() => JoinLoopbackAsync(c, b, listener, offer, ct));
+        Check(new LanMeshStore(c.Path).Read(c.Identity) is null && c.Pairing.ListPeerEnrollments().Select(p => p.Fingerprint).SequenceEqual(peers));
+        using var identity = c.Open(false);
+        Check(c.Pairing.ListPeerRoutes(b.Pin).SequenceEqual(routes) && LanMeshCodec.Pin(identity) == c.Pin);
+
+        await RejectAsync<IOException>(() => b.Mesh.ResetLocalAsync(false, ct, 1));
+        Check(b.Read().Revision == 4, "The administrator cannot use member leave.");
+        await b.Mesh.ResetLocalAsync(true, ct, 1);
+        Check(new LanMeshStore(b.Path).Read(b.Identity) is null && b.Pairing.ListPeerEnrollments().Count == 2 &&
+            b.Pairing.ListPeerRoutes(a.Pin).Count == 2 && b.Pairing.ListPeerRoutes(c.Pin).Count == 1);
+        Console.WriteLine("PASS signed removal propagation and restart, removed-pin TLS denial, stale invite denial, mesh-only leave/reset");
     }
 
     private static async Task RetryPreviouslyVerifiedAsync(Device a, Device b, Device c, TcpListener cTcp, CancellationToken ct)
@@ -270,6 +401,12 @@ internal static class MeshHarness
     private static void Reject<T>(Action action) where T : Exception
     {
         try { action(); }
+        catch (T) { return; }
+        throw new Exception($"Expected {typeof(T).Name}.");
+    }
+    private static async Task RejectAsync<T>(Func<Task> action) where T : Exception
+    {
+        try { await action(); }
         catch (T) { return; }
         throw new Exception($"Expected {typeof(T).Name}.");
     }

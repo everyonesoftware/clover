@@ -93,9 +93,11 @@ class LanMeshTest {
         val v2 = LanMeshWire.decode(MeshFixture.packet(2))
         val v3 = LanMeshWire.decode(MeshFixture.packet(3))
         val store = LanMeshStore(file, trust)
-        assertThrows(IOException::class.java) { store.prepareJoin(v1, local) }
+        assertThrows(MeshAdminPairingMissing::class.java) { store.prepareJoin(v1, local) }
         trust.save(local, admin, null)
-        assertThrows(IOException::class.java) { store.prepareJoin(LanMeshWire.decode(MeshFixture.packet(includeMember = false)), local) }
+        assertThrows(MeshNotAdmitted::class.java) {
+            store.prepareJoin(LanMeshWire.decode(MeshFixture.packet(includeMember = false)), local)
+        }
         val stale = store.prepareJoin(v1, local)
         trust.remove({ local }, admin.fingerprint)
         trust.save(local, admin, null)
@@ -132,7 +134,7 @@ class LanMeshTest {
         val invitation = LanMeshWire.decode(MeshFixture.packet())
         val confirmed = LanMeshWire.decode(packet)
         val expected = store.prepareJoin(invitation, local)
-        assertThrows(IOException::class.java) {
+        assertThrows(MeshConfirmationRejected::class.java) {
             store.join(invitation, confirmed, local, expected) { it() }
         }
         assertFalse(file.exists())
@@ -264,6 +266,35 @@ class LanMeshTest {
         }
     }
 
+    @Test fun wrongTlsIdentityAndRejectedSignedReplyAreDistinct() {
+        val invitation = LanMeshWire.decode(MeshFixture.packet(3))
+        val notAdmitted = LanMeshWire.decode(MeshFixture.packet(4, includeMember = false))
+        for (wrongIdentity in listOf(true, false)) {
+            val serverIdentity = if (wrongIdentity) MeshFixture.member else MeshFixture.admin
+            val loopback = InetAddress.getLoopbackAddress()
+            ServerSocket(0, 1, loopback).use { server ->
+                server.soTimeout = 3_000
+                val handled = CompletableFuture.supplyAsync {
+                    runCatching {
+                        server.accept().use { raw ->
+                            raw.soTimeout = 3_000
+                            LanMeshProtocol.serve(raw, MeshFixture.keyManager(serverIdentity), serverIdentity.first,
+                                { it == MeshFixture.memberPin }) { _, _, reply -> reply(notAdmitted) }
+                        }
+                    }
+                }
+                Socket(loopback, server.localPort).use { raw ->
+                    raw.soTimeout = 3_000
+                    assertThrows(if (wrongIdentity) MeshAuthenticationFailed::class.java else MeshConfirmationRejected::class.java) {
+                        LanMeshProtocol.client(raw, MeshFixture.keyManager(MeshFixture.member), MeshFixture.member.first,
+                            MeshFixture.adminPin, invitation) { fail("Rejected reply was accepted") }
+                    }
+                }
+                assertEquals(!wrongIdentity, handled.get(4, TimeUnit.SECONDS).isSuccess)
+            }
+        }
+    }
+
     @Test fun independentlySignedSharedVectorsMatchExactStateRules() {
         val vectors = java.io.File(checkNotNull(System.getProperty("clover.meshVectors"))).readLines().associate { row ->
             val (name, base64) = row.split('\t')
@@ -311,6 +342,51 @@ class LanMeshTest {
         for (bad in listOf(conflicting, removed)) {
             assertThrows(IOException::class.java) {
                 LanMeshWire.effective(current, bad, MeshFixture.adminPin, MeshFixture.memberPin)
+            }
+        }
+    }
+
+    @Test fun signedThirdMemberRemovalPropagatesWithoutAllowingAnOldPacketToRestoreIt() {
+        val (store, file, local) = enrolledStore()
+        val third = "42".repeat(32)
+        val before = LanMeshWire.decode(MeshFixture.packet(3, extra = mapOf(third to ("Third" to "192.168.1.4"))))
+        val after = LanMeshWire.decode(MeshFixture.packet(4))
+        store.join(before, before, local, store.prepareJoin(before, local)) { it() }
+        store.exchange(after, local, before.adminPin, { it() }) { assertTrue(it.samePacket(after)) }
+        store.exchange(before, local, before.adminPin, { fail("An old roster must not write") }) {
+            assertTrue(it.samePacket(after))
+            assertFalse(third in it.members)
+        }
+        assertThrows(IOException::class.java) {
+            store.exchange(before, local, third, { fail("A removed member must not write") }) { fail("A removed member must not receive a reply") }
+        }
+        assertArrayEquals(after.bytes(), file.readBytes())
+    }
+
+    @Test fun resetRejectsLateJoinAndRosterPacketsButAllowsANewExplicitJoin() {
+        val (store, file, local) = enrolledStore()
+        val invitation = LanMeshWire.decode(MeshFixture.packet())
+        val delayed = store.prepareJoin(invitation, local)
+        store.join(invitation, invitation, local, store.prepareJoin(invitation, local)) { it() }
+        store.clear()
+        assertFalse(file.exists())
+        assertThrows(IOException::class.java) {
+            store.join(invitation, invitation, local, delayed) { fail("A pre-reset join must never publish") }
+        }
+        assertThrows(IOException::class.java) {
+            store.exchange(invitation, local, invitation.adminPin, { fail("Mesh traffic must never rejoin") }) { fail("The cleared network must never reply") }
+        }
+        assertNull(store.read { local })
+        store.join(invitation, invitation, local, store.prepareJoin(invitation, local)) { it() }
+        assertArrayEquals(invitation.bytes(), file.readBytes())
+    }
+
+    @Test fun refusedTcpIsLanUnavailableNotAnAuthenticationFailure() {
+        val loopback = InetAddress.getLoopbackAddress()
+        val port = ServerSocket(0, 1, loopback).use { it.localPort }
+        Socket().use { raw ->
+            assertThrows(MeshUnavailable::class.java) {
+                meshTcpConnect { raw.connect(java.net.InetSocketAddress(loopback, port), 300) }
             }
         }
     }

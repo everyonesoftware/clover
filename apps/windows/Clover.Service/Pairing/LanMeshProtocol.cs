@@ -10,6 +10,7 @@ namespace Clover.Service.Pairing;
 // revalidation callbacks; WindowsLanMesh is the only production caller.
 internal static class LanMeshProtocol
 {
+    internal sealed class RosterRejection() : AuthenticationException("The mesh peer did not return an acceptable roster.");
     internal const int Port = 48558;
     private static readonly SslApplicationProtocol Alpn = new("clover-lan-mesh/1");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
@@ -24,19 +25,37 @@ internal static class LanMeshProtocol
         var token = deadline.Token;
         requirePath();
         using var tls = new SslStream(socket.GetStream());
-        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+        try
         {
-            TargetHost = "clover-lan-mesh", ClientCertificates = [identity],
-            LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
-            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && LanMeshCodec.Pin(cert) == target,
-            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
-            AllowTlsResume = false, AllowRenegotiation = false,
-        }, token).ConfigureAwait(false);
-        if (Verify(tls, local) != target) throw Rejected();
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "clover-lan-mesh", ClientCertificates = [identity],
+                LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
+                RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && LanMeshCodec.Pin(cert) == target,
+                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
+                AllowTlsResume = false, AllowRenegotiation = false,
+            }, token).ConfigureAwait(false);
+            if (Verify(tls, local) != target) throw Rejected();
+        }
+        catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new AuthenticationException("LAN mesh TLS authentication did not complete.");
+        }
         requirePath();
-        await WriteAsync(tls, send, token).ConfigureAwait(false);
-        var received = await ReadAsync(tls, token).ConfigureAwait(false);
-        ValidateAgainst(send, received, local, target, allowStale: false);
+        LanMeshRoster received;
+        try
+        {
+            await WriteAsync(tls, send, token).ConfigureAwait(false);
+            received = await ReadAsync(tls, token).ConfigureAwait(false);
+            ValidateAgainst(send, received, local, target, allowStale: false);
+        }
+        catch (Exception error) when (error is AuthenticationException or InvalidDataException or IOException or SocketException or
+            ObjectDisposedException or OperationCanceledException)
+        {
+            ct.ThrowIfCancellationRequested();
+            throw new RosterRejection();
+        }
         token.ThrowIfCancellationRequested();
         requirePath();
         return received;

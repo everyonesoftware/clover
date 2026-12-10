@@ -2,6 +2,7 @@ package com.everyonesoftware.clover.service.pairing.ui
 
 import android.Manifest
 import android.app.AlertDialog
+import androidx.annotation.RequiresApi
 import android.content.Context
 import android.content.res.ColorStateList
 import android.content.pm.PackageManager
@@ -47,6 +48,7 @@ import com.everyonesoftware.clover.service.updates.ServiceUpdateView
 import com.everyonesoftware.clover.service.pairing.AndroidPairing
 import com.everyonesoftware.clover.service.pairing.AndroidLanMesh
 import com.everyonesoftware.clover.service.pairing.LanMeshSession
+import com.everyonesoftware.clover.service.pairing.LanMeshSessions
 import com.everyonesoftware.clover.service.pairing.LanMeshWire
 import com.everyonesoftware.clover.service.pairing.MeshJoinResult
 import com.everyonesoftware.clover.service.pairing.MeshOutgoing
@@ -114,8 +116,10 @@ class PairingActivity : ComponentActivity() {
     private var foregroundOverview: ForegroundOverview? = null
     private var meshSession: LanMeshSession? = null
     private var meshPanel: LinearLayout? = null
-    private var meshRendered: MeshView? = null
+    private var meshRendered: Pair<MeshView, Boolean>? = null
     private var meshDraft: EditText? = null
+    private var meshLeaveDialog: AlertDialog? = null
+    private var observedMeshLeave: CompletableFuture<Boolean>? = null
     private var networkWatch: AutoCloseable? = null
     private var networkWatchGeneration = 0
     private val overviewMain = Handler(Looper.getMainLooper())
@@ -409,12 +413,23 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun startMesh() {
-        if (Build.VERSION.SDK_INT < 29 || !resumed || meshSession != null || !meshPage(page)) return
-        meshSession = LanMeshSession(AndroidLanMesh(applicationContext)) { overviewMain.post { renderMesh() } }
+        if (Build.VERSION.SDK_INT < 29 || !resumed || !meshPage(page)) return
+        val leaving = LanMeshSessions.leaving
+        if (leaving != null) observeMeshLeave(leaving)
+        else if (meshSession?.isOpen != true) {
+            meshSession = LanMeshSessions.start({ AndroidLanMesh(applicationContext) }) {
+                overviewMain.post {
+                    if (meshSession?.isOpen != true) startMesh()
+                    renderMesh()
+                }
+            }
+        }
         renderMesh()
     }
 
     private fun stopMesh() {
+        meshLeaveDialog?.dismiss()
+        meshLeaveDialog = null
         if (Build.VERSION.SDK_INT >= 29) meshSession?.close()
         meshSession = null
         renderMesh()
@@ -425,13 +440,16 @@ class PairingActivity : ComponentActivity() {
     private fun renderMesh() {
         if (Build.VERSION.SDK_INT < 29) return
         val panel = meshPanel?.takeIf { page == Page.DEVICES } ?: return
-        val view = meshSession?.view ?: MeshView()
-        if (view == meshRendered) return
-        meshRendered = view
+        val leaving = LanMeshSessions.leaving != null
+        val view = meshSession?.takeIf { it.isOpen }?.view ?: MeshView()
+        val rendered = view to leaving
+        if (rendered == meshRendered) return
+        meshRendered = rendered
         val oldFocus = panel.findFocus()?.tag as? String
         panel.removeAllViews()
         panel.addView(label(getString(R.string.mesh_title), 21f, bold = true).apply { ViewCompat.setAccessibilityHeading(this, true) })
         when {
+            leaving -> status(R.string.mesh_leaving, panel)
             view.loading -> status(R.string.pairing_loading, panel)
             view.unavailable -> status(R.string.mesh_state_unavailable, panel)
             view.revision == null -> {
@@ -467,11 +485,54 @@ class PairingActivity : ComponentActivity() {
                 }
             }
         }
+        if (!leaving && (view.revision != null || view.unavailable)) {
+            val session = meshSession ?: return
+            deviceAction(R.string.mesh_leave, container = panel) { confirmMeshLeave(session) }.apply {
+                tag = "mesh-leave"
+                if (tag == oldFocus) requestFocus()
+            }
+        }
+    }
+
+    @RequiresApi(29)
+    private fun confirmMeshLeave(session: LanMeshSession) {
+        if (!resumed || meshLeaveDialog != null || meshSession !== session) return
+        meshLeaveDialog = AlertDialog.Builder(this)
+            .setTitle(R.string.mesh_leave_title)
+            .setMessage(R.string.mesh_leave_help)
+            .setNegativeButton(R.string.mesh_cancel, null)
+            .setPositiveButton(R.string.mesh_leave) { _, _ ->
+                if (resumed && page == Page.DEVICES && meshSession === session) {
+                    observeMeshLeave(LanMeshSessions.leave(session))
+                    renderMesh()
+                }
+            }.setOnDismissListener { meshLeaveDialog = null }.show()
+    }
+
+    private fun observeMeshLeave(leaving: CompletableFuture<Boolean>) {
+        if (observedMeshLeave === leaving) return
+        observedMeshLeave = leaving
+        val owner = java.lang.ref.WeakReference(this)
+        leaving.whenComplete { cleared, _ ->
+            owner.get()?.overviewMain?.post { owner.get()?.meshLeaveSettled(leaving, cleared == true) }
+        }
+    }
+
+    private fun meshLeaveSettled(leaving: CompletableFuture<Boolean>, cleared: Boolean) {
+        if (observedMeshLeave !== leaving || isDestroyed || isFinishing) return
+        observedMeshLeave = null
+        val notice = if (cleared) R.string.mesh_left else R.string.mesh_leave_failed
+        when {
+            resumed && page == Page.DEVICES -> devices(notice)
+            resumed && page == Page.MESH_JOIN -> devices(notice, reopenPeer = null)
+            !resumed && page == Page.DEVICES -> resumeNotice = notice
+            else -> startMesh()
+        }
     }
 
     private fun showMeshJoin() {
         if (!resumed || Build.VERSION.SDK_INT < 29) return
-        val session = meshSession ?: return
+        val session = meshSession?.takeIf { it.isOpen && LanMeshSessions.leaving == null } ?: return
         layout(Page.MESH_JOIN, R.string.mesh_join)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         text(getString(R.string.mesh_join_help), 15f)
@@ -503,14 +564,19 @@ class PairingActivity : ComponentActivity() {
                         feedback.setText(when (result) {
                             MeshJoinResult.INVALID -> R.string.mesh_invalid
                             MeshJoinResult.NOT_ADMITTED -> R.string.mesh_not_admitted
-                            else -> R.string.mesh_join_unavailable
+                            MeshJoinResult.ADMIN_PAIRING_MISSING -> R.string.mesh_admin_pairing_missing
+                            MeshJoinResult.UNAVAILABLE -> R.string.mesh_join_unavailable
+                            MeshJoinResult.AUTHENTICATION -> R.string.mesh_join_authentication
+                            MeshJoinResult.CONFIRMATION -> R.string.mesh_join_confirmation
+                            MeshJoinResult.STATE_ERROR -> R.string.mesh_join_state_error
+                            MeshJoinResult.JOINED -> R.string.mesh_joined
                         })
                         submit.isEnabled = true
                         draft.isEnabled = true
                     }
                 }
             }) {
-                feedback.setText(R.string.mesh_join_unavailable)
+                feedback.setText(R.string.mesh_join_busy)
                 submit.isEnabled = true
                 draft.isEnabled = true
             }

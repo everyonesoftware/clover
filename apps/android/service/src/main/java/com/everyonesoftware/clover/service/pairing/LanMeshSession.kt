@@ -2,6 +2,8 @@ package com.everyonesoftware.clover.service.pairing
 
 import androidx.annotation.RequiresApi
 import java.net.InetAddress
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
@@ -11,17 +13,69 @@ internal data class MeshRow(val pin: String, val name: String, val local: Boolea
     val outgoing: MeshOutgoing, val inbound: Boolean)
 internal data class MeshView(val loading: Boolean = true, val unavailable: Boolean = false, val revision: Long? = null,
     val listening: Boolean = false, val rows: List<MeshRow> = emptyList())
-internal enum class MeshJoinResult { JOINED, INVALID, NOT_ADMITTED, UNAVAILABLE }
+internal enum class MeshJoinResult { JOINED, INVALID, NOT_ADMITTED, ADMIN_PAIRING_MISSING, UNAVAILABLE, AUTHENTICATION, CONFIRMATION, STATE_ERROR }
+
+internal interface LanMeshBackend {
+    fun watch(changed: () -> Unit): AutoCloseable
+    fun localPin(): String
+    fun read(): LanMeshRoster?
+    fun leave()
+    fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
+        publish: (() -> Unit) -> Unit): MeshJoinPublication
+    fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
+        publish: (() -> Unit) -> Unit): LanMeshRoster
+    fun listen(roster: LanMeshRoster, live: () -> Boolean, publish: (() -> Unit) -> Unit,
+        observed: (LanMeshRoster, String) -> Unit): OverviewListener?
+}
+
+private val meshCleanup = Executors.newSingleThreadExecutor { work ->
+    Thread(work, "clover-lan-mesh-close").apply { isDaemon = true }
+}
+
+/** All foreground owners of the process's single durable mesh. */
+@RequiresApi(29)
+internal object LanMeshSessions {
+    private val gate = Any()
+    // Include sessions closed by a prior Activity until their workers and listeners really finish.
+    private val sessions = mutableSetOf<LanMeshSession>()
+    @Volatile var leaving: CompletableFuture<Boolean>? = null
+        private set
+
+    fun start(create: () -> LanMeshBackend, changed: () -> Unit): LanMeshSession? = synchronized(gate) {
+        if (leaving != null) return null
+        LanMeshSession(create(), changed).also { session ->
+            sessions.add(session)
+            session.retired.whenComplete { _, _ -> synchronized(gate) { sessions.remove(session) } }
+        }
+    }
+
+    fun leave(session: LanMeshSession): CompletableFuture<Boolean> = synchronized(gate) {
+        leaving?.let { return it }
+        if (session !in sessions || !session.isOpen) return CompletableFuture.completedFuture(false)
+        val result = CompletableFuture<Boolean>()
+        leaving = result
+        val retiring = sessions.toList()
+        retiring.forEach { it.close() }
+        CompletableFuture.allOf(*retiring.map { it.retired }.toTypedArray()).whenCompleteAsync({ _, failure ->
+            val cleared = failure == null && runCatching { session.clearLocalRoster() }.isSuccess
+            synchronized(gate) { leaving = null }
+            result.complete(cleared)
+        }, meshCleanup)
+        result
+    }
+}
 
 /** One foreground lifetime. Serialized outgoing work and an independent bounded native listener. */
 @RequiresApi(29)
-internal class LanMeshSession(private val mesh: AndroidLanMesh, private val changed: () -> Unit) : AutoCloseable {
+internal class LanMeshSession(private val mesh: LanMeshBackend, private val changed: () -> Unit) : AutoCloseable {
     private val worker = ScheduledThreadPoolExecutor(1) { Thread(it, "clover-lan-mesh").apply { isDaemon = true } }.apply {
         setExecuteExistingDelayedTasksAfterShutdownPolicy(false)
         setContinueExistingPeriodicTasksAfterShutdownPolicy(false)
     }
     private val gate = Any()
     private var open = true
+    val isOpen get() = synchronized(gate) { open }
+    val retired = CompletableFuture<Unit>()
     private var scope = 0L
     private var watcher: AutoCloseable? = null
     private var listener: OverviewListener? = null
@@ -75,7 +129,11 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
             MeshJoinResult.JOINED
         } catch (_: MeshInvalidInvitation) { MeshJoinResult.INVALID }
         catch (_: MeshNotAdmitted) { MeshJoinResult.NOT_ADMITTED }
-        catch (_: Exception) { MeshJoinResult.UNAVAILABLE }
+        catch (_: MeshAdminPairingMissing) { MeshJoinResult.ADMIN_PAIRING_MISSING }
+        catch (_: MeshUnavailable) { MeshJoinResult.UNAVAILABLE }
+        catch (_: MeshAuthenticationFailed) { MeshJoinResult.AUTHENTICATION }
+        catch (_: MeshConfirmationRejected) { MeshJoinResult.CONFIRMATION }
+        catch (_: Exception) { MeshJoinResult.STATE_ERROR }
         complete(result)
     }
 
@@ -147,6 +205,7 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
             if (confirmed != null) {
                 adopt(confirmed, checkNotNull(localPin))
             }
+            if (roster?.members?.containsKey(pin) != true) { update(); return }
             val own = localPin
             val sameEndpoint = confirmed != null && stable != null && own != null &&
                 stable.members[pin]?.address == roster?.members?.get(pin)?.address &&
@@ -163,7 +222,7 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
 
     private fun refresh() {
         val epoch = synchronized(gate) { if (!open || watcher == null) return else scope }
-        val current = try { mesh.read()?.let { it to mesh.identity().fingerprint.hex() } }
+        val current = try { mesh.read()?.let { it to mesh.localPin() } }
         catch (_: Exception) {
             synchronized(gate) {
                 if (current(epoch)) { roster = null; clearEvidence(); detachListener(); update(unavailable = true) }
@@ -185,22 +244,25 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
                 synchronized(gate) {
                     if (current(epoch)) {
                         adopt(durable, current.second)
-                        inbound.add(pin)
+                        if (roster?.members?.containsKey(pin) == true) inbound.add(pin)
                         update()
                     }
                 }
             }
-        }.getOrNull()
-        synchronized(gate) {
-            if (started == null) return
-            if (!current(epoch)) { release(started); return }
-            listener = started
-            listenerAt = address
-            started.finished.whenComplete { _, _ -> synchronized(gate) {
-                if (open && listener === started) { listener = null; listenerAt = null; inbound.clear(); update() }
-            } }
-            update()
+        }.getOrNull() ?: return
+        val adopted = synchronized(gate) {
+            if (!current(epoch)) false else {
+                listener = started
+                listenerAt = address
+                started.finished.whenComplete { _, _ -> synchronized(gate) {
+                    if (open && listener === started) { listener = null; listenerAt = null; inbound.clear(); update() }
+                } }
+                update()
+                true
+            }
         }
+        // Await on this worker so its termination also accounts for an unadopted, late bind.
+        if (!adopted) closeListener(started)
     }
 
     private fun adopt(current: LanMeshRoster, pin: String) {
@@ -234,7 +296,7 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
     }
 
     private fun detachListener() {
-        listener?.let(::release)
+        listener?.let { detached -> meshCleanup.execute { closeListener(detached) } }
         listener = null
         listenerAt = null
     }
@@ -259,13 +321,21 @@ internal class LanMeshSession(private val mesh: AndroidLanMesh, private val chan
             watcher.also { watcher = null }
         }
         worker.shutdownNow()
-        subscription?.let(::release)
+        meshCleanup.execute {
+            runCatching { subscription?.close() }
+            // Detached listeners were queued ahead of this task, but the worker may still be
+            // shutting down a listener that started after close took the publication gate.
+            worker.awaitTermination(Long.MAX_VALUE, TimeUnit.NANOSECONDS)
+            retired.complete(Unit)
+        }
+        changed()
     }
 
-    private companion object {
-        private val cleanup = java.util.concurrent.Executors.newSingleThreadExecutor { work ->
-            Thread(work, "clover-lan-mesh-close").apply { isDaemon = true }
-        }
-        fun release(resource: AutoCloseable) { cleanup.execute { runCatching { resource.close() } } }
+    fun clearLocalRoster() = mesh.leave()
+
+    private fun closeListener(endpoint: OverviewListener) {
+        runCatching { endpoint.close() }
+        // close() is only a request when the native listener's serve thread won the close CAS.
+        endpoint.finished.join()
     }
 }

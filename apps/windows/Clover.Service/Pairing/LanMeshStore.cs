@@ -10,6 +10,9 @@ internal sealed class LanMeshStore(string directory)
 {
     private readonly string path = Path.Combine(directory, "lan-mesh-v1.json");
     private readonly object gate = new();
+    // Changes only on local lifecycle transitions, not on signed revisions.
+    private long epoch;
+    internal long Epoch => Volatile.Read(ref epoch);
     private const int Limit = 16 * 1024;
     internal sealed record AdminBinding(string AdapterId, int PrefixLength);
     private sealed record Saved(string LocalPin, AdminBinding? Binding, byte[] Packet);
@@ -22,25 +25,34 @@ internal sealed class LanMeshStore(string directory)
         catch (DirectoryNotFoundException) { return false; }
     }
 
-    internal Snapshot? Read(X509Certificate2 identity)
-    {
-        lock (gate) return ReadCore(LanMeshCodec.Pin(identity));
-    }
-
-    internal void Create(X509Certificate2 identity, LanMeshRoster roster, AdminBinding? binding, Action recheck, CancellationToken ct)
+    internal Snapshot? Read(X509Certificate2 identity, long? expectedEpoch = null)
     {
         lock (gate)
         {
-            var local = LanMeshCodec.Pin(identity);
-            if (ReadCore(local) is not null) throw new IOException("This installation already has a LAN mesh.");
-            Write(local, roster, binding, false, recheck, ct);
+            RequireEpoch(expectedEpoch);
+            return ReadCore(LanMeshCodec.Pin(identity));
         }
     }
 
-    internal LanMeshRoster Admit(X509Certificate2 identity, LanMeshMember candidate, Action<Snapshot> recheck, CancellationToken ct)
+    internal void Create(X509Certificate2 identity, LanMeshRoster roster, AdminBinding? binding, Action recheck, CancellationToken ct,
+        long? expectedEpoch = null)
     {
         lock (gate)
         {
+            RequireEpoch(expectedEpoch);
+            var local = LanMeshCodec.Pin(identity);
+            if (ReadCore(local) is not null) throw new IOException("This installation already has a LAN mesh.");
+            Write(local, roster, binding, false, recheck, ct);
+            Interlocked.Increment(ref epoch);
+        }
+    }
+
+    internal LanMeshRoster Admit(X509Certificate2 identity, LanMeshMember candidate, Action<Snapshot> recheck, CancellationToken ct,
+        long expectedEpoch)
+    {
+        lock (gate)
+        {
+            RequireEpoch(expectedEpoch);
             string local = LanMeshCodec.Pin(identity);
             var active = ReadCore(local) ?? throw NoMesh();
             var roster = active.Roster;
@@ -55,16 +67,60 @@ internal sealed class LanMeshStore(string directory)
         }
     }
 
-    internal LanMeshRoster Accept(X509Certificate2 identity, string peer, LanMeshRoster incoming, bool allowStale,
-        Action recheck, CancellationToken ct)
+    internal void Remove(X509Certificate2 identity, string memberPin, CancellationToken ct, long expectedEpoch)
     {
-        lock (gate) return AcceptCore(identity, peer, incoming, allowStale, recheck, ct);
+        lock (gate)
+        {
+            RequireEpoch(expectedEpoch);
+            string local = LanMeshCodec.Pin(identity);
+            var active = ReadCore(local) ?? throw NoMesh();
+            var roster = active.Roster;
+            if (local != roster.AdminPin) throw new IOException("Only the LAN mesh administrator can remove a device.");
+            if (memberPin == local) throw new IOException("Use Reset local mesh for this device.");
+            if (roster.Find(memberPin) is null) throw new IOException("The selected device is not a member.");
+            if (roster.Revision == uint.MaxValue) throw new IOException("The LAN mesh cannot publish another roster revision.");
+            ct.ThrowIfCancellationRequested();
+            var signed = LanMeshCodec.Sign(identity, roster.Network, roster.Revision + 1, roster.Members.Where(m => m.Pin != memberPin));
+            Write(local, signed, active.Binding, true, static () => { }, ct);
+        }
+    }
+
+    internal void ResetLocal(X509Certificate2 identity, bool administrator, CancellationToken ct, long expectedEpoch)
+    {
+        lock (gate)
+        {
+            RequireEpoch(expectedEpoch);
+            var active = ReadCore(LanMeshCodec.Pin(identity)) ?? throw NoMesh();
+            if ((active.Binding is not null) != administrator) throw new IOException("The local LAN mesh role changed.");
+            ct.ThrowIfCancellationRequested();
+            File.Delete(path);
+            Interlocked.Increment(ref epoch);
+        }
+    }
+
+    private void RequireEpoch(long? expected)
+    {
+        if (expected is { } value && value != epoch) throw new IOException("The local LAN mesh changed. Try again.");
+    }
+
+    internal LanMeshRoster Accept(X509Certificate2 identity, string peer, LanMeshRoster incoming, bool allowStale,
+        Action recheck, CancellationToken ct, long? expectedEpoch = null)
+    {
+        lock (gate)
+        {
+            RequireEpoch(expectedEpoch);
+            return AcceptCore(identity, peer, incoming, allowStale, recheck, ct);
+        }
     }
 
     internal ValueTask Reply(X509Certificate2 identity, string peer, LanMeshRoster incoming,
-        Func<LanMeshRoster, ValueTask> write, Action recheck, CancellationToken ct)
+        Func<LanMeshRoster, ValueTask> write, Action recheck, CancellationToken ct, long? expectedEpoch = null)
     {
-        lock (gate) return write(AcceptCore(identity, peer, incoming, true, recheck, ct));
+        lock (gate)
+        {
+            RequireEpoch(expectedEpoch);
+            return write(AcceptCore(identity, peer, incoming, true, recheck, ct));
+        }
     }
 
     private LanMeshRoster AcceptCore(X509Certificate2 identity, string peer, LanMeshRoster incoming, bool allowStale,

@@ -14,7 +14,7 @@ internal sealed partial class PairingWindow
         private readonly Window owner;
         private readonly Grid devices;
         private readonly ScrollViewer section;
-        private readonly Button open, back, create, join, refresh, admit, copy, check;
+        private readonly Button open, back, create, join, refresh, admit, copy, check, remove, resetLocal;
         private readonly StackPanel enrollment, roster, admin;
         private readonly ComboBox binding, candidate;
         private readonly TextBox invitation;
@@ -25,10 +25,13 @@ internal sealed partial class PairingWindow
         private readonly Action suspendDevices, resumeDevices;
         private Session? session;
         private Task stopped = Task.CompletedTask;
+        private Task? waitingForReset;
         private IReadOnlyList<PairingEndpoint> bindings = [];
         private MemberChoice[] choices = [];
         private string? localPin;
-        private bool active, disposed, working, refreshing;
+        private bool active, disposed, working, refreshing, resetting;
+        private long? meshEpoch;
+        private ContentDialog? confirming;
 
         private sealed record Session(WindowsLanMesh.Foreground Surface, CancellationTokenSource Lifetime);
         private sealed record BindingChoice(PairingEndpoint Endpoint)
@@ -63,6 +66,8 @@ internal sealed partial class PairingWindow
             admit = Get<Button>("MeshAdmit");
             copy = Get<Button>("MeshCopy");
             check = Get<Button>("MeshCheck");
+            remove = Get<Button>("MeshRemove");
+            resetLocal = Get<Button>("MeshResetLocal");
             invitation = Get<TextBox>("MeshInvitation");
             invitation.MaxLength = LanMeshCodec.InvitationLimit;
             enrollment = Get<StackPanel>("MeshEnrollment");
@@ -94,7 +99,7 @@ internal sealed partial class PairingWindow
             {
                 string text = invitation.Text;
                 _ = RunAsync("Checking the invitation with its administrator…", "Joined the network.", (s, ct) =>
-                    Task.Run(() => mesh.JoinAsync(text, ct), ct), () => invitation.Text = "");
+                    Task.Run(() => mesh.JoinAsync(text, ct), ct), () => invitation.Text = "", joining: true);
             };
             refresh.Click += (_, _) => _ = LoadCandidatesAsync();
             admit.Click += (_, _) =>
@@ -110,6 +115,8 @@ internal sealed partial class PairingWindow
                         (s, ct) => Task.Run(() => s.Surface.CheckAsync(item.Pin, ct), ct));
             };
             copy.Click += (_, _) => _ = CopyAsync();
+            remove.Click += (_, _) => _ = ConfirmMutationAsync(local: false);
+            resetLocal.Click += (_, _) => _ = ConfirmMutationAsync(local: true);
             UpdateButtons();
         }
 
@@ -121,24 +128,32 @@ internal sealed partial class PairingWindow
         private void WindowChanged(AppWindow sender, AppWindowChangedEventArgs args) => UpdateForeground();
         private void UpdateForeground()
         {
-            bool use = !disposed && active && owner.AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized }
+            bool use = !disposed && !resetting && active && owner.AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized }
                 && (devices.Visibility == Visibility.Visible || section.Visibility == Visibility.Visible);
             if (use && session is null && stopped.IsCompleted)
             {
-                session = new(mesh.OpenForeground(), new());
-                if (section.Visibility == Visibility.Visible) _ = RefreshAsync();
+                if (mesh.OpenForeground(out var pendingReset) is { } surface)
+                {
+                    session = new(surface, new());
+                    if (section.Visibility == Visibility.Visible) _ = RefreshAsync();
+                }
+                else
+                {
+                    if (section.Visibility == Visibility.Visible) summary.Text = "Waiting for the local LAN mesh reset to finish…";
+                    if (pendingReset is not null && !ReferenceEquals(waitingForReset, pendingReset))
+                    {
+                        waitingForReset = pendingReset;
+                        _ = RestartAfterResetAsync(pendingReset);
+                    }
+                }
             }
             else if (use && session is null) _ = RestartAfterStopAsync(stopped);
             else if (!use && session is not null)
             {
-                var retiring = session;
-                session = null;
-                retiring.Lifetime.Cancel();
-                stopped = StopAsync(retiring);
+                confirming?.Hide();
+                Retire(session);
                 working = refreshing = false;
-                choices = [];
-                members.Items.Clear();
-                candidate.ItemsSource = null;
+                ClearRoster();
                 if (section.Visibility == Visibility.Visible)
                 {
                     summary.Text = "LAN mesh paused while Devices is not active.";
@@ -148,10 +163,33 @@ internal sealed partial class PairingWindow
             UpdateButtons();
         }
 
+        private void Retire(Session retiring)
+        {
+            session = null;
+            retiring.Lifetime.Cancel();
+            stopped = StopAsync(retiring);
+        }
+
+        private void ClearRoster()
+        {
+            meshEpoch = null;
+            localPin = null;
+            choices = [];
+            members.Items.Clear();
+            candidate.ItemsSource = null;
+        }
+
         private async Task RestartAfterStopAsync(Task retirement)
         {
             await retirement;
             if (!disposed && ReferenceEquals(retirement, stopped)) UpdateForeground();
+        }
+        private async Task RestartAfterResetAsync(Task pendingReset)
+        {
+            await pendingReset;
+            if (!ReferenceEquals(waitingForReset, pendingReset)) return;
+            waitingForReset = null;
+            if (!disposed) UpdateForeground();
         }
         private static async Task StopAsync(Session retiring)
         {
@@ -197,7 +235,7 @@ internal sealed partial class PairingWindow
                     var value = s.Surface.Read();
                     return (value, value.Roster is null ? mesh.Bindings() : Array.Empty<PairingEndpoint>());
                 }, s.Lifetime.Token);
-                if (!Current(s)) return;
+                if (!Current(s) || working) return;
                 Render(snapshot, available);
             }
             catch (Exception error) when (WindowsLanMesh.Expected(error))
@@ -205,6 +243,7 @@ internal sealed partial class PairingWindow
                 if (Current(s))
                 {
                     enrollment.Visibility = roster.Visibility = Visibility.Collapsed;
+                    ClearRoster();
                     summary.Text = "The saved LAN mesh or local network could not be read.";
                 }
             }
@@ -216,6 +255,7 @@ internal sealed partial class PairingWindow
             if (snapshot.Roster is not { } network)
             {
                 roster.Visibility = Visibility.Collapsed;
+                ClearRoster();
                 enrollment.Visibility = Visibility.Visible;
                 summary.Text = available.Count == 0 ? "No network joined. No eligible local LAN address is available for Create." :
                     "No network joined. Select an address to create a network, or paste an invitation to join.";
@@ -233,6 +273,8 @@ internal sealed partial class PairingWindow
             roster.Visibility = Visibility.Visible;
             localPin = snapshot.LocalPin;
             bool isAdmin = localPin == network.AdminPin;
+            meshEpoch = snapshot.Epoch;
+            resetLocal.Content = isAdmin ? "Reset local mesh" : "Leave network";
             admin.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
             string role = isAdmin ? "Administrator" : "Member";
             summary.Text = $"{role} · Roster revision {network.Revision} · " + (snapshot.Listening
@@ -255,18 +297,89 @@ internal sealed partial class PairingWindow
 
         private void UpdateButtons()
         {
-            bool usable = !working && session is not null && section.Visibility == Visibility.Visible;
+            bool usable = !working && !resetting && session is not null && section.Visibility == Visibility.Visible;
             bool remote = members.SelectedItem is MemberChoice choice && choice.Pin != localPin;
             create.IsEnabled = usable && binding.SelectedItem is BindingChoice;
             join.IsEnabled = usable && invitation.Text.Length != 0;
             check.IsEnabled = usable && remote;
             copy.IsEnabled = usable && remote && admin.Visibility == Visibility.Visible;
+            remove.IsEnabled = usable && remote && meshEpoch is not null && admin.Visibility == Visibility.Visible;
+            resetLocal.IsEnabled = usable && meshEpoch is not null;
             refresh.IsEnabled = usable;
             admit.IsEnabled = usable && candidate.SelectedItem is PeerChoice;
             back.IsEnabled = !working;
         }
 
-        private async Task RunAsync(string progress, string? success, Func<Session, CancellationToken, Task> run, Action? done = null)
+        private async Task ConfirmMutationAsync(bool local)
+        {
+            if (working || resetting || session is not { } s || !Current(s) || meshEpoch is not { } epoch) return;
+            bool administrator = admin.Visibility == Visibility.Visible;
+            var target = members.SelectedItem as MemberChoice;
+            if (!local && (!administrator || target is null || target.Pin == localPin)) return;
+            string action = !local ? "Remove from network" : administrator ? "Reset local mesh" : "Leave network";
+            string explanation = !local
+                ? $"Remove {target!.Label} from this LAN mesh? Devices that receive the updated roster will stop accepting this member. Direct pairing and saved routes will stay."
+                : administrator
+                    ? "Clear this device’s LAN mesh and stop administering it? This does not revoke the roster saved on other devices. Direct pairings, saved routes and this device’s identity will stay."
+                    : "Clear this device’s LAN mesh? This does not remove this device from the administrator’s roster. Direct pairings, saved routes and this device’s identity will stay.";
+            var launcher = local ? resetLocal : remove;
+            var dialog = new ContentDialog
+            {
+                XamlRoot = section.XamlRoot, Title = action, Content = new TextBlock { Text = explanation, TextWrapping = TextWrapping.Wrap },
+                PrimaryButtonText = action, CloseButtonText = "Cancel", DefaultButton = ContentDialogButton.Close,
+            };
+            confirming = dialog;
+            working = true;
+            bool cleared = false;
+            UpdateButtons();
+            try
+            {
+                if (await dialog.ShowAsync() != ContentDialogResult.Primary || !Current(s) || meshEpoch != epoch) return;
+                if (!local)
+                {
+                    var ct = s.Lifetime.Token;
+                    await Task.Run(() => mesh.Remove(target!.Pin, ct, epoch), ct);
+                    if (Current(s)) notice.Text = "Device removed from the signed roster. Other devices must receive the updated roster.";
+                    return;
+                }
+
+                resetting = true;
+                // Acquire the shared reset gate before this window can retire its session.
+                var reset = mesh.ResetLocalAsync(administrator, CancellationToken.None, epoch);
+                Retire(s);
+                notice.Text = "Clearing local LAN mesh…";
+                await reset;
+                if (disposed) return;
+                cleared = true;
+                ClearRoster();
+                roster.Visibility = Visibility.Collapsed;
+                notice.Text = administrator ? "Local mesh reset. Direct pairings and saved routes were kept." :
+                    "Left the LAN mesh on this device. Direct pairings and saved routes were kept.";
+            }
+            catch (Exception error) when (WindowsLanMesh.Expected(error) || error is System.Runtime.InteropServices.COMException)
+            {
+                if (!disposed && (resetting || Current(s))) notice.Text = local ?
+                    "Could not clear the local LAN mesh. Reopen LAN mesh and try again." :
+                    "Could not remove the member. Check the current roster and try again.";
+            }
+            finally
+            {
+                confirming = null;
+                if (resetting || Current(s))
+                {
+                    resetting = working = refreshing = false;
+                    if (!disposed)
+                    {
+                        UpdateForeground();
+                        _ = RefreshAsync();
+                        (cleared ? back : launcher).Focus(FocusState.Programmatic);
+                    }
+                }
+            }
+        }
+
+        private async Task RunAsync(string progress, string? success, Func<Session, CancellationToken, Task> run,
+            Action? done = null, bool joining = false)
         {
             if (working || session is not { } s || !Current(s)) return;
             working = true;
@@ -281,8 +394,10 @@ internal sealed partial class PairingWindow
             }
             catch (Exception error) when (WindowsLanMesh.Expected(error) || error is System.Runtime.InteropServices.COMException)
             {
-                if (Current(s)) notice.Text = error is IOException or InvalidDataException or PairingEndpointException ? error.Message :
-                    "The LAN mesh operation could not be completed. Check the peer, scope and invitation, then try again.";
+                if (Current(s)) notice.Text = joining
+                    ? error is WindowsLanMesh.JoinFailure failure ? failure.Message : "Could not save the LAN mesh on this device. Reopen LAN mesh and try again."
+                    : error is IOException or InvalidDataException or PairingEndpointException ? error.Message :
+                        "The LAN mesh operation could not be completed. Check the peer and LAN path, then try again.";
             }
             finally
             {

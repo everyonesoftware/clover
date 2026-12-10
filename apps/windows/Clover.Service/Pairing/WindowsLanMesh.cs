@@ -16,11 +16,14 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
         Func<int, IPAddress, bool> BestInterface, Func<PairingLanScope, IPAddress, bool> OnLink,
         Func<X509Certificate2, LanMeshRoster, LanMeshMember, CancellationToken, Task<LanMeshRoster>>? LoopbackFetch = null);
     internal sealed record Admission(string Pin, string Name, Guid Generation, IPAddress Address);
-    internal sealed record Status(LanMeshRoster? Roster, string? LocalPin, bool Listening, IReadOnlySet<string> Verified);
+    internal sealed record Status(LanMeshRoster? Roster, string? LocalPin, bool Listening, IReadOnlySet<string> Verified, long Epoch);
     private readonly Network network = testNetwork ?? new(() => PairingNetwork.Current(PairingMode.Lan)
         .Where(e => WindowsPairingIngress.IsPhysicalLan(e.Scope.InterfaceIndex)).ToArray(),
         WindowsPairingIngress.IsIsolated, WindowsPairingIngress.UsesBestIPv4Interface, WindowsPairingIngress.UsesOnLinkIPv4Route);
     private readonly LanMeshStore store = new(directory);
+    private readonly object foregroundGate = new();
+    private readonly HashSet<Foreground> foregrounds = [];
+    private TaskCompletionSource? resetPending;
     private const int MaxListeners = 8;
     private static readonly TimeSpan ConnectBudget = TimeSpan.FromSeconds(3);
 
@@ -28,12 +31,13 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
 
     internal void Create(PairingEndpoint selected, string name, CancellationToken ct)
     {
+        long epoch = store.Epoch;
         ct.ThrowIfCancellationRequested();
         RequireBinding(selected);
         using var identity = OpenForCreate();
         var roster = LanMeshCodec.Create(identity, name, selected.Scope.Address);
         store.Create(identity, roster, new(selected.AdapterId, selected.Scope.PrefixLength),
-            () => RequireBinding(selected), ct);
+            () => RequireBinding(selected), ct, epoch);
     }
 
     internal IReadOnlyList<Admission> Candidates(CancellationToken ct)
@@ -58,18 +62,62 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
         return result;
     }
 
-    internal void Admit(Admission approval, CancellationToken ct) =>
+    internal void Admit(Admission approval, CancellationToken ct)
+    {
+        long epoch = store.Epoch;
+        // PairingState can nest the mesh store; store callbacks must not acquire PairingState.
         pairing.WithPeerEnrollment(approval.Pin, (identity, generation) =>
         {
             var peer = pairing.ListPeerEnrollments().Single(p => p.Fingerprint == approval.Pin);
-            store.Admit(identity, new(approval.Pin, approval.Name, approval.Address), snapshot =>
+            var snapshot = store.Read(identity, epoch) ?? throw LanMeshStore.NoMesh();
+            var selected = AdminEndpoint(snapshot) ?? throw LostPath();
+            if (FindAdmission(peer, identity, generation, identity, selected) != approval)
+                throw new IOException("The approved peer enrollment or verified LAN address changed. Refresh the list.");
+            store.Admit(identity, new(approval.Pin, approval.Name, approval.Address), active =>
             {
-                var bound = AdminEndpoint(snapshot) ?? throw new IOException("The administrator’s selected LAN binding is not available.");
-                if (FindAdmission(peer, identity, generation, identity, bound) != approval)
-                    throw new IOException("The approved peer enrollment or verified LAN address changed. Refresh the list.");
-            }, ct);
+                if (!Same(AdminEndpoint(active), selected)) throw LostPath();
+                RequireRoute(selected, approval.Address, selected, ct);
+            }, ct, epoch);
             return true;
         });
+    }
+
+    internal void Remove(string memberPin, CancellationToken ct, long expectedEpoch)
+    {
+        using var identity = OpenIdentity();
+        store.Remove(identity, memberPin, ct, expectedEpoch);
+    }
+
+    internal async Task ResetLocalAsync(bool administrator, CancellationToken ct, long expectedEpoch)
+    {
+        var pending = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Foreground[] retiring;
+        lock (foregroundGate)
+        {
+            if (resetPending is not null) throw new IOException("The local LAN mesh is already being cleared.");
+            resetPending = pending;
+            retiring = foregrounds.ToArray();
+        }
+        try
+        {
+            // Include foregrounds still draining from a closed window, and block new
+            // windows until retirement and the durable deletion have both settled.
+            await Task.WhenAll(retiring.Select(s => s.DisposeAsync().AsTask())).ConfigureAwait(false);
+            await Task.Run(() =>
+            {
+                using var identity = OpenIdentity();
+                store.ResetLocal(identity, administrator, ct, expectedEpoch);
+            }, ct).ConfigureAwait(false);
+        }
+        finally
+        {
+            lock (foregroundGate)
+            {
+                resetPending = null;
+                pending.SetResult();
+            }
+        }
+    }
 
     private Admission? FindAdmission(PairingPeer peer, X509Certificate2 active, Guid? generation,
         X509Certificate2 identity, PairingEndpoint bound)
@@ -104,26 +152,69 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
         Func<X509Certificate2, LanMeshRoster, CancellationToken, Task<(LanMeshRoster Roster, Action RequirePath)>> exchange,
         CancellationToken ct)
     {
-        var offer = LanMeshCodec.Import(text);
-        using var identity = openIdentity(false);
+        ct.ThrowIfCancellationRequested();
+        long epoch = store.Epoch;
+        LanMeshRoster offer;
+        try { offer = LanMeshCodec.Import(text); }
+        catch (Exception error) when (Expected(error))
+        { throw new JoinFailure("Invalid invitation. Ask the administrator to copy a fresh invitation for this device."); }
+
+        using var identity = OpenJoinIdentity();
         string local = LanMeshCodec.Pin(identity);
-        if (store.Read(identity) is not null) throw new IOException("This installation already has a LAN mesh.");
-        LanMeshProtocol.RequireMembers(offer, local, offer.AdminPin);
-        var generation = pairing.WithPeerEnrollment(offer.AdminPin, (active, gen) =>
+        if (store.Read(identity, epoch) is not null)
+            throw new JoinFailure("This device already has a LAN mesh. Leave or reset it before joining another network.");
+        if (local == offer.AdminPin || offer.Find(local) is null)
+            throw new JoinFailure("This device is not admitted in the invitation. Ask the administrator to admit it and copy a fresh invitation.");
+        var generation = WithAdministratorPairing(static (_, gen) => gen);
+
+        LanMeshRoster received;
+        Action requirePath;
+        try { (received, requirePath) = await exchange(identity, offer, ct).ConfigureAwait(false); }
+        catch (Exception error) when (Expected(error))
         {
-            if (local != LanMeshCodec.Pin(active)) throw LostPath();
-            return gen;
-        });
-        var (received, requirePath) = await exchange(identity, offer, ct).ConfigureAwait(false);
-        LanMeshProtocol.ValidateAgainst(offer, received, local, offer.AdminPin, allowStale: false);
-        pairing.WithPeerEnrollment(offer.AdminPin, (active, generationNow) =>
+            ct.ThrowIfCancellationRequested();
+            throw error switch
+            {
+                ScopeUnavailable or NetworkInformationException or PairingEndpointException => JoinScopeFailure(),
+                LanMeshProtocol.RosterRejection or InvalidDataException => JoinRosterFailure(),
+                AuthenticationException => new JoinFailure("TLS authentication failed. Verify the direct administrator pairing on both devices and use a fresh invitation."),
+                _ => new JoinFailure("Could not connect on the scoped LAN route. Keep Devices open on the administrator and check that it is listening for direct LAN checks."),
+            };
+        }
+
+        try { LanMeshProtocol.ValidateAgainst(offer, received, local, offer.AdminPin, allowStale: false); }
+        catch (AuthenticationException) { throw JoinRosterFailure(); }
+        if (!offer.Admin.Address.Equals(received.Admin.Address)) throw JoinRosterFailure();
+        WithAdministratorPairing((active, generationNow) =>
         {
-            if (generationNow != generation || LanMeshCodec.Pin(active) != local)
-                throw new AuthenticationException("The direct pairing with the administrator changed during Join.");
-            if (!offer.Admin.Address.Equals(received.Admin.Address)) throw LostPath();
-            store.Create(active, received, null, requirePath, ct);
+            if (generationNow != generation) throw JoinPairingFailure();
+            try { store.Create(active, received, null, requirePath, ct, epoch); }
+            catch (ScopeUnavailable) { throw JoinScopeFailure(); }
             return true;
         });
+
+        T WithAdministratorPairing<T>(Func<X509Certificate2, Guid?, T> use)
+        {
+            // Classify pairing reads, never read or mutate the roster under any reversed lock order.
+            bool admitted = false;
+            try
+            {
+                return pairing.WithPeerEnrollment(offer.AdminPin, (active, gen) =>
+                {
+                    admitted = LanMeshCodec.Pin(active) == local;
+                    if (!admitted) throw new AuthenticationException();
+                    return use(active, gen);
+                });
+            }
+            catch (Exception error) when (!admitted && Expected(error))
+            { throw JoinPairingFailure(); }
+        }
+
+        X509Certificate2 OpenJoinIdentity()
+        {
+            try { return openIdentity(false); }
+            catch (Exception error) when (Expected(error)) { throw JoinPairingFailure(); }
+        }
     }
 
     private async Task<(LanMeshRoster Roster, PairingEndpoint Endpoint)> FetchAsync(X509Certificate2 identity,
@@ -177,12 +268,27 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
         ct.ThrowIfCancellationRequested();
         if (!Same(Resolve(address), endpoint) || admin is not null && (!Same(admin, endpoint) || !IsIsolated(admin))) throw LostPath();
     }
-    private static IOException LostPath() => new("A unique current on-link LAN path is not available.");
+    private sealed class ScopeUnavailable() : IOException("A unique current on-link LAN path is not available.");
+    internal sealed class JoinFailure(string message) : IOException(message);
+    private static ScopeUnavailable LostPath() => new();
+    private static JoinFailure JoinPairingFailure() => new("Administrator pairing missing or changed. Use Add Device to confirm a direct pairing with the administrator on both devices.");
+    private static JoinFailure JoinScopeFailure() => new("Scoped LAN route unavailable. Connect both devices to the same local Wi-Fi or Ethernet network and check the administrator’s selected LAN address.");
+    private static JoinFailure JoinRosterFailure() => new("Roster rejected or not received. Ask the administrator to check that this device is still a member and copy a fresh invitation.");
     internal static bool Expected(Exception error) => error is IOException or InvalidDataException or AuthenticationException or
         SocketException or NetworkInformationException or UnauthorizedAccessException or CryptographicException or
         PairingEndpointException or TimeoutException or OperationCanceledException or ObjectDisposedException or InvalidOperationException;
 
-    internal Foreground OpenForeground() => new(this, testNetwork is null);
+    internal Foreground? OpenForeground(out Task? pendingReset)
+    {
+        lock (foregroundGate)
+        {
+            pendingReset = resetPending?.Task;
+            if (pendingReset is not null) return null;
+            var foreground = new Foreground(this, testNetwork is null);
+            foregrounds.Add(foreground);
+            return foreground;
+        }
+    }
 
     internal sealed class Foreground : IAsyncDisposable
     {
@@ -194,15 +300,16 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
         private readonly Dictionary<PairingEndpoint, Listener> listeners = [];
         private readonly Dictionary<string, Evidence> evidence = new(StringComparer.Ordinal);
         // Retry eligibility lasts for this foreground only; it is not path evidence.
-        private readonly HashSet<(string Network, string Pin)> previouslyVerified = [];
+        private readonly HashSet<(long Epoch, string Pin)> previouslyVerified = [];
         private readonly WindowsPairingIngress.RouteWatch? routeWatch;
         private readonly bool watchNetwork;
         private readonly Task reconcile, poll;
+        private readonly TaskCompletionSource stopped = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private int next;
         private long scopeVersion;
         private bool closed;
         private sealed record Listener(PairingDiscovery.PairingTcpListener Socket, CancellationTokenSource Lifetime, Task Run);
-        private sealed record Evidence(string Network, IPAddress Address, PairingEndpoint Endpoint);
+        private sealed record Evidence(long Epoch, IPAddress Address, PairingEndpoint Endpoint);
 
         internal Foreground(WindowsLanMesh owner, bool watchNetwork, bool runPoll = true)
         {
@@ -226,27 +333,29 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
 
         internal Status Read()
         {
+            long epoch = owner.store.Epoch;
             using var identity = owner.OpenExisting();
-            var snapshot = identity is null ? null : owner.store.Read(identity);
-            if (snapshot is null) return new(null, null, false, new HashSet<string>());
+            var snapshot = identity is null ? null : owner.store.Read(identity, epoch);
+            if (snapshot is null) return new(null, null, false, new HashSet<string>(), epoch);
             var admin = owner.AdminEndpoint(snapshot);
             lock (gate)
             {
                 foreach (var (pin, proof) in evidence.ToArray())
                 {
-                    if (proof.Network != snapshot.Roster.Network || !proof.Address.Equals(snapshot.Roster.Find(pin)?.Address) ||
+                    if (proof.Epoch != epoch || !proof.Address.Equals(snapshot.Roster.Find(pin)?.Address) ||
                         !Same(owner.Resolve(proof.Address), proof.Endpoint) || snapshot.Binding is not null && !Same(admin, proof.Endpoint))
                         evidence.Remove(pin);
                 }
                 var current = snapshot.Binding is null ? owner.Bindings() : admin is null ? Array.Empty<PairingEndpoint>() : new[] { admin };
                 return new(snapshot.Roster, LanMeshCodec.Pin(identity!), !closed && listeners.Any(item => item.Value.Socket.IsListening &&
                     current.Any(endpoint => Same(endpoint, item.Key))),
-                    evidence.Keys.ToHashSet(StringComparer.Ordinal));
+                    evidence.Keys.ToHashSet(StringComparer.Ordinal), epoch);
             }
         }
 
         internal async Task CheckAsync(string pin, CancellationToken ct, bool periodic = false)
         {
+            long epoch = owner.store.Epoch;
             using var operation = CancellationTokenSource.CreateLinkedTokenSource(token, ct);
             var cancel = operation.Token;
             bool entered = periodic ? await outgoing.WaitAsync(0, cancel).ConfigureAwait(false) :
@@ -261,20 +370,20 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
                 long started;
                 lock (gate) started = scopeVersion;
                 using var identity = owner.OpenIdentity();
-                var snapshot = owner.store.Read(identity) ?? throw LanMeshStore.NoMesh();
+                var snapshot = owner.store.Read(identity, epoch) ?? throw LanMeshStore.NoMesh();
                 var member = snapshot.Roster.Find(pin) ?? throw new IOException("The selected device is not a member.");
                 var admin = owner.AdminEndpoint(snapshot);
                 if (snapshot.Binding is not null && admin is null) throw LostPath();
                 var (received, endpoint) = await owner.FetchAsync(identity, snapshot.Roster, member, admin, cancel).ConfigureAwait(false);
                 // The reply cannot predate the packet this exchange sent. A separate
                 // exchange may already have durably published a newer revision.
-                var durable = owner.store.Accept(identity, pin, received, true, RequirePath, cancel);
+                var durable = owner.store.Accept(identity, pin, received, true, RequirePath, cancel, epoch);
                 lock (gate)
                 {
                     RequirePath();
-                    if (started != scopeVersion || !member.Address.Equals(durable.Find(pin)?.Address)) throw LostPath();
-                    evidence[pin] = new(durable.Network, member.Address, endpoint);
-                    previouslyVerified.Add((durable.Network, pin));
+                    if (started != scopeVersion || epoch != owner.store.Epoch || !member.Address.Equals(durable.Find(pin)?.Address)) throw LostPath();
+                    evidence[pin] = new(epoch, member.Address, endpoint);
+                    previouslyVerified.Add((epoch, pin));
                 }
 
                 void RequirePath() => owner.RequireRoute(endpoint, member.Address, admin, cancel);
@@ -305,7 +414,7 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
                 string[] allowed;
                 lock (gate)
                     allowed = roster.Members.Select(member => member.Pin).Where(pin => pin != status.LocalPin &&
-                        (pin == roster.AdminPin || previouslyVerified.Contains((roster.Network, pin))))
+                        (pin == roster.AdminPin || previouslyVerified.Contains((status.Epoch, pin))))
                         .Order(StringComparer.Ordinal).ToArray();
                 if (allowed.Length == 0) return;
                 if (next >= allowed.Length) next = 0;
@@ -374,10 +483,11 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
                         var connection = socket.Client;
                         PairingDiscovery.SetOutgoingInterface(connection, endpoint.Scope.InterfaceIndex);
                         connection.Ttl = 1;
+                        long epoch = owner.store.Epoch;
                         using var identity = owner.OpenIdentity();
                         await LanMeshProtocol.ServeAsync(socket, identity,
-                            pin => owner.store.Read(identity)?.Roster.Find(pin) is not null,
-                            (peer, packet, write, deadline) => owner.store.Reply(identity, peer, packet, write, RequirePath, deadline),
+                            pin => owner.store.Read(identity, epoch)?.Roster.Find(pin) is not null,
+                            (peer, packet, write, deadline) => owner.store.Reply(identity, peer, packet, write, RequirePath, deadline, epoch),
                             RequirePath, ct).ConfigureAwait(false);
 
                         void RequirePath()
@@ -386,7 +496,7 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
                             owner.RequireBinding(endpoint);
                             if (socket.Client is not { LocalEndPoint: IPEndPoint local, RemoteEndPoint: IPEndPoint remote } ||
                                 !local.Address.Equals(endpoint.Scope.Address)) throw LostPath();
-                            var snapshot = owner.store.Read(identity) ?? throw LanMeshStore.NoMesh();
+                            var snapshot = owner.store.Read(identity, epoch) ?? throw LanMeshStore.NoMesh();
                             if (snapshot.Binding is not null && !Same(owner.AdminEndpoint(snapshot), endpoint)) throw LostPath();
                             owner.RequireRoute(endpoint, remote.Address, null, ct);
                         }
@@ -398,12 +508,12 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
             finally { listener.Dispose(); }
         }
 
-        public async ValueTask DisposeAsync()
+        public ValueTask DisposeAsync()
         {
             Listener[] retiring;
             lock (gate)
             {
-                if (closed) return;
+                if (closed) return new(stopped.Task);
                 closed = true;
                 evidence.Clear();
                 previouslyVerified.Clear();
@@ -412,14 +522,31 @@ internal sealed class WindowsLanMesh(string directory, PairingState pairing, Fun
                 lifetime.Cancel();
                 foreach (var listener in retiring) listener.Socket.Dispose();
             }
-            if (watchNetwork) NetworkChange.NetworkAddressChanged -= NetworkChanged;
-            routeWatch?.Dispose();
-            foreach (var listener in retiring) await FinishAsync(listener).ConfigureAwait(false);
-            try { await Task.WhenAll(poll, reconcile).ConfigureAwait(false); }
-            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
-            await outgoing.WaitAsync().ConfigureAwait(false);
-            outgoing.Release();
-            lifetime.Dispose();
+            _ = DrainAsync(retiring);
+            return new(stopped.Task);
+        }
+
+        private async Task DrainAsync(Listener[] retiring)
+        {
+            Exception? failure = null;
+            try
+            {
+                if (watchNetwork) NetworkChange.NetworkAddressChanged -= NetworkChanged;
+                routeWatch?.Dispose();
+                foreach (var listener in retiring) await FinishAsync(listener).ConfigureAwait(false);
+                try { await Task.WhenAll(poll, reconcile).ConfigureAwait(false); }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+                await outgoing.WaitAsync().ConfigureAwait(false);
+                outgoing.Release();
+                lifetime.Dispose();
+            }
+            catch (Exception error) { failure = error; }
+            lock (owner.foregroundGate)
+            {
+                owner.foregrounds.Remove(this);
+                if (failure is null) stopped.SetResult();
+                else stopped.SetException(failure);
+            }
         }
 
         private static async Task FinishAsync(Listener listener)

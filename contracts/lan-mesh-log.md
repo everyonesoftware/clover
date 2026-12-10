@@ -1,0 +1,30 @@
+# Equal-member LAN mesh — design target, not a shipped protocol
+
+A replacement for the single-admin v1 roster. One device starts a network, but the founder has no continuing privileges. All enrolled Windows and Android devices have the same authority to admit and remove members. Ship the v1 testing fixes separately; do not reinterpret existing v1 pairings or rosters as equal-member consent. The first v2 test starts a fresh mesh without erasing normal pairings or local device identities.
+
+## Membership events
+
+- A mesh is anchored to one explicitly accepted genesis event with a random network ID and initial member. Membership is opt-in; a discovered LAN address, a TLS connection, an existing v1 membership, or a direct pairing never enrolls a device silently.
+- Changes reference their immediate causal parents by content ID, not by a counter. The immutable signed body binds the operation, network, actor identity and membership incarnation, subject identity, and the complete canonical parent set. A membership incarnation is the admission event ID, or the genesis ID for the first member. Signatures cover the canonical body with a distinct v2 purpose; a peer cannot convert an older signature into a membership action. Content IDs are based on the canonical body, not on randomized signature bytes. An exact duplicate changes nothing.
+- Admin-free Add Device uses the comparison and approval on both devices. Admission requires cryptographic proof of the recruit's approval bound to the exact event body and the selected mesh. The human confirms the network join, not only a point-to-point pairing. Removal names a specific device identity and includes the observed membership incarnation(s) from the actor's current view. A removed member is not able to refresh its own authority by replaying a previous join.
+- Signers must have been members in the complete causal past of each event. Unknown parent or unknown signer is pending, not trusted; reject invalid signatures, wrong network, malformed parent sets, cycles, and out-of-bounds input. Receiving a child does not authorize missing ancestors. Reconstruct authority from committed, verifiable history, never from peer-reported roster counts or a claimed latest revision.
+
+## Merge semantics to preserve in cross-platform vectors
+
+- Two disjoint additions, or two removals of different devices, both take effect. Order of receipt makes no difference. On reconnect a device exchanges missing events and recomputes its roster. There is no elected merger and no need to create an event solely to number the merged history.
+- Remove wins over a concurrent admission of the same identity. To come back, the device needs a fresh, mutually approved admission causally after the removal. Replaying an old admission, even from a valid member or a good connection, never undoes the removal.
+- An admission made by a concurrently removed signer must not silently take effect. Suppress that admission and any further admissions depending on its invalidated membership incarnation until explicitly reapproved by someone still authorized. An admission that causally precedes its signer's removal is not retroactively invalidated merely because the signer left later.
+- A causally authorized removal still takes effect if its author was concurrently removed. This avoids a circular decision when two parties remove one another. A removal already visible in an author's causal past cannot authorize that author's later actions. If valid concurrent removals leave no surviving members, don't secretly restore the founder or anyone else; a new network is required. Document this availability tradeoff rather than promise immediate revocation on both sides of a partition.
+- Durable state must be validated before it is presented or used for authorization. Historical events may be kept for verification even when they no longer affect active membership. No time-based tie-breaker, and no retention policy that forgets removals while admitting stale peers. Bounds and a long-term compaction scheme must be settled before shipping a wire protocol; a size cap must fail honestly instead of silently dropping history.
+
+## Transport and UI boundaries
+
+Use a versioned protocol distinct from v1. Keep authenticated LAN sessions scoped to the selected physical interface. Endpoints are discoverability hints; synchronize membership by cryptographic identities, not addresses. Keep roster membership, local reachability, and authorization to use other Clover surfaces separate. A revoked identity must not regain data-plane access merely to catch up; any limited sync path for a returning removed peer requires its own explicit design. **Leave** clears this device only. **Remove from network** creates a durable membership change. Copyable diagnostic stages must not include invitation contents, private keys, pairing codes, or full signed history.
+
+## Development order and acceptance
+
+1. Use deterministic cross-platform fixtures for independent branches, late/out-of-order parents, wrong-network and forged operations, different receipt orders, duplicate replay, concurrent remove/rejoin, concurrent removal of an inviter, and both directions of the mutually removed-author case. Exercise a restart and re-sync after removal.
+2. Integrate the signed event log into the native Services, then add LAN sync and Add Device consent. Verify that accidental mixing with v1 fails closed rather than implicitly expanding old trust.
+3. On three actual devices, take the founder offline, add a phone from the other member, bring the founder back, and observe the same roster without re-pairing. Split the network, perform independent removals on separate branches using disposable members, then merge; repeat with a stale invitation. Tailscale can stay connected if the actual mesh paths are verified as on-link Ethernet or Wi-Fi. Test live hardware separately from loopback and emulator evidence.
+
+This document fixes the product semantics for review, not the binary format, resolver algorithm, or proof of implementation.

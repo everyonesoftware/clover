@@ -168,7 +168,9 @@
           <Button x:Name="MeshRefreshCandidates" Content="Find eligible paired devices" Style="{StaticResource ServiceSecondaryButton}" />
           <ComboBox x:Name="MeshCandidate" Header="Eligible paired device" MinWidth="220" />
           <Button x:Name="MeshAdmit" Content="Admit selected device" Style="{StaticResource ServiceSecondaryButton}" />
+          <Button x:Name="MeshRemove" Content="Remove from network" Style="{StaticResource ServiceSecondaryButton}" />
         </StackPanel>
+        <Button x:Name="MeshResetLocal" Style="{StaticResource ServiceSecondaryButton}" />
       </StackPanel>
     </StackPanel>
   </ScrollViewer>

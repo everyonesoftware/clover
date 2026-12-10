@@ -7,6 +7,8 @@ import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 
+internal class MeshJoinPreparation(val enrollment: PairingEnrollment, val resetEpoch: Any)
+
 /** Separate, bounded, identity-bound roster. No invitations or route evidence are saved. */
 internal class LanMeshStore(private val file: File, private val peers: PeerTrust) {
     fun read(local: () -> ByteArray): LanMeshRoster? = synchronized(gate) {
@@ -16,24 +18,34 @@ internal class LanMeshStore(private val file: File, private val peers: PeerTrust
         peers.withMeshAdmin(roster.adminPin, pin) { roster }
     }
 
-    fun prepareJoin(invitation: LanMeshRoster, local: ByteArray): PairingEnrollment = synchronized(gate) {
+    fun prepareJoin(invitation: LanMeshRoster, local: ByteArray): MeshJoinPreparation = synchronized(gate) {
         if (readPacket() != null) throw IOException("This device already joined a network.")
-        LanMeshWire.requireMembers(invitation, local.hex(), invitation.adminPin)
-        peers.withMeshAdmin(invitation.adminPin, local) { it }
+        val localPin = local.hex()
+        if (localPin == invitation.adminPin || localPin !in invitation.members) throw MeshNotAdmitted()
+        peers.withMeshAdmin(invitation.adminPin, local) { MeshJoinPreparation(it, resetEpoch) }
     }
 
-    fun join(invitation: LanMeshRoster, confirmed: LanMeshRoster, local: ByteArray, expected: PairingEnrollment,
+    fun clear() = synchronized(gate) {
+        // Invalidate pre-clear join preparations even across a reopened store. This app has one mesh.
+        resetEpoch = Any()
+        Files.deleteIfExists(file.toPath())
+        if (!Files.notExists(file.toPath())) throw IOException("Could not clear the LAN network.")
+    }
+
+    fun join(invitation: LanMeshRoster, confirmed: LanMeshRoster, local: ByteArray, expected: MeshJoinPreparation,
         publish: (() -> Unit) -> Unit): LanMeshRoster = synchronized(gate) {
-        if (readPacket() != null || confirmed.revision < invitation.revision) throw IOException("Cannot join this network.")
+        if (expected.resetEpoch !== resetEpoch || readPacket() != null) throw IOException("Cannot join this network.")
         val localPin = local.hex()
         val adminPin = invitation.adminPin
-        LanMeshWire.effective(invitation, confirmed, localPin, adminPin)
-        // The TLS exchange used the invitation's exact source and destination.
-        if (listOf(localPin, adminPin).any { invitation.members[it]?.address != confirmed.members[it]?.address }) {
-            throw IOException("The mesh join endpoints changed.")
+        meshConfirmation {
+            LanMeshWire.effective(invitation, confirmed, localPin, adminPin)
+            // The TLS exchange used the invitation's exact source and destination.
+            if (confirmed.revision < invitation.revision || listOf(localPin, adminPin).any {
+                    invitation.members[it]?.address != confirmed.members[it]?.address
+                }) throw MeshConfirmationRejected()
         }
         peers.withMeshAdmin(invitation.adminPin, local) {
-            if (it != expected) throw IOException("The administrator pairing changed.")
+            if (it != expected.enrollment) throw MeshAdminPairingMissing()
             save(confirmed, publish)
         }
         confirmed
@@ -83,5 +95,8 @@ internal class LanMeshStore(private val file: File, private val peers: PeerTrust
         }
     }
 
-    private companion object { val gate = Any() }
+    private companion object {
+        val gate = Any()
+        var resetEpoch = Any()
+    }
 }

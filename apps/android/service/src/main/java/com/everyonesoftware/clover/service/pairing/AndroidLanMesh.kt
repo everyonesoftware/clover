@@ -15,22 +15,24 @@ import javax.net.ssl.SSLSocket
 
 /** Native transport only. No DNS, connection fallback, or modification of pairwise trust. */
 @RequiresApi(29)
-internal class AndroidLanMesh(context: Context) {
+internal class AndroidLanMesh(context: Context) : LanMeshBackend {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val lan = AutomaticLanPath(connectivity, PairingVpn(connectivity))
     private val blocked = ConcurrentHashMap.newKeySet<Network>()
     private val store = LanMeshStore(File(context.noBackupFilesDir, "clover-lan-mesh-v1"), PeerTrust(context))
 
-    fun watch(changed: () -> Unit) = observeOverviewNetworks(connectivity, blocked, changed)
+    override fun watch(changed: () -> Unit) = observeOverviewNetworks(connectivity, blocked, changed)
 
     fun identity() = DeviceIdentity.load(createIfMissing = false)
-    fun read() = store.read { identity().fingerprint }
+    override fun localPin() = identity().fingerprint.hex()
+    override fun read() = store.read { identity().fingerprint }
+    override fun leave() = store.clear()
 
-    fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
+    override fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
         publish: (() -> Unit) -> Unit): MeshJoinPublication {
         val invitation = try { LanMeshWire.invitation(text) } catch (_: IOException) { throw MeshInvalidInvitation() }
-        val identity = try { identity() } catch (_: IOException) { throw MeshNotAdmitted() }
-        val expected = try { store.prepareJoin(invitation, identity.fingerprint) } catch (_: IOException) { throw MeshNotAdmitted() }
+        val identity = identity()
+        val expected = store.prepareJoin(invitation, identity.fingerprint)
         return settleMeshJoin(identity.fingerprint.hex(), cancellation) { committed ->
             connect(identity, invitation, invitation.adminPin, cancellation, recheck) { confirmed, path ->
                 val joined = store.join(invitation, confirmed, identity.fingerprint, expected) { write ->
@@ -43,7 +45,7 @@ internal class AndroidLanMesh(context: Context) {
         }
     }
 
-    fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
+    override fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
         publish: (() -> Unit) -> Unit): LanMeshRoster {
         val identity = identity()
         return connect(identity, sent, target, cancellation, recheck) { incoming, path ->
@@ -61,26 +63,30 @@ internal class AndroidLanMesh(context: Context) {
         val selected = lan.select(remote)?.takeIf { it.local == requestedLocal && it.network !in blocked } ?: throw MeshUnavailable()
         val verification = ConnectionVerification()
         val raw = Socket()
-        return cancellation.run(raw, LanMeshProtocol.DEADLINE_MS, ::MeshUnavailable) {
-            lan.bind(remote, raw, cancellation, verification, expected = selected) { source, scope ->
-                fun path() {
-                    recheck()
-                    scope()
-                    if (selected.network in blocked) throw MeshUnavailable()
-                }
-                path()
-                raw.bind(InetSocketAddress(source, 0))
-                path()
-                raw.soTimeout = LanMeshProtocol.DEADLINE_MS.toInt()
-                raw.connect(InetSocketAddress(remote, LanMeshWire.PORT), 1_400)
-                LanMeshProtocol.client(raw, identity.keyManager(), identity.certificate, target, sent, ::configure, ::path) {
-                    receive(it, ::path)
+        return meshLanAttempt {
+            cancellation.run(raw, LanMeshProtocol.DEADLINE_MS, ::MeshUnavailable) {
+                lan.bind(remote, raw, cancellation, verification, expected = selected) { source, scope ->
+                    fun path() {
+                        recheck()
+                        scope()
+                        if (selected.network in blocked) throw MeshUnavailable()
+                    }
+                    path()
+                    meshTcpConnect {
+                        raw.bind(InetSocketAddress(source, 0))
+                        path()
+                        raw.soTimeout = LanMeshProtocol.DEADLINE_MS.toInt()
+                        raw.connect(InetSocketAddress(remote, LanMeshWire.PORT), 1_400)
+                    }
+                    LanMeshProtocol.client(raw, identity.keyManager(), identity.certificate, target, sent, ::configure, ::path) {
+                        receive(it, ::path)
+                    }
                 }
             }
         }
     }
 
-    fun listen(roster: LanMeshRoster, live: () -> Boolean, publish: (() -> Unit) -> Unit,
+    override fun listen(roster: LanMeshRoster, live: () -> Boolean, publish: (() -> Unit) -> Unit,
         observed: (LanMeshRoster, String) -> Unit): OverviewListener? {
         val identity = identity()
         val localPin = identity.fingerprint.hex()
@@ -128,7 +134,7 @@ internal class AndroidLanMesh(context: Context) {
     private fun configure(socket: SSLSocket) {
         // Android's Conscrypt enables peer-initiated TLS 1.2 renegotiation and exposes no
         // per-socket opt-out. TLS 1.3 removes renegotiation; never reopen as TLS 1.2.
-        if ("TLSv1.3" !in socket.supportedProtocols) throw MeshUnavailable()
+        if ("TLSv1.3" !in socket.supportedProtocols) throw MeshAuthenticationFailed()
         socket.enabledProtocols = arrayOf("TLSv1.3")
         if (SSLSockets.isSupportedSocket(socket)) SSLSockets.setUseSessionTickets(socket, false)
     }
@@ -158,4 +164,16 @@ internal fun settleMeshJoin(localPin: String, cancellation: PairingCancellation,
 
 internal class MeshInvalidInvitation : IOException()
 internal class MeshNotAdmitted : IOException()
+internal class MeshAdminPairingMissing : IOException()
 internal class MeshUnavailable : IOException()
+internal class MeshAuthenticationFailed : IOException()
+internal class MeshConfirmationRejected : IOException()
+
+private inline fun <T> meshLanAttempt(connect: () -> T): T = try { connect() }
+catch (_: ConnectionUnavailable) { throw MeshUnavailable() }
+
+internal inline fun meshTcpConnect(connect: () -> Unit) {
+    try { connect() }
+    catch (_: IOException) { throw MeshUnavailable() }
+    catch (_: SecurityException) { throw MeshUnavailable() }
+}

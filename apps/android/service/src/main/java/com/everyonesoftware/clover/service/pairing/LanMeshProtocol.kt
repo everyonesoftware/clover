@@ -4,6 +4,8 @@ import android.annotation.SuppressLint
 import androidx.annotation.RequiresApi
 import java.io.IOException
 import java.net.Socket
+import java.net.SocketTimeoutException
+import java.security.GeneralSecurityException
 import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
@@ -25,11 +27,14 @@ internal object LanMeshProtocol {
         LanMeshWire.requireMembers(sent, local, target)
         return exchange(socket, key, certificate, true, { it == target }, configure) { tls, remote ->
             recheck()
-            LanMeshWire.write(tls.outputStream, sent)
-            val incoming = LanMeshWire.read(tls.inputStream)
-            LanMeshWire.effective(sent, incoming, local, remote)
-            // A responder must return its latest durable view, never a revision older than the request.
-            if (incoming.revision < sent.revision) throw IOException("Mesh responder sent an older revision.")
+            val incoming = meshConfirmation {
+                LanMeshWire.write(tls.outputStream, sent)
+                LanMeshWire.read(tls.inputStream).also {
+                    LanMeshWire.effective(sent, it, local, remote)
+                    // A responder must return its latest durable view, never an older revision.
+                    if (it.revision < sent.revision) throw MeshConfirmationRejected()
+                }
+            }
             recheck()
             accept(incoming)
         }
@@ -70,25 +75,40 @@ internal object LanMeshProtocol {
             }
         }
         // The context is never reused; no TLS session can be resumed across mesh sockets.
-        val context = SSLContext.getInstance("TLS").apply { init(arrayOf(key), arrayOf(trust), null) }
-        val tls = context.socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
+        val tls = meshAuthentication {
+            val context = SSLContext.getInstance("TLS").apply { init(arrayOf(key), arrayOf(trust), null) }
+            context.socketFactory.createSocket(socket, socket.inetAddress.hostAddress, socket.port, false) as SSLSocket
+        }
         tls.use {
-            tls.useClientMode = client
-            if (!client) tls.needClientAuth = true
-            tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
-            // The protected Android RSA key can sign, not decrypt a static RSA exchange.
-            tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
-            tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(LanMeshWire.ALPN) }
-            configure(tls)
-            tls.startHandshake()
-            val session = tls.session
-            val remote = session.peerCertificates.firstOrNull()?.encoded?.let { sha256(it).hex() }
-                ?: throw IOException("Missing mesh peer identity.")
-            val ours = session.localCertificates?.firstOrNull() ?: throw IOException("Missing local mesh identity.")
-            if (!authenticated.get() || !allowed(remote) || tls.applicationProtocol != LanMeshWire.ALPN ||
-                !MessageDigest.isEqual(ours.encoded, certificate.encoded)) throw IOException("Mesh TLS authentication failed.")
-            session.invalidate()
+            val remote = meshAuthentication {
+                tls.useClientMode = client
+                if (!client) tls.needClientAuth = true
+                tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
+                // The protected Android RSA key can sign, not decrypt a static RSA exchange.
+                tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(LanMeshWire.ALPN) }
+                configure(tls)
+                tls.startHandshake()
+                val session = tls.session
+                val peer = session.peerCertificates.firstOrNull()?.encoded?.let { sha256(it).hex() }
+                    ?: throw MeshAuthenticationFailed()
+                val ours = session.localCertificates?.firstOrNull() ?: throw MeshAuthenticationFailed()
+                if (!authenticated.get() || !allowed(peer) || tls.applicationProtocol != LanMeshWire.ALPN ||
+                    !MessageDigest.isEqual(ours.encoded, certificate.encoded)) throw MeshAuthenticationFailed()
+                session.invalidate()
+                peer
+            }
             return operate(tls, remote)
         }
     }
 }
+
+private inline fun <T> meshAuthentication(handshake: () -> T): T = try { handshake() }
+catch (_: SocketTimeoutException) { throw MeshUnavailable() }
+catch (e: MeshUnavailable) { throw e }
+catch (_: IOException) { throw MeshAuthenticationFailed() }
+catch (_: GeneralSecurityException) { throw MeshAuthenticationFailed() }
+
+internal inline fun <T> meshConfirmation(verify: () -> T): T = try { verify() }
+catch (_: SocketTimeoutException) { throw MeshUnavailable() }
+catch (_: IOException) { throw MeshConfirmationRejected() }

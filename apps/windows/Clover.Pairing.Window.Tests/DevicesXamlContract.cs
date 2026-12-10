@@ -36,6 +36,13 @@ internal static class DevicesXamlContract
         RequireType("DeviceSummary", "Border");
         RequireType("PeerNetworkCard", "Border");
         XElement Named(string name) => root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == name);
+        RequireType("MeshRemove", "Button");
+        RequireType("MeshResetLocal", "Button");
+        if ((string?)Named("MeshRemove").Attribute("Content") != "Remove from network" ||
+            !Named("MeshRemove").Ancestors().Contains(Named("MeshAdmin")) ||
+            !Named("MeshResetLocal").Ancestors().Contains(Named("MeshRoster")) ||
+            Named("MeshResetLocal").Ancestors().Contains(Named("MeshAdmin")))
+            throw new Exception("Remove belongs to the administrator; both roles need a distinct local mesh action.");
         var overview = Named("DeviceSummary");
         var network = Named("PeerNetworkCard");
         RequireType("DeviceSnapshotStatus", "TextBlock");

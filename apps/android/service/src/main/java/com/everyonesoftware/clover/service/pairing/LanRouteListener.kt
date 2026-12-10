@@ -35,6 +35,7 @@ internal class ScopedRouteListener private constructor(
     private val gate = Any()
     private val closed = AtomicBoolean()
     val finished = CompletableFuture<Unit>()
+    private val servingFinished = CompletableFuture<Unit>()
     private var active: Socket? = null
     private var watch: AutoCloseable? = null
 
@@ -72,7 +73,8 @@ internal class ScopedRouteListener private constructor(
         } catch (_: Exception) {
             // A disappeared network or OS failure retires this endpoint, not the pairing.
         } finally {
-            close()
+            try { close() }
+            finally { servingFinished.complete(Unit) }
         }
     }
 
@@ -108,7 +110,11 @@ internal class ScopedRouteListener private constructor(
         fun openMesh(local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, live: () -> Boolean,
             respond: (Socket, (() -> Unit) -> Unit) -> Unit): OverviewListener? =
             openScoped(PairingMode.LAN, local, device, admitsRemote, LanMeshWire.PORT, live, null, meshWorkers, respond)
-                ?.let { OverviewListener(it.finished, it::close) }
+                ?.let { endpoint ->
+                    // Resource close can finish before the handler exits, or the serve thread can
+                    // lose the close CAS and exit while the other closer still owns the resources.
+                    OverviewListener(endpoint.finished.thenCombine(endpoint.servingFinished) { _, _ -> Unit }, endpoint::close)
+                }
 
         fun open(mode: PairingMode, local: InetAddress, device: String, remote: InetAddress, port: Int,
             live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)? = null, control: Boolean = false,

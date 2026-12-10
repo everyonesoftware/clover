@@ -53,6 +53,8 @@ Open **Devices → LAN mesh** to set up the optional same-LAN test. The administ
 
 Members listed without a verified route have not been reached directly. Select a member and use **Check connection** to verify its LAN path from this device, including with the administrator offline after the roster has arrived. Keep both Devices windows active. Mesh uses scoped TCP **48558** only; it neither uses Tailscale nor creates a firewall rule. Verification is temporary and directional; normal Add Device trust and hardware requests stay independent.
 
+On the administrator, select another member and choose **Remove from network**. This publishes a signed roster without that member; remaining devices apply it when they sync. The member's direct pairing is unchanged. **Leave network** (member) and **Reset local mesh** (administrator) clear only this device's roster, after confirmation. Neither action erases its device identity, direct pairings, or saved routes. Reset does not erase other devices' rosters.
+
 ## Build and validate
 
 On Windows, from the repository root:

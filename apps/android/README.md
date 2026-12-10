@@ -145,6 +145,12 @@ clears verification evidence. On Android devices that cannot safely bind the
 listener to the exact interface, outgoing checks can still work but incoming
 checks are unavailable.
 
+Use **Leave network** in the LAN network section of **Devices** and confirm to
+clear this device's mesh state, including when the local roster cannot be read.
+This leaves the device identity, direct pairings and saved connections intact.
+It does not remove the device from the administrator's roster. To participate
+again, explicitly join using an invitation the administrator can still confirm.
+
 For mixed-runtime tests, run
 `com.everyonesoftware.clover.service.pairing.LanMeshCrossRuntime` with the Android
 Service's JVM test classes, runtime app classes JAR, test resources and Kotlin
@@ -159,9 +165,13 @@ ANDROID-PIN ANDROID-IP INVITATION-FILE ADMIN-PIN-FILE`. Run
 `run-as`. Start the host fixture, copy its invitation to
 `files/mesh-fixture-invitation` in the app via `run-as`, and run
 `LanMeshInteropDeviceTest#confirmAndSyncOverScopedWifi` with the same opt-in flag.
-The host must print its `PASS` line and the instrumented method must pass. This
-exercises emulator-to-host TLS and the foreground port lifecycle, not physical
-LAN interoperability.
+The host writes a test-only bundle with three signed invitations. It must print
+its `PASS` line and the instrumented method must pass. This checks safe join
+feedback, emulator-to-host TLS, signed third-member removal, and the foreground
+port lifecycle, not physical LAN interoperability. On the same owned emulator,
+the separate `LanMeshInteropDeviceTest#confirmedLeaveRecoversUnreadableMeshWithoutRemovingIdentityPairingOrRoutes`
+method with `-e ownedMeshEmulator true` checks cancel/confirm and durable
+preservation of pairing and routes without the host fixture.
 
 ## Application updates
 
