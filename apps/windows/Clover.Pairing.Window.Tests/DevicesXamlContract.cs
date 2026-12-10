@@ -36,6 +36,15 @@ internal static class DevicesXamlContract
         RequireType("DeviceSummary", "Border");
         RequireType("PeerNetworkCard", "Border");
         XElement Named(string name) => root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == name);
+        RequireType("PairLearnedDevice", "Button");
+        RequireType("LearnedLanStatus", "TextBlock");
+        RequireType("LearnedIntroducer", "TextBlock");
+        if (Named("PairLearnedDevice").Parent != Named("DeviceSummaryName").Parent ||
+            Named("LearnedLanStatus").Parent != Named("LearnedIntroducer").Parent ||
+            (string?)Named("LearnedIntroducer").Attribute("Grid.Column") != "1" ||
+            (string?)Named("LearnedIntroducer").Attribute("HorizontalAlignment") != "Right" ||
+            local.Contains("Not directly paired", StringComparison.Ordinal))
+            throw new Exception("Learned details must put Pair beside the device name and provenance at the right of the LAN status.");
         if (names.Keys.Any(name => name.Contains("Mesh", StringComparison.Ordinal)))
             throw new Exception("Devices must not expose the retired separate mesh page or command.");
         RequireType("SettingsButton", "Button");

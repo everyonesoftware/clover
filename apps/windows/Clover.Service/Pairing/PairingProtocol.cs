@@ -120,25 +120,8 @@ internal static class PairingProtocol
             await ReadAsync(tls, Frame.QrAccepted, 0, 0, ct).ConfigureAwait(false);
         }
 
-        byte[] remoteHello;
-        if (receiver)
-        {
-            await WriteAsync(tls, Frame.HostHello, localHello, ct).ConfigureAwait(false);
-            remoteHello = await ReadAsync(tls, Frame.JoinHello, 2, MaxNameBytes + 1, ct).ConfigureAwait(false);
-        }
-        else
-        {
-            remoteHello = await ReadAsync(tls, Frame.HostHello, 2, MaxNameBytes + 1, ct).ConfigureAwait(false);
-            await WriteAsync(tls, Frame.JoinHello, localHello, ct).ConfigureAwait(false);
-        }
-        string peerName = DecodeName(remoteHello);
-        var transcript = SHA256.HashData([..(qr is null ? "storage-peer-pairing/1 transcript\0"u8 : "storage-peer-qr/1 transcript\0"u8),
-            ..(receiver ? localDigest : peerDigest), ..(receiver ? peerDigest : localDigest),
-            ..(receiver ? localHello : remoteHello), ..(receiver ? remoteHello : localHello)]);
-        string code = await CompareCodeAsync(tls, receiver, transcript, ct).ConfigureAwait(false);
-        var peer = new PairingPeer(peerName, fingerprint);
-        await ApproveAsync(tls, receiver, new(peerName, code), confirm,
-            () => save(peer), ct, peerEnrollment: true).ConfigureAwait(false);
+        var peer = await ExchangePeerFramesAsync(tls, localHello, receiver, localDigest, peerDigest, fingerprint,
+            qr is not null, confirm, save, ct, ct).ConfigureAwait(false);
         acknowledged?.Invoke();
         if (setupRoutes is not null && (qr is not null || tls.NegotiatedApplicationProtocol == PeerProtocolV2))
         {
@@ -147,6 +130,45 @@ internal static class PairingProtocol
             try { await setupRoutes(tls, receiver, peer, deadline.Token).ConfigureAwait(false); }
             catch (Exception error) when (AutomaticRouteSetup.IsRouteFailure(error)) { }
         }
+    }
+
+    // Only the paired LAN transport calls this after mutual TLS and graph admission.
+    internal static Task<PairingPeer> ExchangeIntroducedPeerAsync(SslStream tls, X509Certificate2 identity,
+        string localName, string fingerprint, bool receiver, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
+        Action<PairingPeer> save, CancellationToken preApproval, CancellationToken ct, Action? afterSave = null)
+    {
+        var name = EncodeName(localName);
+        return ExchangePeerFramesAsync(tls, [(byte)name.Length, ..name], receiver,
+            identity.GetCertHash(HashAlgorithmName.SHA256), Convert.FromHexString(fingerprint), fingerprint,
+            false, confirm, save, preApproval, ct, afterSave);
+    }
+
+    private static async Task<PairingPeer> ExchangePeerFramesAsync(SslStream tls, byte[] localHello, bool receiver,
+        byte[] localDigest, byte[] peerDigest, string fingerprint, bool qr,
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action<PairingPeer> save,
+        CancellationToken preApproval, CancellationToken ct, Action? afterSave = null)
+    {
+        byte[] remoteHello;
+        if (receiver)
+        {
+            await WriteAsync(tls, Frame.HostHello, localHello, preApproval).ConfigureAwait(false);
+            remoteHello = await ReadAsync(tls, Frame.JoinHello, 2, MaxNameBytes + 1, preApproval).ConfigureAwait(false);
+        }
+        else
+        {
+            remoteHello = await ReadAsync(tls, Frame.HostHello, 2, MaxNameBytes + 1, preApproval).ConfigureAwait(false);
+            await WriteAsync(tls, Frame.JoinHello, localHello, preApproval).ConfigureAwait(false);
+        }
+        string peerName = DecodeName(remoteHello);
+        var transcript = SHA256.HashData([..(qr ? "storage-peer-qr/1 transcript\0"u8 : "storage-peer-pairing/1 transcript\0"u8),
+            ..(receiver ? localDigest : peerDigest), ..(receiver ? peerDigest : localDigest),
+            ..(receiver ? localHello : remoteHello), ..(receiver ? remoteHello : localHello)]);
+        string code = await CompareCodeAsync(tls, receiver, transcript, preApproval).ConfigureAwait(false);
+        preApproval.ThrowIfCancellationRequested();
+        var peer = new PairingPeer(peerName, fingerprint);
+        await ApproveAsync(tls, receiver, new(peerName, code), confirm,
+            () => save(peer), ct, peerEnrollment: true, afterSave).ConfigureAwait(false);
+        return peer;
     }
 
     internal static Task HostAsync(TcpClient connection, X509Certificate2 identity, string localName,
@@ -321,7 +343,8 @@ internal static class PairingProtocol
     }
 
     private static async Task ApproveAsync(SslStream tls, bool host, PairingChallenge challenge,
-        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action save, CancellationToken ct, bool peerEnrollment = false)
+        Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Action save, CancellationToken ct, bool peerEnrollment = false,
+        Action? afterSave = null)
     {
         using var approval = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var token = approval.Token;
@@ -377,6 +400,7 @@ internal static class PairingProtocol
             }
             try
             {
+                afterSave?.Invoke();
                 await WriteAsync(tls, host ? Frame.HostSaved : Frame.JoinSaved, [], token).ConfigureAwait(false);
                 if (host) await ReadApprovalAsync(tls, Frame.JoinSaved, token).ConfigureAwait(false);
             }

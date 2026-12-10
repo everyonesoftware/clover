@@ -73,7 +73,10 @@ internal object LanMeshProtocol {
     @SuppressLint("CustomX509TrustManager") // Admission is pinned to an exact leaf, not a public CA identity.
     internal fun <T> exchange(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
         client: Boolean, admits: (String) -> Boolean, configure: (SSLSocket) -> Unit, alpn: String = LanMeshWire.ALPN,
+        alternateServerAlpn: String? = null,
         operate: (SSLSocket, String) -> T): T {
+        require(!client || alternateServerAlpn == null)
+        val protocols = listOfNotNull(alpn, alternateServerAlpn)
         val local = sha256(certificate.encoded).hex()
         fun allowed(pin: String) = pin != local && admits(pin)
         val authenticated = AtomicBoolean()
@@ -100,14 +103,14 @@ internal object LanMeshProtocol {
                 tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
                 // The protected Android RSA key can sign, not decrypt a static RSA exchange.
                 tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
-                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = protocols.toTypedArray() }
                 configure(tls)
                 tls.startHandshake()
                 val session = tls.session
                 val peer = session.peerCertificates.firstOrNull()?.encoded?.let { sha256(it).hex() }
                     ?: throw MeshAuthenticationFailed()
                 val ours = session.localCertificates?.firstOrNull() ?: throw MeshAuthenticationFailed()
-                if (!authenticated.get() || !allowed(peer) || tls.applicationProtocol != alpn ||
+                if (!authenticated.get() || !allowed(peer) || tls.applicationProtocol !in protocols ||
                     !MessageDigest.isEqual(ours.encoded, certificate.encoded)) throw MeshAuthenticationFailed()
                 session.invalidate()
                 peer

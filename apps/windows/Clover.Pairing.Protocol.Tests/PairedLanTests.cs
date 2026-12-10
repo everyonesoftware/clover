@@ -54,6 +54,16 @@ internal static class PairedLanTests
             await Exchange(a, d, cp, A, C, ag, cg, success: false);
             await Exchange(d, a, ap, D, A, dg, ag, success: false);
             await OldAlpnCannotConnect();
+            await IntroducedAlpnWithoutApproval();
+            Check(A().FirstHops[cp] == bp && C().FirstHops[ap] == bp, "The signed graph must identify its first direct hop");
+            var equalPaths = new PairedLanStore(Path.Combine(dir, "equal-paths"));
+            var equal = equalPaths.Refresh(a, "A", addresses, [dp, bp], ct);
+            equal = equalPaths.Merge(equal, bp, [
+                PairedLanCodec.Sign(b, 1, "Forwarded B", addresses, [cp]),
+                PairedLanCodec.Sign(d, 1, "Forwarded D", addresses, [cp]),
+                PairedLanCodec.Sign(c, 1, "C", addresses, [dp, bp])], ct);
+            Check(equal.FirstHops[cp] == new[] { dp, bp }.Min(StringComparer.Ordinal), "Equal-length signed paths must pick the smallest first-hop pin");
+            await IntroducedPairingTests.RunAsync(dir, a, b, c, d, C(), ct);
             var stale = B().Statements[bp];
             var cpOld = C().Statements[cp];
             bPairing.RemovePeerEnrollment(cp, ct);
@@ -68,6 +78,7 @@ internal static class PairedLanTests
             await Exchange(a, d, dp, A, D, ag, dg);
             await Exchange(a, b, bp, A, B, ag, bg);
             Check(A().Members.Contains(cp), "removing one path does not remove a remaining independent path");
+            Check(A().FirstHops[cp] == dp, "A withdrawn first hop no longer provides provenance");
             var signedLocal = A().Statements[ap];
             Check(A().Statements[ap].Packet.SequenceEqual(signedLocal.Packet), "unchanged local statements are reused byte for byte");
             aPairing.RemovePeerEnrollment(bp, ct);
@@ -150,6 +161,39 @@ internal static class PairedLanTests
                 try { await serve; throw new Exception("The retired mesh ALPN unexpectedly succeeded"); }
                 catch (Exception error) when (error is AuthenticationException or IOException) { }
                 Check(!applied, "The retired protocol must not reach merge");
+            }
+
+            async Task IntroducedAlpnWithoutApproval()
+            {
+                using var listener = new TcpListener(IPAddress.Loopback, 0);
+                listener.Start();
+                using var outgoing = new TcpClient();
+                var connect = outgoing.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct);
+                using var incoming = await listener.AcceptTcpClientAsync(ct);
+                await connect;
+                var serve = PairedLanTls.ServeAsync(incoming, c, pin => pin == ap,
+                    (_, _, _) => throw new Exception("Introduced ALPN entered bundle exchange"), () => { }, ct);
+                using var tls = new SslStream(outgoing.GetStream());
+                SslApplicationProtocol introduced = new("clover-introduced-pair/1");
+                try
+                {
+                    await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+                    {
+                        TargetHost = "clover-paired-lan", ClientCertificates = [a],
+                        LocalCertificateSelectionCallback = (_, _, _, _, _) => a,
+                        RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && PairedLanCodec.Pin(cert) == cp,
+                        ApplicationProtocols = [introduced],
+                    }, ct);
+                    Check(tls.NegotiatedApplicationProtocol == introduced, "The shared listener must negotiate the introduced ALPN");
+                    try { await serve; throw new Exception("Missing approval callback was accepted"); }
+                    catch (AuthenticationException) { }
+                }
+                finally
+                {
+                    incoming.Dispose();
+                    try { await serve; }
+                    catch (Exception error) when (error is AuthenticationException or IOException) { }
+                }
             }
 
             async Task Exchange(X509Certificate2 clientIdentity, X509Certificate2 serverIdentity, string target,

@@ -64,6 +64,8 @@ import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
 import com.everyonesoftware.clover.service.pairing.LanDiscoverySnapshot
 import com.everyonesoftware.clover.service.pairing.LearnedPairedDevice
+import com.everyonesoftware.clover.service.pairing.IntroducedApproval
+import com.everyonesoftware.clover.service.pairing.PairedLanSurface
 import com.everyonesoftware.clover.service.pairing.ManualLanRequest
 import com.everyonesoftware.clover.service.pairing.ManualLanStatus
 import com.everyonesoftware.clover.service.pairing.NearbyLanRequest
@@ -101,6 +103,7 @@ class PairingActivity : ComponentActivity() {
     private var resumed = false
     private var connectionAttempt: PairingCancellation? = null
     private var resumeNotice: Int? = null
+    private var refreshIntroducedOnResume = false
     private var visibleNotice: Int? = null
     private lateinit var devicesFrame: LinearLayout
     private lateinit var devicesScroll: ScrollView
@@ -108,8 +111,12 @@ class PairingActivity : ComponentActivity() {
     private var closeOverview: (() -> Unit)? = null
     private var selectedPeer: PairingPeer? = null
     @Volatile private var foregroundOverview: ForegroundOverview? = null
-    private var pairedLan: AutoCloseable? = null
+    private var pairedLan: PairedLanSurface? = null
     private var pairedLanGeneration = 0
+    private var introducedAttempt: PairingCancellation? = null
+    private var introducedDialog: AlertDialog? = null
+    private var introducedApproved = false
+    private var learnedDetail: Pair<String, LinearLayout>? = null
     private var pairedLanRows: LinearLayout? = null
     private var learnedDevices: List<LearnedPairedDevice> = emptyList()
     private var renderedLearned: List<LearnedPairedDevice>? = null
@@ -168,6 +175,7 @@ class PairingActivity : ComponentActivity() {
         // Preserve the warning and the local page, never an invitation, code or connection.
         outState.putBoolean(UNCERTAIN,
             nearbyAttempt?.let { it.approved && !it.cancellation.confirmedEnrollment } == true ||
+            (introducedApproved && introducedAttempt?.confirmedEnrollment == false) ||
             resumeNotice == R.string.pairing_uncertain || visibleNotice == R.string.pairing_uncertain)
         outState.putBoolean(LOCAL_OPEN, overview != null && selectedPeer == null)
         outState.putBoolean("settingsOpen", page == Page.SETTINGS)
@@ -177,8 +185,10 @@ class PairingActivity : ComponentActivity() {
         super.onResume()
         resumed = true
         updateView?.refresh()
-        resumeNotice?.let { notice ->
+        val notice = resumeNotice
+        if (notice != null || refreshIntroducedOnResume) {
             resumeNotice = null
+            refreshIntroducedOnResume = false
             devices(notice)
         }
         startServingOverview()
@@ -216,14 +226,17 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun devices(notice: Int? = null, restoreLocalFocus: Boolean = false, showLocal: Boolean = false,
-        restorePeerFocus: PairingPeer? = null, reopenPeer: PairingPeer? = selectedPeer, feedback: PeerFeedback? = null) {
+        restorePeerFocus: PairingPeer? = null, reopenPeer: PairingPeer? = selectedPeer, feedback: PeerFeedback? = null,
+        restoreLearnedFocus: String? = null, reopenPin: String? = null) {
         layout(Page.DEVICES, R.string.pairing_devices)
         selectedPeer = null
         val header = row()
         header.addView(label(getString(R.string.pairing_devices), 27f, bold = true).apply {
             ViewCompat.setAccessibilityHeading(this, true)
         }, LinearLayout.LayoutParams(0, -2, 1f))
-        val add = iconAction(header, R.drawable.ic_pairing_plus, getString(R.string.pairing_add_device)) { addNearby() }.apply {
+        val add = iconAction(header, R.drawable.ic_pairing_plus, getString(R.string.pairing_add_device)) {
+            if (introducedAttempt == null) addNearby()
+        }.apply {
             isEnabled = false
         }
         val local = compactRow(R.drawable.ic_device_phone, getString(R.string.this_device),
@@ -283,7 +296,7 @@ class PairingActivity : ComponentActivity() {
                         menu(anchor, R.string.pairing_remove) { confirmRemovePairing(peer) }
                     }) else null)
                     if (peer == restorePeerFocus && !row.isInTouchMode) row.requestFocus()
-                    if (peer == pendingPeer) reopenOverview = {
+                    if (peer == pendingPeer || peer.fingerprint == reopenPin) reopenOverview = {
                         val detail = feedback?.takeIf { it.peer == peer }?.message
                         if (detail != null) fallback?.let(content::removeView)
                         open(row, detail)
@@ -295,9 +308,11 @@ class PairingActivity : ComponentActivity() {
                         orientation = LinearLayout.VERTICAL
                         content.addView(this, LinearLayout.LayoutParams(-1, -2))
                     }
+                    renderedLearned = null
                     renderLearnedDevices()
+                    if (restoreLearnedFocus != null) pairedLanRows?.findViewWithTag<View>(restoreLearnedFocus)?.requestFocus()
                 }
-                if (overview == null) reopenOverview?.invoke()
+                if (overview == null && learnedDetail == null) reopenOverview?.invoke()
             }
         }
         if (showLocal) local.performClick()
@@ -408,17 +423,41 @@ class PairingActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT < 29 || !resumed || !devicesPage(page) || pairedLan != null) return
         val start = backend.startPairedLan ?: return
         val owner = ++pairedLanGeneration
-        pairedLan = start({ foregroundOverview }) { learned ->
+        val approval = IntroducedApproval({ attempt, challenge ->
+            val decision = CompletableFuture<Boolean>()
             overviewMain.post {
-                if (!resumed || isFinishing || isDestroyed || owner != pairedLanGeneration || !devicesPage(page)) return@post
+                if (!currentPairedLan(owner) || !hasWindowFocus() || introducedDialog != null ||
+                    (introducedAttempt != null && introducedAttempt !== attempt) || runCatching { attempt.check() }.isFailure) {
+                    decision.complete(false)
+                } else {
+                    introducedAttempt = attempt
+                    introducedDialog = codeDialog(challenge, { matched ->
+                        if (introducedAttempt === attempt) {
+                            introducedApproved = matched
+                            decision.complete(matched)
+                        }
+                    }, { attempt.cancel() })
+                }
+            }
+            attempt.await(decision)
+        }, { attempt, error -> overviewMain.post { finishIntroduced(owner, attempt, error) } })
+        pairedLan = start({ foregroundOverview }, { learned ->
+            overviewMain.post {
+                if (!currentPairedLan(owner)) return@post
                 learnedDevices = learned
                 renderLearnedDevices()
             }
-        }
+        }, approval)
     }
+
+    private fun currentPairedLan(owner: Int) = resumed && !isFinishing && !isDestroyed &&
+        owner == pairedLanGeneration && devicesPage(page)
 
     private fun stopPairedLan() {
         pairedLanGeneration++
+        introducedAttempt?.cancel()
+        introducedDialog?.dismiss()
+        introducedDialog = null
         pairedLan?.close()
         pairedLan = null
         learnedDevices = emptyList()
@@ -428,15 +467,143 @@ class PairingActivity : ComponentActivity() {
     private fun devicesPage(page: Page) = page == Page.DEVICES || page == Page.DEVICE_OVERVIEW
 
     private fun renderLearnedDevices() {
-        val panel = pairedLanRows?.takeIf { page == Page.DEVICES } ?: return
         val devices = learnedDevices.filterNot { it.pin in pairedRowPins }
         if (devices == renderedLearned) return
         renderedLearned = devices
-        panel.removeAllViews()
-        for (device in devices) {
-            val status = getString(if (device.verified) R.string.paired_lan_verified else R.string.paired_lan_unverified)
-            // Learned peers are display-only: never adapt them to a PairingPeer or open a paired inspector.
-            compactRow(R.drawable.ic_pairing_lan, device.name, status, container = panel)
+        pairedLanRows?.takeIf { page == Page.DEVICES }?.let { panel ->
+            val focus = panel.findFocus()?.tag
+            panel.removeAllViews()
+            for (device in devices) learnedCard(panel, device, detail = false)
+            if (focus != null) panel.findViewWithTag<View>(focus)?.requestFocus()
+        }
+        learnedDetail?.let { (pin, panel) ->
+            val focus = panel.findFocus()?.tag
+            panel.removeAllViews()
+            val device = devices.singleOrNull { it.pin == pin }
+            if (device == null) status(R.string.paired_lan_unverified, panel)
+            else learnedCard(panel, device, detail = true)
+            if (focus != null) panel.findViewWithTag<View>(focus)?.requestFocus()
+        }
+    }
+
+    private fun learnedCard(panel: LinearLayout, device: LearnedPairedDevice, detail: Boolean) {
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(5), dp(5), dp(5), dp(8))
+            panel.addView(this, LinearLayout.LayoutParams(-1, -2))
+        }
+        val heading = row(container = card)
+        heading.addView(glyph(R.drawable.ic_pairing_lan, badge = true, size = 42))
+        heading.addView(label(device.name, if (detail) 23f else 16f, bold = true).apply {
+            setPaddingRelative(dp(11), 0, dp(6), 0)
+            if (!detail) {
+                tag = device.pin
+                contentDescription = device.name
+                isFocusable = true
+                minimumHeight = dp(48)
+                gravity = Gravity.CENTER_VERTICAL
+                background = overviewRowBackground()
+                setOnClickListener { showLearnedDevice(device.pin, hasFocus()) }
+            }
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+        if (device.verified) heading.addView(Button(this).apply {
+            setText(R.string.paired_lan_pair)
+            isAllCaps = false
+            minimumHeight = dp(48)
+            tag = "pair-${device.pin}"
+            contentDescription = getString(R.string.paired_lan_pair_device, device.name)
+            setOnClickListener { pairIntroduced(device.pin) }
+        }, LinearLayout.LayoutParams(-2, -2))
+        val info = row(container = card).apply { gravity = Gravity.TOP }
+        info.addView(label(getString(if (device.verified) R.string.paired_lan_verified else R.string.paired_lan_unverified),
+            13f, muted = true), LinearLayout.LayoutParams(0, -2, 1f))
+        device.introducer?.let { by ->
+            info.addView(label(getString(R.string.paired_lan_introducer, by), 13f, muted = true).apply {
+                gravity = Gravity.END
+                setPaddingRelative(dp(8), 0, 0, 0)
+            }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+    }
+
+    private fun showLearnedDevice(pin: String, moveFocus: Boolean) {
+        closeOverview?.invoke()
+        selectedPeer = null
+        val wide = resources.configuration.screenWidthDp >= 760
+        if (!wide) layout(Page.DEVICE_OVERVIEW, R.string.pairing_devices)
+        val detail = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val top = row(container = detail)
+        val back = iconAction(top, R.drawable.ic_add_device_back, getString(R.string.pairing_back_to_devices)) { closeOverview?.invoke() }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; detail.addView(this) }
+        learnedDetail = pin to body
+        if (wide) {
+            val line = View(this).apply { setBackgroundColor(getColor(R.color.service_divider)) }
+            val pane = ScrollView(this).apply {
+                setPadding(dp(16), dp(12), dp(16), dp(12))
+                addView(detail)
+            }
+            devicesScroll.layoutParams = LinearLayout.LayoutParams(dp(290), -1)
+            devicesFrame.addView(line, LinearLayout.LayoutParams(dp(1), -1))
+            devicesFrame.addView(pane, LinearLayout.LayoutParams(0, -1, 1f))
+            closeOverview = {
+                learnedDetail = null
+                closeOverview = null
+                devicesFrame.removeView(line)
+                devicesFrame.removeView(pane)
+                devicesScroll.layoutParams = LinearLayout.LayoutParams(-1, -1)
+                if (moveFocus) pairedLanRows?.findViewWithTag<View>(pin)?.requestFocus()
+            }
+        } else {
+            content.addView(detail)
+            closeOverview = { devices(restoreLearnedFocus = pin.takeIf { !detail.isInTouchMode }) }
+        }
+        renderedLearned = null
+        renderLearnedDevices()
+        if (moveFocus) back.requestFocus()
+    }
+
+    private fun pairIntroduced(pin: String) {
+        val surface = pairedLan ?: return
+        if (introducedAttempt != null || learnedDevices.none { it.pin == pin && it.verified }) return
+        val attempt = PairingCancellation()
+        introducedAttempt = attempt
+        val owner = pairedLanGeneration
+        introducedIo.execute {
+            val failure = try { surface.pair(pin, attempt); null } catch (error: Exception) { error }
+            attempt.cancel()
+            overviewMain.post { finishIntroduced(owner, attempt, failure) }
+        }
+    }
+
+    private fun finishIntroduced(owner: Int, attempt: PairingCancellation, failure: Exception?) {
+        if (introducedAttempt !== attempt) return
+        introducedDialog?.dismiss()
+        introducedDialog = null
+        introducedAttempt = null
+        introducedApproved = false
+        val saved = attempt.confirmedEnrollment
+        val notice = when {
+            saved -> null
+            failure is PairingUncertain -> R.string.pairing_uncertain
+            failure is java.util.concurrent.CancellationException || failure is PairingDeclined -> null
+            else -> R.string.paired_lan_pair_failed
+        }
+        val current = currentPairedLan(owner)
+        if (current && notice == R.string.paired_lan_pair_failed) {
+            android.widget.Toast.makeText(this, notice, android.widget.Toast.LENGTH_LONG).show()
+        } else if (saved || notice == R.string.pairing_uncertain) {
+            if (!resumed || !devicesPage(page) || isFinishing || isDestroyed) {
+                if (notice != null) {
+                    visibleNotice = notice
+                    resumeNotice = notice
+                } else if (!resumed && devicesPage(page)) {
+                    refreshIntroducedOnResume = true
+                }
+                return
+            }
+            // Overview serving snapshots direct trust at startup. Give a newly saved peer the
+            // ordinary direct-peer behavior without requiring the user to reopen Devices.
+            retireOverview()
+            devices(notice, reopenPeer = null, reopenPin = learnedDetail?.first.takeIf { current })
         }
     }
 
@@ -729,6 +896,15 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun confirmNearby(session: NearbyAttempt, challenge: PairingChallenge) {
+        session.dialog = codeDialog(challenge, { approved ->
+            if (nearbyAttempt === session && !session.stopping && !session.decision.isDone) {
+                session.approved = approved
+                session.decision.complete(approved)
+            }
+        }, { if (nearbyAttempt === session) stopNearby() })
+    }
+
+    private fun codeDialog(challenge: PairingChallenge, decide: (Boolean) -> Unit, cancel: () -> Unit): AlertDialog {
         val spacedCode = challenge.code.toList().joinToString(" ")
         val prompt = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -740,17 +916,12 @@ class PairingActivity : ComponentActivity() {
                 contentDescription = getString(R.string.pairing_accessible_code, spacedCode)
             })
         }
-        fun decide(approved: Boolean) {
-            if (nearbyAttempt !== session || session.stopping || session.decision.isDone) return
-            session.approved = approved
-            session.decision.complete(approved)
-        }
-        session.dialog = AlertDialog.Builder(this)
+        return AlertDialog.Builder(this)
             .setTitle(R.string.pairing_confirm)
             .setView(prompt)
             .setPositiveButton(R.string.pairing_match) { _, _ -> decide(true) }
             .setNegativeButton(R.string.pairing_mismatch) { _, _ -> decide(false) }
-            .setOnCancelListener { if (nearbyAttempt === session) stopNearby() }
+            .setOnCancelListener { cancel() }
             .create().apply {
                 window?.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
                 show()
@@ -1127,6 +1298,7 @@ class PairingActivity : ComponentActivity() {
             stopServingOverview()
         }
         pairedLanRows = null
+        learnedDetail = null
         renderedLearned = null
         pairedRowPins = emptySet()
         overview = null
@@ -1388,6 +1560,7 @@ class PairingActivity : ComponentActivity() {
         private val io = Executors.newSingleThreadExecutor()
         private val localIo = Executors.newSingleThreadExecutor()
         private val servingIo = Executors.newSingleThreadExecutor()
+        private val introducedIo = Executors.newSingleThreadExecutor()
         private val overviewIo = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1))
             .apply { allowCoreThreadTimeOut(true) }
         private val lanEndedResults = setOf(R.string.pairing_nearby_failed, R.string.pairing_lan_expired)
@@ -1401,8 +1574,8 @@ class PairingActivity : ComponentActivity() {
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
                 requestOverview = pairing::requestOverview, recoverOverview = pairing::recoverPeerOverview,
                 watchOverviewNetworks = pairing::watchOverviewNetworks,
-                startPairedLan = { overview, changed ->
-                    if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context, overview, changed) else AutoCloseable {}
+                startPairedLan = { overview, changed, approval ->
+                    if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context.applicationContext, overview, changed, approval) else null
                 }, serveOverview = { surface ->
                     pairing.serveOverviews(surface) { runCatching { LocalDeviceSpecs.readShareable(context) }.getOrNull() }
                 })
@@ -1434,7 +1607,7 @@ internal class PairingBackend(
     val serveOverview: (ForegroundOverview) -> Unit = {},
     val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
-    val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit) -> AutoCloseable)? = null,
+    val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit, IntroducedApproval) -> PairedLanSurface?)? = null,
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

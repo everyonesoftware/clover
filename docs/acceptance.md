@@ -9,6 +9,7 @@ Use two Windows PCs and a physical Android phone on an isolated test profile and
 - [ ] TOWER and the phone learn about each other in ordinary Devices. Learned devices expose no hardware or route management reserved for paired devices.
 - [ ] After both have learned each other, quit Clover on FRAMEWORK or disconnect it. Reopen Devices on TOWER and the phone to get fresh verification evidence, and verify their direct LAN connections in both directions, without FRAMEWORK's traffic or approval.
 - [ ] Restart and verify durable introductions. Forget a direct pairing on a disposable profile and check propagation: a peer without a remaining trusted path disappears; an alternate path may keep it listed. Reject older or forged updates; seeing a device does not prove reachability.
+- [ ] With the introducer still offline and Devices open at both introduced endpoints, select the learned peer and verify its introducer and LAN status. Press **Pair** from the device-name row. Confirm on one side and cancel on the other: neither device should become paired and both should still show the introduction. Retry, compare and approve the code on both devices; confirm the ordinary paired-device UI replaces the introduction on both, survives restart, and uses normal overview and route recovery. Repeat with the other platform initiating on disposable profiles. Do not approve a mismatched code or treat an uncertain acknowledgement as successful pairing.
 
 ## Historical storage acceptance (retired)
 

@@ -124,6 +124,141 @@ class PairedLanProtocolTest {
         assertArrayEquals(withdrawal.bytes(), local.bundle().single { it.pin == direct.pin }.bytes())
     }
 
+    @Test fun introducedClientReceivesEnrollmentHelloInsteadOfBundleFrames() {
+        val a = Peer(MeshFixture.admin, "A")
+        val c = Peer(MeshFixture.member, "C")
+        loopback { client, receiver ->
+            val inbound = CompletableFuture.supplyAsync {
+                runCatching {
+                    withIntroducedServer(receiver, c, a.pin)
+                }
+            }
+            LanMeshProtocol.exchange(client, a.key, a.leaf, true, { it == c.pin }, {}, "clover-introduced-pair/1") { tls, _ ->
+                assertEquals("C", PairingWire.decodeName(PairingWire.read(tls.inputStream, PairingWire.HOST_HELLO, 2, 129)))
+            }
+            assertTrue(inbound.get(6, TimeUnit.SECONDS).isFailure) // We deliberately withheld JoinHello.
+        }
+    }
+
+    @Test fun introducedEnrollmentRequiresBothDecisionsAndFinishesAfterEachBecomesADirectRoot() {
+        val a = Peer(MeshFixture.admin, "A")
+        val c = Peer(MeshFixture.member, "C")
+        val seenA = CompletableFuture<PairingChallenge>()
+        val seenC = CompletableFuture<PairingChallenge>()
+        val approveA = CompletableFuture<Boolean>()
+        val approveC = CompletableFuture<Boolean>()
+        val savedA = CompletableFuture<PairingPeer>()
+        val savedC = CompletableFuture<PairingPeer>()
+        val finishedA = PairingCancellation()
+        loopback { client, receiver ->
+            val inbound = CompletableFuture.runAsync {
+                withIntroducedServer(receiver, c, a.pin, confirm = {
+                    seenC.complete(it); approveC.get(5, TimeUnit.SECONDS)
+                }, save = { savedC.complete(it) }, authorize = { !savedC.isDone })
+            }
+            val outbound = CompletableFuture.runAsync {
+                finishedA.run(client) {
+                    PairedLanProtocol.introduce(client, a.key, a.leaf, c.pin, finishedA, {},
+                        IntroducedEnrollment("A", { it == c.pin && !savedA.isDone }, {
+                            seenA.complete(it); approveA.get(5, TimeUnit.SECONDS)
+                        }, { savedA.complete(it) }), configure = {})
+                }
+            }
+            assertEquals(seenA.get(5, TimeUnit.SECONDS).code, seenC.get(5, TimeUnit.SECONDS).code)
+            approveA.complete(true)
+            assertFalse(savedA.isDone)
+            assertFalse(savedC.isDone)
+            approveC.complete(true)
+            inbound.get(5, TimeUnit.SECONDS)
+            outbound.get(5, TimeUnit.SECONDS)
+            assertTrue(finishedA.confirmedEnrollment)
+            assertEquals(PairingPeer("C", c.pin, emptyNetwork), savedA.getNow(null))
+            assertEquals(PairingPeer("A", a.pin, emptyNetwork), savedC.getNow(null))
+        }
+    }
+
+    @Test fun bundleMembershipAloneDoesNotAuthorizeIntroducedEnrollment() {
+        val a = Peer(MeshFixture.admin, "A")
+        val c = Peer(MeshFixture.member, "C")
+        loopback { client, receiver ->
+            val inbound = CompletableFuture.supplyAsync { runCatching {
+                withIntroducedServer(receiver, c, a.pin, authorize = { false })
+            } }
+            LanMeshProtocol.exchange(client, a.key, a.leaf, true, { it == c.pin }, {}, "clover-introduced-pair/1") { tls, _ ->
+                assertEquals(-1, tls.inputStream.read())
+            }
+            assertTrue(inbound.get(5, TimeUnit.SECONDS).exceptionOrNull() is ConnectionRejected)
+        }
+    }
+
+    @Test fun pathLostAfterLocalSavePreservesUncertainty() {
+        val a = Peer(MeshFixture.admin, "A")
+        val c = Peer(MeshFixture.member, "C")
+        val localSaved = java.util.concurrent.atomic.AtomicBoolean()
+        val remoteSaved = java.util.concurrent.atomic.AtomicBoolean()
+        loopback { client, receiver ->
+            val inbound = CompletableFuture.supplyAsync { runCatching {
+                withIntroducedServer(receiver, c, a.pin, confirm = { true }, save = { remoteSaved.set(true) })
+            } }
+            val attempt = PairingCancellation()
+            assertThrows(PairingUncertain::class.java) {
+                attempt.run(client) {
+                    PairedLanProtocol.introduce(client, a.key, a.leaf, c.pin, attempt, {
+                        if (localSaved.get()) throw ConnectionRejected()
+                    }, IntroducedEnrollment("A", { it == c.pin }, { true }, { localSaved.set(true) }), configure = {})
+                }
+            }
+            assertTrue(inbound.get(5, TimeUnit.SECONDS).exceptionOrNull() is PairingUncertain)
+            assertTrue(localSaved.get())
+            assertTrue(remoteSaved.get())
+            assertFalse(attempt.confirmedEnrollment)
+        }
+    }
+
+    @Test fun firstHopUsesShortestSignedPathThenLexicographicRootPin() {
+        val local = Peer(MeshFixture.admin, "Local")
+        val roots = listOf(Peer(MeshFixture.member, "B"), Peer(MeshFixture.identity("transit"), "C")).sortedBy { it.pin }
+        val (first, second) = roots
+        val remote = Peer(MeshFixture.identity("introduced"), "D")
+        first.roots = setOf(remote.pin)
+        second.roots = setOf(remote.pin)
+        remote.roots = setOf(first.pin, second.pin)
+        val statements = listOf(second.prepare(), first.prepare(), remote.prepare()).associateBy { it.pin }
+        val direct = linkedSetOf(second.pin, first.pin)
+        assertEquals(first.pin, PairedLanGraph.firstHops(statements, local.pin, direct)[remote.pin])
+        first.roots = setOf(second.pin)
+        second.roots = setOf(first.pin, remote.pin)
+        assertEquals(second.pin, PairedLanGraph.firstHops(statements + (first.pin to first.prepare()) + (second.pin to second.prepare()),
+            local.pin, direct)[remote.pin])
+    }
+
+    private fun withIntroducedServer(socket: Socket, peer: Peer, other: String,
+        confirm: (PairingChallenge) -> Boolean = { error("Unexpected prompt") },
+        save: (PairingPeer) -> Unit = { error("Unexpected save") },
+        authorize: () -> Boolean = { true }) {
+        val attempt = PairingCancellation()
+        attempt.run(socket) {
+            PairedLanProtocol.server(socket, peer.key, peer.leaf, { it == other }, {}, { _, _, _ ->
+                error("Introduced enrollment reached the signed bundle handler")
+            }, configure = {}, attempt = attempt, introduced = { _, run ->
+                run(IntroducedEnrollment("C", { it == other && authorize() }, confirm, save))
+            })
+        }
+    }
+
+    private fun loopback(run: (Socket, Socket) -> Unit) {
+        val loop = InetAddress.getLoopbackAddress()
+        ServerSocket(0, 1, loop).use { server ->
+            Socket(loop, server.localPort).use { client ->
+                server.accept().use { receiver ->
+                    client.soTimeout = 4_000
+                    receiver.soTimeout = 4_000
+                    run(client, receiver)
+                }
+            }
+        }
+    }
+
     @Test fun retiredAlpnCannotReachThePairedStatementHandler() {
         val a = Peer(MeshFixture.admin, "A")
         val b = Peer(MeshFixture.member, "B")
@@ -158,10 +293,13 @@ class PairedLanProtocolTest {
                 runCatching {
                     server.accept().use { socket ->
                         socket.soTimeout = 4_000
-                        PairedLanProtocol.server(socket, right.key, right.leaf, right::admits, {}, { pin, packet, reply ->
-                            right.accept(pin, packet)
-                            reply(right.bundle())
-                        }, configure = {})
+                        val attempt = PairingCancellation()
+                        attempt.run(socket) {
+                            PairedLanProtocol.server(socket, right.key, right.leaf, right::admits, {}, { pin, packet, reply ->
+                                right.accept(pin, packet)
+                                reply(right.bundle())
+                            }, configure = {}, attempt = attempt, introduced = { _, _ -> error("Bundle selected enrollment") })
+                        }
                     }
                 }
             }

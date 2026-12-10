@@ -45,6 +45,10 @@
         </Grid>
           <Border x:Name="DeviceSummary" Style="{StaticResource AddDeviceCard}" Visibility="Collapsed">
             <Grid ColumnSpacing="14">
+              <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="Auto" />
+              </Grid.RowDefinitions>
               <Grid.ColumnDefinitions>
                 <ColumnDefinition Width="Auto" />
                 <ColumnDefinition Width="*" />
@@ -61,11 +65,30 @@
                         Foreground="{ThemeResource AddDeviceAccent}" Visibility="Collapsed"
                         AutomationProperties.AccessibilityView="Raw" IsHitTestVisible="False" />
               <StackPanel Grid.Column="1" Spacing="4" VerticalAlignment="Center">
-                <TextBlock x:Name="DeviceSummaryName" Style="{StaticResource ServiceLabel}" FontSize="19" FontWeight="SemiBold" TextWrapping="Wrap" />
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock x:Name="DeviceSummaryName" Style="{StaticResource ServiceLabel}" FontSize="19" FontWeight="SemiBold"
+                             VerticalAlignment="Center" TextWrapping="Wrap" />
+                  <Button x:Name="PairLearnedDevice" Grid.Column="1" Content="Pair" Margin="10,0,0,0"
+                          VerticalAlignment="Center" Style="{StaticResource ServiceSecondaryButton}" Visibility="Collapsed" />
+                </Grid>
                 <TextBlock x:Name="DeviceSummaryInfo" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
                 <TextBlock x:Name="DeviceSnapshotStatus" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap"
                            AutomationProperties.LiveSetting="Polite" Visibility="Collapsed" />
               </StackPanel>
+              <Grid x:Name="LearnedStatusRow" Grid.Row="1" Grid.ColumnSpan="2" ColumnSpacing="10" Margin="0,6,0,0" Visibility="Collapsed">
+                <Grid.ColumnDefinitions>
+                  <ColumnDefinition Width="*" />
+                  <ColumnDefinition Width="*" />
+                </Grid.ColumnDefinitions>
+                <TextBlock x:Name="LearnedLanStatus" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap"
+                           AutomationProperties.LiveSetting="Polite" />
+                <TextBlock x:Name="LearnedIntroducer" Grid.Column="1" Style="{StaticResource AddDeviceStatus}"
+                           TextWrapping="Wrap" HorizontalAlignment="Right" TextAlignment="Right" />
+              </Grid>
             </Grid>
           </Border>
         <StackPanel x:Name="LocalDeviceDetails" Spacing="10" Visibility="Collapsed">

@@ -52,7 +52,12 @@ internal sealed partial class PairingWindowController(PairingManager pairing, IP
         if (!open || minimized == value) return;
         minimized = value;
         if (devicesPage is not { } page) return; // Settings and pairing workflows keep their own lifetime.
-        if (page.RetireLearned is not null) learnedDevices?.SetDevicesAvailable(!value);
+        if (page.RetireLearned is not null) learnedDevices?.SetDevicesAvailable(!value, page.IntroducedHandlers);
+        if (value && page.SelectedLearned is { } learned)
+        {
+            page.SelectedLearned = learned with { Verified = false };
+            ShowLearnedSummary(page, page.SelectedLearned);
+        }
         if (value)
         {
             RetireOverview();

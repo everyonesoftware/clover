@@ -8,10 +8,13 @@ internal sealed class TestPairingView : IPairingView
     internal const string PeersName = "Devices", Adapters = "This PC’s adapter and IPv4 address";
     public void AddLocalDeviceRow() => Peers.Add("This Device");
     public void ShowLocalDevice() => Label("This Device", PairingArea.Detail, PairingTextStyle.Heading);
-    public void ShowLearnedDevice(PairedLanDevice device)
+    public void ShowLearnedDevice(PairedLanDevice device, Action? pair)
     {
         learnedStatus ??= Label("", PairingArea.Detail);
-        learnedStatus.Text = device.Subtitle;
+        learnedStatus.Text = device.Status;
+        controls.RemoveAll(control => control.Text == "Pair" || control.Text.StartsWith("Introduced by ", StringComparison.Ordinal));
+        if (device.IntroducedBy is { } name) Label($"Introduced by {name}", PairingArea.Detail);
+        Button("Pair", pair ?? (() => { }), PairingArea.Detail).Enabled = pair is not null;
     }
     private IPairingText? learnedStatus;
     public void ShowPairedDevice(string name, string hardwareNotice)

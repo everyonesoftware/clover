@@ -172,6 +172,78 @@ class PairingActivityTest {
         }
     }
 
+    @Test fun verifiedIntroducedDeviceOffersPairInTheRealDevicesList() {
+        val introduced = com.everyonesoftware.clover.service.pairing.LearnedPairedDevice("C".repeat(64), "Introduced fixture", true, "TOWER")
+        val completed = java.util.concurrent.atomic.AtomicBoolean()
+        val ordinary = PairingPeer(introduced.name, introduced.pin, UUID(0, 0))
+        val overviews = LinkedBlockingQueue<ForegroundOverview>()
+        fixture(PairingBackend({ if (completed.get()) listOf(peer, ordinary) else listOf(peer) },
+            serveOverview = { overviews.add(it) },
+            startPairedLan = { _, changed, approval ->
+                changed(listOf(introduced))
+                object : com.everyonesoftware.clover.service.pairing.PairedLanSurface {
+                    override fun close() = Unit
+                    override fun pair(pin: String, attempt: PairingCancellation) {
+                        assertEquals(introduced.pin, pin)
+                        if (approval.confirm(attempt, PairingChallenge(introduced.name, challenge.code))) {
+                            completed.set(true)
+                            attempt.markEnrollmentConfirmed()
+                        }
+                    }
+                }
+            }))
+        launch().use { scenario ->
+            scenario.awaitText(introduced.name)
+            val before = checkNotNull(overviews.poll(10, TimeUnit.SECONDS))
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertTrue(root.hasText("Pair"))
+                assertTrue(root.hasText("Direct LAN connection verified"))
+                assertTrue(root.hasText("Introduced by TOWER"))
+                assertFalse(root.hasText("Not directly paired"))
+            }
+            waitFor {
+                var focused = false
+                scenario.onActivity { activity -> focused = activity.hasWindowFocus() }
+                focused
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_TAB)
+            scenario.onActivity { activity ->
+                val row = activity.window.decorView.descendants().single { it.contentDescription == introduced.name }
+                assertTrue(row.requestFocus())
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_DPAD_CENTER)
+            scenario.onActivity { activity ->
+                assertEquals("Back to devices", activity.window.decorView.findFocus().contentDescription)
+            }
+            instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+            scenario.awaitText(introduced.name)
+            scenario.onActivity { activity ->
+                assertEquals(introduced.name, activity.window.decorView.findFocus().contentDescription)
+            }
+            scenario.tap(introduced.name)
+            scenario.onActivity { activity ->
+                val pair = activity.window.decorView.views<Button>().last { it.text == "Pair" }
+                assertTrue(pair.isEnabled && pair.performClick())
+            }
+            waitFor { popupTextContains("0 4 2 7 1 9") }
+            assertFalse(completed.get())
+            clickPopup("Codes match")
+            scenario.awaitText("Couldn’t retrieve hardware details.")
+            assertTrue(completed.get())
+            val after = checkNotNull(overviews.poll(10, TimeUnit.SECONDS))
+            assertFalse(before.isOpen)
+            assertTrue(after.isOpen)
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertFalse(root.hasText("Pair"))
+                assertFalse(root.hasText("Introduced by TOWER"))
+                assertFalse("Direct pairing should replace the introduced UI without a routine notice",
+                    root.hasText(activity.getString(R.string.pairing_success)))
+            }
+        }
+    }
+
     @Test fun pairedDeviceOpensItsOwnOverviewAndRoutes() {
         val other = PairingPeer("Other device", "B".repeat(64), UUID(0, 0))
         val route = SavedConnection(PairingMode.LAN, "192.168.20.7", 48555)
@@ -318,8 +390,12 @@ class PairingActivityTest {
                 val (reopened, reopenedListener) = checkNotNull(serves.poll(10, TimeUnit.SECONDS))
                 assertNotSame(session, reopened)
                 assertTrue(reopened.isOpen)
-                scenario.tap("Back to devices")
+                // AndroidX returns from its temporary activity before the window transition settles.
+                // Exercise the actual Back control without the shell coordinate race after resume.
+                // The earlier Back presses in this test still exercise touch input.
+                scenario.click("Back to devices")
                 scenario.awaitText(peer.name)
+                scenario.onActivity { assertTrue(it.window.decorView.views<ThisDeviceView>().isEmpty()) }
                 scenario.click("Settings")
                 scenario.awaitText("Settings")
                 assertFalse(reopened.isOpen)

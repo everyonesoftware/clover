@@ -11,7 +11,7 @@ internal interface IPairingView
     void AddLocalDeviceRow();
     void ShowLocalDevice();
     void ShowPairedDevice(string name, string hardwareNotice);
-    void ShowLearnedDevice(PairedLanDevice device);
+    void ShowLearnedDevice(PairedLanDevice device, Action? pair);
     void SetPairedHardware(string notice, DeviceHardware? hardware);
     void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice);
     void Clear();

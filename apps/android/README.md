@@ -39,7 +39,7 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater restart **5**, pairing UI and socket
-fixtures **39**, empty mesh join UI **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
+fixtures **40**, empty mesh join UI **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
 later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
 
@@ -97,6 +97,8 @@ before the foreground session retires.
 Pairing requires Android 10 or later. Open **Clover** on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. If neither device can receive requests over LAN, try a QR invitation on an available transport. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
+
+An introduced device with a verified direct LAN connection has a **Pair** action next to its name. Keep Clover **Devices** open on both devices and confirm the same six digits. This uses the verified LAN address only; a failed attempt does not fall back to discovery or another pairing method. **Introduced by** identifies the saved peer on the shortest trusted introduction path, not a relay. After confirmed pairing the device appears as an ordinary paired device without the introduction label.
 
 If nearby discovery is unavailable, choose **Show QR code** on one device and **Scan QR code** on the other, both from **Add device**. The code expires within two minutes and can be used only once. Clover tries scoped Wi-Fi/Ethernet first, then an eligible active Tailscale route if it cannot reach the first endpoint before authentication. Both devices still need to approve the same six digits. A failed or rejected QR attempt does not trigger any other enrollment method.
 

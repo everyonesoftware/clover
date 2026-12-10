@@ -8,18 +8,28 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
-internal sealed class PairedLanService(string directory, PairingState pairing, Func<X509Certificate2> openIdentity) : IPairedLanDevices
+internal sealed partial class PairedLanService : IPairedLanDevices
 {
-    private readonly PairedLanStore store = new(directory);
+    private readonly PairedLanStore store;
+    private readonly PairingState pairing;
+    private readonly Func<X509Certificate2> openIdentity;
+
+    internal PairedLanService(string directory, PairingState pairing, Func<X509Certificate2> openIdentity)
+    {
+        store = new(directory);
+        this.pairing = pairing;
+        this.openIdentity = openIdentity;
+    }
     private readonly object foregroundGate = new();
     private ForegroundChecks? foreground;
     private PublishedDevices devices = new([], null);
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(3);
     internal sealed record VerifiedPath(PairingEndpoint Endpoint, IPAddress Address, long At);
-    internal sealed class ForegroundChecks
+    internal sealed class ForegroundChecks(IntroducedPairingHandlers? handlers)
     {
         // A worker can finish after retirement, but only this session owns its evidence.
         internal CancellationTokenSource Life { get; } = new();
+        internal IntroducedPairingHandlers? Handlers { get; } = handlers;
         internal ConcurrentDictionary<string, VerifiedPath> Verified { get; } = new(StringComparer.Ordinal);
     }
     private sealed record PublishedDevices(PairedLanDevice[] Rows, ForegroundChecks? Foreground);
@@ -37,14 +47,14 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
         }
     }
 
-    public void SetDevicesAvailable(bool available)
+    public void SetDevicesAvailable(bool available, IntroducedPairingHandlers? handlers = null)
     {
         ForegroundChecks? retired;
         lock (foregroundGate)
         {
             retired = foreground;
-            if ((retired is not null) == available) return;
-            Volatile.Write(ref foreground, available ? new() : null);
+            if (available ? retired is not null && ReferenceEquals(retired.Handlers, handlers) : retired is null) return;
+            Volatile.Write(ref foreground, available ? new(handlers) : null);
         }
         if (retired is null) return;
         using (retired.Life) retired.Life.Cancel();
@@ -83,8 +93,9 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
                 try
                 {
                     bindings = Bindings();
-                    var graph = Graph(ct, bindings);
-                    Publish(graph, bindings);
+                    var (graph, names) = UseGraphWithPeers(ct, (_, graph, peers) =>
+                        (graph, peers.ToDictionary(p => p.Fingerprint, p => p.Name, StringComparer.Ordinal)), bindings);
+                    Publish(graph, bindings, names);
                     if (graph.Roots.Length == 0) bindings = [];
                 }
                 catch (Exception failure) when (Expected(failure)) { bindings = []; Publish([]); }
@@ -124,39 +135,59 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
 
     private async Task ListenAsync(PairingDiscovery.PairingTcpListener listener, PairingEndpoint binding, CancellationToken ct)
     {
+        var workers = new HashSet<Task>();
         try
         {
             while (!ct.IsCancellationRequested)
             {
-                using var socket = await PairingDiscovery.AcceptSelectedAsync(listener, binding, () =>
+                workers.RemoveWhere(worker => worker.IsCompletedSuccessfully);
+                if (workers.Count >= 8)
+                {
+                    var completed = await Task.WhenAny(workers).ConfigureAwait(false);
+                    await completed.ConfigureAwait(false);
+                    workers.Remove(completed);
+                }
+                var socket = await PairingDiscovery.AcceptSelectedAsync(listener, binding, () =>
                 {
                     var scopes = Bindings();
                     if (!scopes.Contains(binding)) throw LostPath();
                     return scopes;
                 }, ct).ConfigureAwait(false);
-                try
-                {
-                    var address = (socket.Client.RemoteEndPoint as IPEndPoint)?.Address ?? throw LostPath();
-                    PairingDiscovery.SetOutgoingInterface(socket.Client, binding.Scope.InterfaceIndex);
-                    socket.Client.Ttl = 1;
-                    using var identity = openIdentity();
-                    var local = PairedLanCodec.Pin(identity);
-                    await PairedLanTls.ServeAsync(socket, identity, pin =>
-                        UseGraph(ct, (_, graph) => graph.Local == local && graph.Members.Contains(pin)),
-                        (peer, records, token) => UseGraph(token, (_, graph) =>
-                        {
-                            RequirePath();
-                            if (graph.Local != local) throw new AuthenticationException();
-                            return store.Merge(graph, peer, records, token).Bundle();
-                        }), RequirePath, ct).ConfigureAwait(false);
-
-                    void RequirePath() => RequireSocket(socket, binding, address, incoming: true, ct);
-                }
-                catch (Exception failure) when (Expected(failure)) { /* No failed peer owns the listener. */ }
+                // A pending approval must not hold the ordinary bundle exchange open.
+                workers.Add(ServeConnectionAsync(socket, binding, ct));
             }
         }
         catch (Exception failure) when (Expected(failure)) { /* Reconciliation rechecks the exact binding. */ }
-        finally { listener.Stop(); }
+        finally
+        {
+            listener.Stop();
+            await Task.WhenAll(workers).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ServeConnectionAsync(TcpClient socket, PairingEndpoint binding, CancellationToken ct)
+    {
+        using (socket)
+        {
+            try
+            {
+                var address = (socket.Client.RemoteEndPoint as IPEndPoint)?.Address ?? throw LostPath();
+                PairingDiscovery.SetOutgoingInterface(socket.Client, binding.Scope.InterfaceIndex);
+                socket.Client.Ttl = 1;
+                using var identity = openIdentity();
+                var local = PairedLanCodec.Pin(identity);
+                await PairedLanTls.ServeAsync(socket, identity, pin =>
+                    UseGraph(ct, (_, graph) => graph.Local == local && graph.Members.Contains(pin)),
+                    (peer, records, token) => UseGraph(token, (_, graph) =>
+                    {
+                        RequirePath();
+                        if (graph.Local != local) throw new AuthenticationException();
+                        return store.Merge(graph, peer, records, token).Bundle();
+                    }), RequirePath, ct, (tls, peer) => ReceiveIntroducedAsync(tls, identity, peer, RequirePath, ct)).ConfigureAwait(false);
+                void RequirePath() => RequireSocket(socket, binding, address, incoming: true, ct);
+            }
+            catch (Exception failure) when (Expected(failure)) { /* No failed peer owns the listener. */ }
+        }
     }
 
     private async Task SyncAsync(CancellationToken ct)
@@ -282,11 +313,15 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
     private PairedLanStore.View Graph(CancellationToken ct, PairingEndpoint[] bindings) =>
         UseGraph(ct, (_, graph) => graph, bindings);
 
-    private T UseGraph<T>(CancellationToken ct, Func<X509Certificate2, PairedLanStore.View, T> use, PairingEndpoint[]? bindings = null)
+    private T UseGraph<T>(CancellationToken ct, Func<X509Certificate2, PairedLanStore.View, T> use, PairingEndpoint[]? bindings = null) =>
+        UseGraphWithPeers(ct, (identity, graph, _) => use(identity, graph), bindings);
+
+    private T UseGraphWithPeers<T>(CancellationToken ct,
+        Func<X509Certificate2, PairedLanStore.View, IReadOnlyList<PairingPeer>, T> use, PairingEndpoint[]? bindings)
     {
         var addresses = (bindings ?? Bindings()).Select(e => e.Scope.Address);
         return pairing.WithPairedLanRoots((identity, peers) =>
-            use(identity, store.Refresh(identity, Environment.MachineName, addresses, peers.Select(p => p.Fingerprint), ct)));
+            use(identity, store.Refresh(identity, Environment.MachineName, addresses, peers.Select(p => p.Fingerprint), ct), peers));
     }
 
     private static PairingEndpoint[] Endpoints() => PairingNetwork.Current(PairingMode.Lan).Where(e =>
@@ -317,7 +352,7 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
             (incoming ? local.Port : peer.Port) != PairedLanTls.Port) throw LostPath();
     }
 
-    private void Publish(PairedLanStore.View graph, PairingEndpoint[] bindings)
+    private void Publish(PairedLanStore.View graph, PairingEndpoint[] bindings, IReadOnlyDictionary<string, string> names)
     {
         var active = Volatile.Read(ref foreground);
         var verified = active?.Verified;
@@ -325,9 +360,9 @@ internal sealed class PairedLanService(string directory, PairingState pairing, F
             foreach (var pin in verified.Keys.Where(pin => !graph.Members.Contains(pin))) verified.TryRemove(pin, out _);
         Publish(graph.Members.Except(graph.Roots).Select(pin => graph.Statements[pin]).Select(s =>
         {
-            bool recent = verified is not null && verified.TryGetValue(s.Pin, out var check) && Environment.TickCount64 - check.At < 30_000 &&
+            bool recent = verified is not null && verified.TryGetValue(s.Pin, out var check) && Environment.TickCount64 - check.At < VerifiedLifetimeMs &&
                 s.Addresses.Contains(check.Address) && Resolve(check.Address, bindings) == check.Endpoint;
-            return new PairedLanDevice(s.Pin, s.Name, recent);
+            return new PairedLanDevice(s.Pin, s.Name, recent, names.GetValueOrDefault(graph.FirstHops[s.Pin]));
         }).OrderBy(d => d.Name, StringComparer.OrdinalIgnoreCase).ThenBy(d => d.Pin, StringComparer.Ordinal).ToArray(), active);
     }
 

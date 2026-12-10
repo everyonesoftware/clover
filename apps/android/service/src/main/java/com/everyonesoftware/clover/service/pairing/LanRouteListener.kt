@@ -31,12 +31,13 @@ internal class ScopedRouteListener private constructor(
     private val descriptor: FileDescriptor, private val local: InetAddress, private val admitsRemote: (InetAddress) -> Boolean,
     override val route: SavedConnection, private val live: () -> Boolean,
     private val respond: (Socket, (() -> Unit) -> Unit) -> Unit,
+    private val requests: ThreadPoolExecutor?,
 ) : AutomaticRouteEndpoint {
     private val gate = Any()
     private val closed = AtomicBoolean()
     val finished = CompletableFuture<Unit>()
     private val servingFinished = CompletableFuture<Unit>()
-    private var active: Socket? = null
+    private val active = mutableSetOf<Socket>()
     private var watch: AutoCloseable? = null
 
     override fun readyRoute(): SavedConnection? = route.takeIf { !closed.get() && live() && !closed.get() }
@@ -53,21 +54,12 @@ internal class ScopedRouteListener private constructor(
                     // API 29 libcore's native accept implementation expects non-null peer storage.
                     val accepted = try { Os.accept(descriptor, InetSocketAddress(0)) }
                     catch (e: ErrnoException) { if (e.errno == EAGAIN || e.errno == EINTR) return@synchronized null; throw e }
-                    adoptScopedSocket(accepted, local, route.port, admitsRemote)?.also { active = it }
+                    adoptScopedSocket(accepted, local, route.port, admitsRemote)?.also { active.add(it) }
                 } ?: continue
-                try {
-                    socket.use {
-                        if (!live()) return
-                        // Recheck the exact receive path inside the live trust check before answering.
-                        respond(it) { answer ->
-                            if (closed.get() || !live() || closed.get() || socket.isClosed) throw ConnectionRejected()
-                            answer()
-                        }
-                    }
-                } catch (_: IOException) {
-                    // An invalid/stalled peer never receives a check result or consumes the offer.
-                } finally {
-                    synchronized(gate) { active = null }
+                if (requests == null) handle(socket) else try {
+                    requests.execute { handle(socket) }
+                } catch (_: java.util.concurrent.RejectedExecutionException) {
+                    release(socket)
                 }
             }
         } catch (_: Exception) {
@@ -78,10 +70,27 @@ internal class ScopedRouteListener private constructor(
         }
     }
 
+    private fun handle(socket: Socket) {
+        try {
+            if (closed.get() || !live()) return
+            respond(socket) { answer ->
+                if (closed.get() || !live() || closed.get() || socket.isClosed) throw ConnectionRejected()
+                answer()
+            }
+        } catch (_: IOException) {
+            // A rejected request cannot consume the listener.
+        } finally { release(socket) }
+    }
+
+    private fun release(socket: Socket) {
+        synchronized(gate) { active.remove(socket) }
+        runCatching { socket.close() }
+    }
+
     override fun close() {
         if (!closed.compareAndSet(false, true)) return
         val subscription = synchronized(gate) {
-            active?.let { runCatching { it.close() } }
+            active.forEach { runCatching { it.close() } }
             runCatching { Os.close(descriptor) }
             watch.also { watch = null }
         }
@@ -111,9 +120,14 @@ internal class ScopedRouteListener private constructor(
             Thread(it, "clover-paired-lan-listener").apply { isDaemon = true }
         }
 
+        // An approval prompt cannot block the accept loop or routine bundle exchanges.
+        private val pairedLanRequests = ThreadPoolExecutor(0, 8, 10, TimeUnit.SECONDS, SynchronousQueue()) {
+            Thread(it, "clover-paired-lan-request").apply { isDaemon = true }
+        }
+
         fun openPairedLan(local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, live: () -> Boolean,
             respond: (Socket, (() -> Unit) -> Unit) -> Unit): OverviewListener? =
-            openScoped(PairingMode.LAN, local, device, admitsRemote, PairedLanProtocol.PORT, live, null, pairedLanWorkers, respond)
+            openScoped(PairingMode.LAN, local, device, admitsRemote, PairedLanProtocol.PORT, live, null, pairedLanWorkers, respond, pairedLanRequests)
                 ?.let { OverviewListener(it.finished.thenCombine(it.servingFinished) { _, _ -> Unit }, it::close) }
 
         fun openMesh(local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, live: () -> Boolean,
@@ -138,7 +152,7 @@ internal class ScopedRouteListener private constructor(
 
         private fun openScoped(mode: PairingMode, local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, port: Int,
             live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)?, executor: ThreadPoolExecutor,
-            respond: (Socket, (() -> Unit) -> Unit) -> Unit): ScopedRouteListener? {
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit, requests: ThreadPoolExecutor? = null): ScopedRouteListener? {
             if (local.address.size != 4 || local.isAnyLocalAddress || port !in 1..65535) return null
             var fd: FileDescriptor? = null
             var opening: ScopedRouteListener? = null
@@ -155,7 +169,7 @@ internal class ScopedRouteListener private constructor(
                 Os.listen(listener, 2)
                 val route = SavedConnection(mode, checkNotNull(local.hostAddress), port)
                 val endpoint = ScopedRouteListener(listener, local, { it.address.size == 4 && !it.isAnyLocalAddress && admitsRemote(it) },
-                    route, live, respond)
+                    route, live, respond, requests)
                 opening = endpoint
                 fd = null
                 val subscription = monitor?.invoke(endpoint::close)

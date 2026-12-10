@@ -148,6 +148,17 @@ internal object PeerExchange {
         }
     }
 
+    /** The transport already authenticated both exact leaves and selected introduced pairing. */
+    fun introduced(input: InputStream, output: OutputStream, localPin: ByteArray, fingerprint: String,
+        name: String, receiver: Boolean, cancellation: PairingCancellation, readyForApproval: () -> Unit,
+        checkBeforeSave: () -> Unit, checkScope: () -> Unit, confirm: (PairingChallenge) -> Boolean,
+        save: (PairingPeer) -> Unit) {
+        checkBeforeSave()
+        val (peer, challenge) = introduce(input, output, localPin, fingerprint.unhex(), name, receiver, fingerprint, qr = false)
+        readyForApproval()
+        approve(input, output, receiver, peer, challenge, cancellation, confirm, save, checkBeforeSave, checkScope)
+    }
+
     private fun introduce(input: InputStream, output: OutputStream, localPin: ByteArray, peerPin: ByteArray,
         name: String, receiver: Boolean, fingerprint: String, qr: Boolean): Pair<PairingPeer, PairingChallenge> = with(PairingWire) {
         val localHello = namePayload(name)
@@ -186,13 +197,13 @@ internal object PeerExchange {
 
     private fun approve(input: InputStream, output: OutputStream, receiver: Boolean, peer: PairingPeer,
         challenge: PairingChallenge, cancellation: PairingCancellation, confirm: (PairingChallenge) -> Boolean,
-        save: (PairingPeer) -> Unit): Unit = with(PairingWire) {
+        save: (PairingPeer) -> Unit, beforeSave: () -> Unit = {}, afterSave: () -> Unit = {}): Unit = with(PairingWire) {
         val sendingApproval = AtomicBoolean()
         val remote = PairingWork("peer-remote-decision") {
             read(input, if (receiver) JOIN_APPROVED else HOST_SAVED)
             if (!receiver && !sendingApproval.get()) throw IOException("The receiver claimed trust before initiator approval.")
         }
-        val decision = PairingWork("peer-local-decision") { cancellation.check(); confirm(challenge) }
+        val decision = PairingWork("peer-local-decision") { cancellation.check(); beforeSave(); confirm(challenge) }
         try {
             cancellation.awaitEither(decision.result, remote.result)
             if (remote.result.isDone) cancellation.await(remote.result)
@@ -200,16 +211,20 @@ internal object PeerExchange {
                 write(output, REJECTED)
                 throw PairingDeclined()
             }
+            beforeSave() // Recheck after the local approval, even if the peer has not approved yet.
 
             if (receiver) {
                 cancellation.await(remote.result)
                 cancellation.check()
+                beforeSave()
                 save(peer)
                 uncertainOnFailure {
                     cancellation.check()
+                    afterSave()
                     write(output, HOST_SAVED)
                     read(input, JOIN_SAVED)
                     cancellation.check()
+                    afterSave()
                 }
             } else {
                 if (remote.result.isDone) cancellation.await(remote.result)
@@ -222,8 +237,10 @@ internal object PeerExchange {
                 }
                 uncertainOnFailure {
                     cancellation.check()
+                    beforeSave()
                     save(peer)
                     cancellation.check()
+                    afterSave()
                     write(output, JOIN_SAVED)
                 }
             }

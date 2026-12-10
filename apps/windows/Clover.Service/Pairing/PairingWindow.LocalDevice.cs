@@ -8,6 +8,7 @@ internal sealed partial class PairingWindow
     private sealed partial class DevicesView
     {
         private int localDetailsVersion;
+        private RoutedEventHandler? pairLearnedClick;
 
         public void AddLocalDeviceRow() => peers!.AddDeviceRow("This Device", "\uE7F8", Environment.MachineName);
 
@@ -28,13 +29,22 @@ internal sealed partial class PairingWindow
             C<Border>("PeerNetworkCard").Visibility = Visibility.Visible;
         }
 
-        public void ShowLearnedDevice(PairedLanDevice device)
+        public void ShowLearnedDevice(PairedLanDevice device, Action? pair)
         {
-            ShowDeviceSummary(device.Name, "Learned through pairing · Not directly paired", local: false);
-            C<TextBlock>("DeviceSummaryInfo").Visibility = Visibility.Visible;
-            var status = C<TextBlock>("DeviceSnapshotStatus");
-            status.Text = device.Status;
-            status.Visibility = Visibility.Visible;
+            ShowDeviceSummary(device.Name, "", local: false);
+            C<TextBlock>("DeviceSummaryInfo").Visibility = Visibility.Collapsed;
+            C<TextBlock>("LearnedLanStatus").Text = device.Status;
+            var introducer = C<TextBlock>("LearnedIntroducer");
+            introducer.Text = device.IntroducedBy is { } name ? $"Introduced by {name}" : "";
+            introducer.Visibility = device.IntroducedBy is null ? Visibility.Collapsed : Visibility.Visible;
+            C<Grid>("LearnedStatusRow").Visibility = Visibility.Visible;
+            var button = C<Button>("PairLearnedDevice");
+            if (pairLearnedClick is not null) button.Click -= pairLearnedClick;
+            pairLearnedClick = pair is null ? null : (_, _) => pair();
+            if (pairLearnedClick is not null) button.Click += pairLearnedClick;
+            Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(button, $"Pair with {device.Name}");
+            button.IsEnabled = pair is not null;
+            button.Visibility = Visibility.Visible;
         }
 
         public void SetPairedHardware(string notice, DeviceHardware? hardware)
@@ -140,6 +150,11 @@ internal sealed partial class PairingWindow
         private void ClearLocalDevice()
         {
             ++localDetailsVersion;
+            var pair = C<Button>("PairLearnedDevice");
+            if (pairLearnedClick is not null) pair.Click -= pairLearnedClick;
+            pairLearnedClick = null;
+            pair.Visibility = Visibility.Collapsed;
+            C<Grid>("LearnedStatusRow").Visibility = Visibility.Collapsed;
             C<Border>("DeviceSummary").Visibility = Visibility.Collapsed;
             C<Border>("PeerNetworkCard").Visibility = Visibility.Collapsed;
             C<StackPanel>("LocalDeviceDetails").Visibility = Visibility.Collapsed;

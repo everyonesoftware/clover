@@ -16,6 +16,8 @@ internal sealed partial class PairingWindowController
         internal PairedLanDevice[] Learned { get; set; } = [];
         internal PairedLanDevice? SelectedLearned { get; set; }
         internal Action? RetireLearned { get; set; }
+        internal IntroducedPairingHandlers? IntroducedHandlers { get; set; }
+        internal IPairingControl? Add { get; set; }
         internal bool UpdatingRows { get; set; }
         internal bool Confirming { get; set; }
         internal int DetailVersion { get; set; }
@@ -39,7 +41,7 @@ internal sealed partial class PairingWindowController
         }
     }
 
-    private void ShowDevices(string? notice = null, PairedDevice? select = null)
+    private void ShowDevices(string? notice = null, PairedDevice? select = null, string? selectLearned = null)
     {
         ResetPage();
         view.ShowDevices();
@@ -66,10 +68,10 @@ internal sealed partial class PairingWindowController
         RenderDevice(page, null);
         if (list.Enabled) list.Focus();
         if (attempt is not null) status.Text = "Finishing the previous operation…";
-        _ = LoadDevicesAsync(page, notice, select);
+        _ = LoadDevicesAsync(page, notice, select, selectLearned);
     }
 
-    private async Task LoadDevicesAsync(DevicesPage page, string? notice, PairedDevice? select)
+    private async Task LoadDevicesAsync(DevicesPage page, string? notice, PairedDevice? select, string? selectLearned)
     {
         try
         {
@@ -84,9 +86,9 @@ internal sealed partial class PairingWindowController
                 page.Peers = devices;
                 foreach (var device in devices) page.List.Add(device.Name);
                 if (attempt is not null) return;
-                if (!peerStoreUnavailable) StartLearned(page);
+                if (!peerStoreUnavailable) StartLearned(page, selectLearned);
                 EnsureOverview(page);
-                view.PairAction(OnCurrentPage(() => ShowAddPeers()));
+                page.Add = view.PairAction(OnCurrentPage(() => ShowAddPeers()));
                 const string peerStoreNotice = "Couldn't read devices paired through Add Device. Older pairings are still available.";
                 page.Status.Text = peerStoreUnavailable ? (notice is null ? peerStoreNotice : $"{notice}\r\n{peerStoreNotice}")
                     : notice ?? "";
@@ -109,7 +111,7 @@ internal sealed partial class PairingWindowController
     private static bool SameDevice(PairedDevice first, PairedDevice second) =>
         first.Fingerprint == second.Fingerprint && first.NetworkId == second.NetworkId && first.IsCoordinator == second.IsCoordinator;
 
-    private void StartLearned(DevicesPage page)
+    private void StartLearned(DevicesPage page, string? selectLearned)
     {
         if (learnedDevices is not { } surface) return;
         void Changed() => post(Refresh);
@@ -134,19 +136,33 @@ internal sealed partial class PairingWindowController
                 else if (page.SelectedLearned != rows[index])
                 {
                     page.SelectedLearned = rows[index];
-                    view.ShowLearnedDevice(rows[index]);
+                    ShowLearnedSummary(page, rows[index]);
                 }
             }
         }
 
         surface.Changed += Changed;
+        CancellationTokenSource? incoming = null;
+        page.IntroducedHandlers = new((challenge, ct) => ConfirmIntroducedAsync(page, challenge, ct, () =>
+        {
+            if (attempt is not null) return false;
+            incoming = BeginIntroduced(page, "Pairing with this device…");
+            return true;
+        }), (peer, failure) => post(() =>
+        {
+            if (incoming is not { } operation) return;
+            incoming = null;
+            CompleteIntroduced(page, operation, peer, failure, null);
+        }));
         page.RetireLearned = () =>
         {
             surface.Changed -= Changed;
             surface.SetDevicesAvailable(false);
         };
-        surface.SetDevicesAvailable(!minimized);
+        surface.SetDevicesAvailable(!minimized, page.IntroducedHandlers);
         Refresh();
+        if (selectLearned is not null && Array.FindIndex(page.Learned, row => row.Pin == selectLearned) is var index && index >= 0)
+            page.List.SelectedIndex = FirstPeerIndex + page.Peers.Count + index;
     }
 
     private void RenderLearned(DevicesPage page, PairedLanDevice peer)
@@ -156,13 +172,77 @@ internal sealed partial class PairingWindowController
         page.Selected = null;
         page.SelectedLearned = peer;
         view.ClearDetails();
-        view.ShowLearnedDevice(peer);
+        ShowLearnedSummary(page, peer);
         view.CloseDetails(() =>
         {
-            if (!Current(page.Generation) || page.DetailVersion != version) return;
+            if (!Current(page.Generation) || page.DetailVersion != version || attempt is not null) return;
             page.List.SelectedIndex = LocalDeviceIndex;
             page.List.Focus();
         });
+    }
+
+    private void ShowLearnedSummary(DevicesPage page, PairedLanDevice peer) => view.ShowLearnedDevice(peer,
+        peer.Verified && !minimized && attempt is null ? () =>
+        {
+            if (!CanIntroduce(page) || attempt is not null || page.SelectedLearned != peer || learnedDevices is not { } surface) return;
+            var operation = BeginIntroduced(page, $"Requesting pairing with {peer.Name}…");
+            _ = RequestIntroducedAsync(surface, page, peer.Pin, operation);
+        } : null);
+
+    private bool CanIntroduce(DevicesPage page) => Current(page.Generation) && !minimized && !page.Confirming;
+
+    private CancellationTokenSource BeginIntroduced(DevicesPage page, string notice)
+    {
+        var operation = attempt = new CancellationTokenSource();
+        page.Status.Text = notice;
+        page.List.Enabled = false;
+        if (page.Add is { } add) add.Enabled = false;
+        if (page.SelectedLearned is { } learned) ShowLearnedSummary(page, learned);
+        return operation;
+    }
+
+    private async Task<bool> ConfirmIntroducedAsync(DevicesPage page, PairingChallenge challenge, CancellationToken ct, Func<bool> ownPrompt)
+    {
+        var decision = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        post(() =>
+        {
+            if (ct.IsCancellationRequested || !CanIntroduce(page) || !ownPrompt()) { decision.TrySetResult(false); return; }
+            _ = Prompt();
+        });
+        return await decision.Task.WaitAsync(ct).ConfigureAwait(false);
+
+        async Task Prompt()
+        {
+            try { decision.TrySetResult(await view.ConfirmPeerAsync(challenge, ct)); }
+            catch { decision.TrySetResult(false); }
+        }
+    }
+
+    private async Task RequestIntroducedAsync(IPairedLanDevices surface, DevicesPage page, string pin, CancellationTokenSource operation)
+    {
+        PairingPeer? paired = null;
+        Exception? failure = null;
+        try
+        {
+            paired = await Task.Run(() => surface.PairIntroducedAsync(pin, (challenge, ct) =>
+                ConfirmIntroducedAsync(page, challenge, ct, () => ReferenceEquals(attempt, operation)), operation.Token)).ConfigureAwait(false);
+        }
+        catch (Exception error) { failure = error; }
+        post(() => CompleteIntroduced(page, operation, paired, failure, pin));
+    }
+
+    private void CompleteIntroduced(DevicesPage page, CancellationTokenSource operation, PairingPeer? paired, Exception? failure, string? pin)
+    {
+        operation.Dispose();
+        if (!ReferenceEquals(attempt, operation)) return;
+        attempt = null;
+        pairingUncertain |= failure is PairingUncertainException;
+        if (!open || !running() || devicesPage is null) return;
+        bool current = Current(page.Generation);
+        var notice = failure is not null and not OperationCanceledException && current
+            ? "Couldn’t pair. Keep Devices open on both devices and check the direct LAN connection before trying again." : null;
+        ShowDevices(notice, current && paired is not null ? new(paired.Name, paired.Fingerprint, Guid.Empty, false) : null,
+            current && paired is null ? pin : null);
     }
 
     private static bool IsCoordinatorFree(PairedDevice peer) => peer.NetworkId == Guid.Empty &&

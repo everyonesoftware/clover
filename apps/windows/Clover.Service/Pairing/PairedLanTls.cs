@@ -9,6 +9,7 @@ internal static class PairedLanTls
 {
     internal const int Port = 48558;
     private static readonly SslApplicationProtocol Alpn = new("clover-paired-lan/1");
+    private static readonly SslApplicationProtocol Introduced = new("clover-introduced-pair/1");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
 
     internal static async Task FetchAsync(TcpClient socket, X509Certificate2 identity, string target, Func<CancellationToken, byte[]> send,
@@ -19,14 +20,7 @@ internal static class PairedLanTls
         using var abort = token.Register(socket.Dispose);
         requirePath();
         using var tls = new SslStream(socket.GetStream(), leaveInnerStreamOpen: true);
-        await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
-        {
-            TargetHost = "clover-paired-lan", ClientCertificates = [identity],
-            LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
-            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && PairedLanCodec.Pin(cert) == target,
-            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
-            AllowTlsResume = false, AllowRenegotiation = false,
-        }, token).ConfigureAwait(false);
+        await AuthenticateClientAsync(tls, identity, target, Alpn, token).ConfigureAwait(false);
         if (Verify(tls, identity) != target) throw Rejected();
         requirePath();
         await tls.WriteAsync(send(token), token).ConfigureAwait(false);
@@ -37,7 +31,8 @@ internal static class PairedLanTls
     }
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, bool> authorize,
-        Func<string, PairedLanStatement[], CancellationToken, byte[]> merge, Action requirePath, CancellationToken ct)
+        Func<string, PairedLanStatement[], CancellationToken, byte[]> merge, Action requirePath, CancellationToken ct,
+        Func<SslStream, string, Task>? receiveIntroduced = null)
     {
         using var deadline = Deadline(ct);
         var token = deadline.Token;
@@ -51,9 +46,19 @@ internal static class PairedLanTls
             ClientCertificateRequired = true,
             RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && PairedLanCodec.Pin(cert) is var pin &&
                 pin != local && authorize(pin),
-            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
+            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn, Introduced],
             AllowTlsResume = false, AllowRenegotiation = false,
         }, token).ConfigureAwait(false);
+        if (tls.NegotiatedApplicationProtocol == Introduced)
+        {
+            var introducedPeer = Verify(tls, identity, Introduced);
+            token.ThrowIfCancellationRequested();
+            abort.Dispose();
+            requirePath();
+            if (receiveIntroduced is null || !authorize(introducedPeer)) throw Rejected();
+            await receiveIntroduced(tls, introducedPeer).ConfigureAwait(false);
+            return;
+        }
         var peer = Verify(tls, identity);
         if (!authorize(peer)) throw Rejected();
         var statements = await PairedLanCodec.ReadBundleAsync(tls, token).ConfigureAwait(false);
@@ -66,10 +71,36 @@ internal static class PairedLanTls
         await tls.WriteAsync(reply, token).ConfigureAwait(false);
     }
 
-    private static string Verify(SslStream tls, X509Certificate2 identity)
+    internal static async Task<PairingPeer> RequestIntroducedAsync(TcpClient socket, X509Certificate2 identity,
+        string target, Action requirePath, Func<SslStream, Task<PairingPeer>> exchange, CancellationToken ct)
+    {
+        using var tls = new SslStream(socket.GetStream(), leaveInnerStreamOpen: true);
+        using (var deadline = Deadline(ct))
+        {
+            using var abort = deadline.Token.Register(socket.Dispose);
+            requirePath();
+            await AuthenticateClientAsync(tls, identity, target, Introduced, deadline.Token).ConfigureAwait(false);
+            if (Verify(tls, identity, Introduced) != target) throw Rejected();
+            deadline.Token.ThrowIfCancellationRequested();
+        }
+        requirePath();
+        return await exchange(tls).ConfigureAwait(false);
+    }
+
+    private static Task AuthenticateClientAsync(SslStream tls, X509Certificate2 identity, string target,
+        SslApplicationProtocol alpn, CancellationToken ct) => tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+    {
+        TargetHost = "clover-paired-lan", ClientCertificates = [identity],
+        LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
+        RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && PairedLanCodec.Pin(cert) == target,
+        CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [alpn],
+        AllowTlsResume = false, AllowRenegotiation = false,
+    }, ct);
+
+    private static string Verify(SslStream tls, X509Certificate2 identity, SslApplicationProtocol? expected = null)
     {
         string local = PairedLanCodec.Pin(identity);
-        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != Alpn ||
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != (expected ?? Alpn) ||
             tls.SslProtocol is not (SslProtocols.Tls12 or SslProtocols.Tls13) ||
             tls.LocalCertificate is not { } chosen || PairedLanCodec.Pin(chosen) != local) throw Rejected();
         using var cert = tls.RemoteCertificate ?? throw Rejected();

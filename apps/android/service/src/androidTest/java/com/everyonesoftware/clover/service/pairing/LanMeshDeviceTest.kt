@@ -57,10 +57,13 @@ class PairedLanDeviceTest {
         val fixture = LearnedPairedDevice("a".repeat(64), "Learned device", false)
         val previous = PairingActivity.backendFactory
         PairingActivity.backendFactory = {
-            PairingBackend({ emptyList() }, startPairedLan = { _, publish ->
+            PairingBackend({ emptyList() }, startPairedLan = { _, publish, _ ->
                 callbacks += publish
                 publish(listOf(fixture))
-                AutoCloseable { closed.incrementAndGet() }
+                object : PairedLanSurface {
+                    override fun close() { closed.incrementAndGet() }
+                    override fun pair(pin: String, attempt: PairingCancellation) = error("Unexpected Pair")
+                }
             })
         }
         try {
@@ -70,7 +73,9 @@ class PairedLanDeviceTest {
                     val label = activity.window.decorView.descendants().filterIsInstance<TextView>().single { it.text == fixture.name }
                     val row = (label.parent as View).parent as ViewGroup
                     assertFalse(row.isClickable)
-                    assertFalse(row.descendants().any { it.isClickable || it.contentDescription == "Options for ${fixture.name}" })
+                    assertFalse(row.descendants().any {
+                        it.contentDescription in listOf("Pair with ${fixture.name}", "Options for ${fixture.name}")
+                    })
                     callbacks.single()(listOf(fixture.copy(verified = true)))
                 }
                 scenario.awaitView { it is TextView && it.text == "Direct LAN connection verified" }
@@ -143,6 +148,46 @@ class PairedLanDeviceTest {
             }
             exchange(androidServes = false)
             exchange(androidServes = true)
+            fun enroll(androidServes: Boolean) {
+                val loop = InetAddress.getLoopbackAddress()
+                val expected = if (androidServes) a else b
+                val clientPin = if (androidServes) b else a
+                val serverCode = CompletableFuture<PairingChallenge>()
+                val saved = CompletableFuture<PairingPeer>()
+                ServerSocket(0, 1, loop).use { listener ->
+                    listener.soTimeout = 4_000
+                    val server = CompletableFuture.runAsync {
+                        listener.accept().use { raw ->
+                            val attempt = PairingCancellation()
+                            attempt.run(raw) {
+                                PairedLanProtocol.server(raw, if (androidServes) identity.keyManager(true) else keyManager,
+                                    if (androidServes) identity.certificate else leaf, { it == clientPin }, {},
+                                    accept = { _, _, _ -> error("Introduced pairing sent a bundle") },
+                                    attempt = attempt, introduced = { _, exchange -> exchange(IntroducedEnrollment("Receiver",
+                                        { it == clientPin }, { serverCode.complete(it); true }, { saved.complete(it) })) })
+                            }
+                            assertTrue(attempt.confirmedEnrollment)
+                        }
+                    }
+                    Socket(loop, listener.localPort).use { raw ->
+                        val attempt = PairingCancellation()
+                        attempt.run(raw) {
+                            PairedLanProtocol.introduce(raw, if (androidServes) keyManager else identity.keyManager(),
+                                if (androidServes) leaf else identity.certificate, expected, attempt, {},
+                                IntroducedEnrollment("Initiator", { it == expected }, {
+                                    assertEquals(serverCode.get(5, TimeUnit.SECONDS).code, it.code)
+                                    assertFalse(saved.isDone)
+                                    true
+                                }, { assertEquals(expected, it.fingerprint) }))
+                        }
+                        assertTrue(attempt.confirmedEnrollment)
+                    }
+                    server.get(6, TimeUnit.SECONDS)
+                    assertEquals(clientPin, saved.getNow(null).fingerprint)
+                }
+            }
+            enroll(androidServes = false)
+            enroll(androidServes = true)
         } finally { directory.deleteRecursively() }
     }
 }

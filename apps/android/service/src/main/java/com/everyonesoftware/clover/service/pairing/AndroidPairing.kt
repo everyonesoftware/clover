@@ -805,7 +805,7 @@ internal class AndroidPairing(context: Context) {
         }
     }
 
-    private fun <T> withPairingAdmission(action: () -> T): T {
+    internal fun <T> withPairingAdmission(action: () -> T): T {
         if (Build.VERSION.SDK_INT < 29) throw IOException("Device pairing requires Android 10 (API 29) or newer.")
         if (!admission.tryAcquire()) throw IOException("Another pairing attempt is in progress.")
         try { return action() } finally { admission.release() }

@@ -153,13 +153,20 @@ internal object PairedLanWire {
 }
 
 internal object PairedLanGraph {
-    fun members(statements: Map<String, PairedLanStatement>, local: String, roots: Set<String>): Set<String> {
-        val found = roots.filterTo(linkedSetOf()) { it != local }
-        val pending = ArrayDeque(found)
+    fun members(statements: Map<String, PairedLanStatement>, local: String, roots: Set<String>): Set<String> =
+        firstHops(statements, local, roots).keys
+
+    /** Multi-source BFS. Sorted root pins win ties before descending to the next depth. */
+    fun firstHops(statements: Map<String, PairedLanStatement>, local: String, roots: Set<String>): Map<String, String> {
+        val found = roots.filter { it != local }.sorted().associateWithTo(linkedMapOf()) { it }
+        val pending = ArrayDeque(found.keys)
         while (pending.isNotEmpty()) {
             val from = pending.removeFirst()
             for (to in statements[from]?.neighbors.orEmpty()) {
-                if (to != local && from in statements[to]?.neighbors.orEmpty() && found.add(to)) pending.addLast(to)
+                if (to != local && to !in found && from in statements[to]?.neighbors.orEmpty()) {
+                    found[to] = found.getValue(from)
+                    pending.addLast(to)
+                }
             }
         }
         return found

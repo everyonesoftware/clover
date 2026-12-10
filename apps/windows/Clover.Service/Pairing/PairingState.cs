@@ -69,7 +69,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         }
     }
 
-    internal Guid SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct)
+    internal Guid SavePeerEnrollment(PairingPeer peer, X509Certificate2 identity, CancellationToken ct, Action? beforePublish = null)
     {
         lock (gate)
         {
@@ -91,7 +91,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             var updated = new SavedPeerEnrollments(fingerprint, peers, generations);
             ValidatePeerEnrollments(updated);
             if (legacy is not null) ValidateSeparateTrust(legacy.Peers, peers);
-            WritePeerEnrollments(updated, ct);
+            WritePeerEnrollments(updated, ct, beforePublish);
             return generation;
         }
     }
@@ -324,8 +324,8 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         catch (JsonException error) { throw new IOException("Could not read peer enrollments. Existing state was not changed.", error); }
     }
 
-    private void WritePeerEnrollments(SavedPeerEnrollments saved, CancellationToken ct) =>
-        PairingFiles.Write(peerPath, JsonSerializer.SerializeToUtf8Bytes(saved, PeerJson), replace: true, ct);
+    private void WritePeerEnrollments(SavedPeerEnrollments saved, CancellationToken ct, Action? beforePublish = null) =>
+        PairingFiles.Write(peerPath, JsonSerializer.SerializeToUtf8Bytes(saved, PeerJson), replace: true, ct, beforePublish);
 
     private static void ValidateSeparateTrust(List<TrustRecord> legacy, List<PairingPeer> enrolled)
     {

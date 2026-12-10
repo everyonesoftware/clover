@@ -15,7 +15,7 @@ internal sealed class PairedLanStore(string directory)
     private bool markerVerified;
 
     internal sealed record View(string Local, string[] Roots, IReadOnlyDictionary<string, PairedLanStatement> Statements,
-        IReadOnlySet<string> Members)
+        IReadOnlySet<string> Members, IReadOnlyDictionary<string, string> FirstHops)
     {
         internal byte[] Bundle() => PairedLanCodec.EncodeBundle(Statements.Values);
     }
@@ -96,15 +96,21 @@ internal sealed class PairedLanStore(string directory)
     private static View NewView(string local, string[] roots, IReadOnlyDictionary<string, PairedLanStatement> statements)
     {
         var members = roots.ToHashSet(StringComparer.Ordinal);
+        var firstHops = roots.ToDictionary(pin => pin, StringComparer.Ordinal);
+        // Roots enter the FIFO in pin order. Within each distance, all paths from
+        // a smaller first hop are visited before paths from a larger first hop.
         var pending = new Queue<string>(roots);
         while (pending.TryDequeue(out var pin))
         {
             if (!statements.TryGetValue(pin, out var author)) continue;
             foreach (var peer in author.Neighbors)
                 if (peer != local && statements.TryGetValue(peer, out var neighbor) && neighbor.Neighbors.Contains(pin) && members.Add(peer))
+                {
+                    firstHops.Add(peer, firstHops[pin]);
                     pending.Enqueue(peer);
+                }
         }
-        return new(local, roots, statements, members);
+        return new(local, roots, statements, members, firstHops);
     }
 
     private IReadOnlyDictionary<string, PairedLanStatement> Load(string local)

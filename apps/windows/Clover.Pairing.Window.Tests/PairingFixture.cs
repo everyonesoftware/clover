@@ -4,6 +4,7 @@ using ZXing.Common;
 namespace Clover.Service.Pairing;
 
 internal sealed record PairingChallenge(string PeerName, string Code);
+internal sealed record PairingPeer(string Name, string Fingerprint);
 
 internal sealed record PairedDevice(string Name, string Fingerprint, Guid NetworkId, bool IsCoordinator)
 {
