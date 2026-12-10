@@ -30,13 +30,14 @@ internal static class MeshProbe
                     Console.WriteLine(Convert.ToBase64String(roster.Packet.Span));
                 }
                 break;
-            case ["serve", var pfx, var packetFile]:
+            case [var serve, var pfx, var packetFile] when serve is "serve" or "serve-join":
                 using (var identity = Load(pfx))
                 using (var listener = MeshHarness.Listen())
                 {
                     var roster = ReadRoster(packetFile);
                     string local = LanMeshCodec.Pin(identity);
                     if (roster.Find(local) is null) throw new InvalidDataException("The probe leaf must belong to the roster.");
+                    if (serve == "serve-join" && local != roster.AdminPin) throw new InvalidDataException("Join probe requires the roster admin leaf.");
                     Console.WriteLine($"READY {MeshHarness.Port(listener)} {local}");
                     using var socket = await listener.AcceptTcpClientAsync(ct);
                     await LanMeshProtocol.ServeAsync(socket, identity, pin => roster.Find(pin) is not null,
@@ -45,7 +46,7 @@ internal static class MeshProbe
                             LanMeshProtocol.ValidateAgainst(roster, packet, local, pin, allowStale: true);
                             if (packet.Revision > roster.Revision) roster = packet;
                             return reply(roster);
-                        }, () => { }, ct);
+                        }, () => { }, ct, serve == "serve-join" ? (_, reply, _) => reply(roster) : null);
                     Console.WriteLine($"DONE {roster.Revision}");
                 }
                 break;
@@ -59,8 +60,18 @@ internal static class MeshProbe
                     Console.WriteLine(Convert.ToBase64String(received.Packet.Span));
                 }
                 break;
+            case ["fetch-join", var pfx, var targetPin, var localAddress, var adminAddress, var port]:
+                using (var identity = Load(pfx))
+                using (var socket = new TcpClient(AddressFamily.InterNetwork))
+                {
+                    await socket.ConnectAsync(IPAddress.Loopback, int.Parse(port, CultureInfo.InvariantCulture), ct);
+                    var received = await LanMeshProtocol.FetchJoinAsync(socket, identity, targetPin, IPAddress.Parse(localAddress),
+                        IPAddress.Parse(adminAddress), () => { }, ct);
+                    Console.WriteLine(Convert.ToBase64String(received.Packet.Span));
+                }
+                break;
             default:
-                throw new ArgumentException("Expected --mesh-probe identity <pfx> | sign <pfx> <networkHex> <revision> <members.tsv> | serve <pfx> <packet-file> | fetch <pfx> <packet-file> <targetPin> <port>.");
+                throw new ArgumentException("Expected --mesh-probe identity <pfx> | sign <pfx> <networkHex> <revision> <members.tsv> | serve|serve-join <pfx> <packet-file> | fetch <pfx> <packet-file> <targetPin> <port> | fetch-join <pfx> <targetPin> <signedLocalIPv4> <signedAdminIPv4> <port>.");
         }
     }
     private static string? Password => Environment.GetEnvironmentVariable("CLOVER_MESH_PROBE_PASSWORD");

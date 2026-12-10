@@ -2,7 +2,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Windows.ApplicationModel.DataTransfer;
+
 
 namespace Clover.Service.Pairing;
 
@@ -14,10 +14,9 @@ internal sealed partial class PairingWindow
         private readonly Window owner;
         private readonly Grid devices;
         private readonly ScrollViewer section;
-        private readonly Button open, back, create, join, refresh, admit, copy, check, remove, resetLocal;
+        private readonly Button open, back, create, join, refresh, admit, check, remove, resetLocal;
         private readonly StackPanel enrollment, roster, admin;
-        private readonly ComboBox binding, candidate;
-        private readonly TextBox invitation;
+        private readonly ComboBox binding, candidate, joinPeer;
         private readonly ListView members;
         private readonly TextBlock summary, notice;
         private readonly DispatcherQueueTimer timer;
@@ -27,6 +26,7 @@ internal sealed partial class PairingWindow
         private Task stopped = Task.CompletedTask;
         private Task? waitingForReset;
         private IReadOnlyList<PairingEndpoint> bindings = [];
+        private JoinPeerChoice[] joinChoices = [];
         private MemberChoice[] choices = [];
         private string? localPin;
         private bool active, disposed, working, refreshing, resetting;
@@ -41,6 +41,10 @@ internal sealed partial class PairingWindow
         private sealed record PeerChoice(WindowsLanMesh.Admission Admission)
         {
             public override string ToString() => $"{Admission.Name} — {Admission.Address} — {Admission.Pin[..12]}";
+        }
+        private sealed record JoinPeerChoice(WindowsLanMesh.JoinChoice Peer)
+        {
+            public override string ToString() => $"{Peer.Name} — {Peer.Pin[..12]}";
         }
         private sealed record MemberChoice(string Pin, string Label)
         {
@@ -60,16 +64,16 @@ internal sealed partial class PairingWindow
             back = Get<Button>("BackFromMesh");
             binding = Get<ComboBox>("MeshBinding");
             candidate = Get<ComboBox>("MeshCandidate");
+            joinPeer = Get<ComboBox>("MeshJoinPeer");
             create = Get<Button>("MeshCreate");
             join = Get<Button>("MeshJoin");
             refresh = Get<Button>("MeshRefreshCandidates");
             admit = Get<Button>("MeshAdmit");
-            copy = Get<Button>("MeshCopy");
+
             check = Get<Button>("MeshCheck");
             remove = Get<Button>("MeshRemove");
             resetLocal = Get<Button>("MeshResetLocal");
-            invitation = Get<TextBox>("MeshInvitation");
-            invitation.MaxLength = LanMeshCodec.InvitationLimit;
+
             enrollment = Get<StackPanel>("MeshEnrollment");
             roster = Get<StackPanel>("MeshRoster");
             admin = Get<StackPanel>("MeshAdmin");
@@ -88,7 +92,7 @@ internal sealed partial class PairingWindow
             binding.SelectionChanged += (_, _) => UpdateButtons();
             candidate.SelectionChanged += (_, _) => UpdateButtons();
             members.SelectionChanged += (_, _) => UpdateButtons();
-            invitation.TextChanged += (_, _) => UpdateButtons();
+            joinPeer.SelectionChanged += (_, _) => UpdateButtons();
             create.Click += (_, _) =>
             {
                 if (binding.SelectedItem is BindingChoice item)
@@ -97,15 +101,15 @@ internal sealed partial class PairingWindow
             };
             join.Click += (_, _) =>
             {
-                string text = invitation.Text;
-                _ = RunAsync("Checking the invitation with its administrator…", "Joined the network.", (s, ct) =>
-                    Task.Run(() => mesh.JoinAsync(text, ct), ct), () => invitation.Text = "", joining: true);
+                if (joinPeer.SelectedItem is JoinPeerChoice item)
+                    _ = RunAsync("Verifying admission with the selected administrator…", "Joined the network.", (s, ct) =>
+                        Task.Run(() => s.Surface.JoinAsync(item.Peer, ct), ct), joining: true);
             };
             refresh.Click += (_, _) => _ = LoadCandidatesAsync();
             admit.Click += (_, _) =>
             {
                 if (candidate.SelectedItem is PeerChoice item)
-                    _ = RunAsync("Admitting selected device…", "Device admitted. Select it in Members to copy its invitation.",
+                    _ = RunAsync("Admitting selected device…", "Device admitted. On that device, select this administrator in LAN mesh and choose Join network.",
                         (s, ct) => Task.Run(() => mesh.Admit(item.Admission, ct), ct), () => candidate.ItemsSource = null);
             };
             check.Click += (_, _) =>
@@ -114,7 +118,7 @@ internal sealed partial class PairingWindow
                     _ = RunAsync("Checking direct LAN connection…", "Direct LAN check verified from this device.",
                         (s, ct) => Task.Run(() => s.Surface.CheckAsync(item.Pin, ct), ct));
             };
-            copy.Click += (_, _) => _ = CopyAsync();
+
             remove.Click += (_, _) => _ = ConfirmMutationAsync(local: false);
             resetLocal.Click += (_, _) => _ = ConfirmMutationAsync(local: true);
             UpdateButtons();
@@ -156,7 +160,7 @@ internal sealed partial class PairingWindow
                 ClearRoster();
                 if (section.Visibility == Visibility.Visible)
                 {
-                    summary.Text = "LAN mesh paused while Devices is not active.";
+                    summary.Text = "Direct checks from this window are paused. The administrator’s listener belongs to Clover, not this window.";
                     notice.Text = "";
                 }
             }
@@ -214,7 +218,7 @@ internal sealed partial class PairingWindow
             if (disposed || section.Visibility != Visibility.Visible) return false;
             if (working) return true;
             timer.Stop();
-            invitation.Text = "";
+            joinPeer.SelectedIndex = -1;
             candidate.ItemsSource = null;
             resumeDevices();
             section.Visibility = Visibility.Collapsed;
@@ -230,13 +234,14 @@ internal sealed partial class PairingWindow
             refreshing = true;
             try
             {
-                var (snapshot, available) = await Task.Run(() =>
+                var (snapshot, available, eligible) = await Task.Run(() =>
                 {
                     var value = s.Surface.Read();
-                    return (value, value.Roster is null ? mesh.Bindings() : Array.Empty<PairingEndpoint>());
+                    return (value, value.Roster is null ? mesh.Bindings() : Array.Empty<PairingEndpoint>(),
+                        value.Roster is null ? mesh.JoinChoices(s.Lifetime.Token) : Array.Empty<WindowsLanMesh.JoinChoice>());
                 }, s.Lifetime.Token);
                 if (!Current(s) || working) return;
-                Render(snapshot, available);
+                Render(snapshot, available, eligible);
             }
             catch (Exception error) when (WindowsLanMesh.Expected(error))
             {
@@ -250,15 +255,25 @@ internal sealed partial class PairingWindow
             finally { if (ReferenceEquals(session, s)) { refreshing = false; UpdateButtons(); } }
         }
 
-        private void Render(WindowsLanMesh.Status snapshot, IReadOnlyList<PairingEndpoint> available)
+        private void Render(WindowsLanMesh.Status snapshot, IReadOnlyList<PairingEndpoint> available, IReadOnlyList<WindowsLanMesh.JoinChoice> eligible)
         {
             if (snapshot.Roster is not { } network)
             {
                 roster.Visibility = Visibility.Collapsed;
                 ClearRoster();
                 enrollment.Visibility = Visibility.Visible;
-                summary.Text = available.Count == 0 ? "No network joined. No eligible local LAN address is available for Create." :
-                    "No network joined. Select an address to create a network, or paste an invitation to join.";
+                summary.Text = "No network joined. " + (eligible.Count == 0
+                    ? "Joining needs a directly paired administrator with a saved, verified LAN route. "
+                    : "Select the paired administrator that admitted this device. ") + (available.Count == 0
+                    ? "No eligible local LAN address is available for Create." : "Or select a local LAN address to create a network.");
+                var peers = eligible.Select(p => new JoinPeerChoice(p)).ToArray();
+                if (!joinChoices.SequenceEqual(peers))
+                {
+                    var selectedPeer = joinPeer.SelectedItem as JoinPeerChoice;
+                    joinChoices = peers;
+                    joinPeer.ItemsSource = peers;
+                    joinPeer.SelectedItem = peers.FirstOrDefault(p => p == selectedPeer);
+                }
                 if (!bindings.SequenceEqual(available))
                 {
                     var selected = (binding.SelectedItem as BindingChoice)?.Endpoint;
@@ -270,6 +285,7 @@ internal sealed partial class PairingWindow
                 return;
             }
             enrollment.Visibility = Visibility.Collapsed;
+            joinPeer.SelectedIndex = -1;
             roster.Visibility = Visibility.Visible;
             localPin = snapshot.LocalPin;
             bool isAdmin = localPin == network.AdminPin;
@@ -277,8 +293,12 @@ internal sealed partial class PairingWindow
             resetLocal.Content = isAdmin ? "Reset local mesh" : "Leave network";
             admin.Visibility = isAdmin ? Visibility.Visible : Visibility.Collapsed;
             string role = isAdmin ? "Administrator" : "Member";
-            summary.Text = $"{role} · Roster revision {network.Revision} · " + (snapshot.Listening
-                ? "Listening for direct LAN checks." : "Not listening on a scoped LAN address.");
+            summary.Text = $"{role} · Roster revision {network.Revision} · " + (isAdmin
+                ? snapshot.Listening ? "Clover is listening for admitted joins and direct LAN checks, even when this window closes."
+                    : !snapshot.AdminBindingAvailable ? "The network’s selected LAN address is unavailable or cannot be isolated."
+                    : "Clover is not listening on the selected LAN address. Check whether the LAN port is available."
+                : snapshot.Listening ? "Listening for direct LAN checks while Devices is active." : "Not listening on a scoped LAN address.") +
+                (snapshot.HasPriorAdmissions ? " If a device was admitted by an older Clover version and has not joined, remove it from this roster and admit it again." : "");
             var itemsNow = network.Members.Select(m => new MemberChoice(m.Pin, $"{m.Name} — {m.Address} — {m.Pin[..12]} · " +
                 (m.Pin == localPin ? "This device" : snapshot.Verified.Contains(m.Pin) ? "Direct LAN check verified" : "No verified direct route")))
                 .ToArray();
@@ -300,9 +320,9 @@ internal sealed partial class PairingWindow
             bool usable = !working && !resetting && session is not null && section.Visibility == Visibility.Visible;
             bool remote = members.SelectedItem is MemberChoice choice && choice.Pin != localPin;
             create.IsEnabled = usable && binding.SelectedItem is BindingChoice;
-            join.IsEnabled = usable && invitation.Text.Length != 0;
+            join.IsEnabled = usable && enrollment.Visibility == Visibility.Visible && joinPeer.SelectedItem is JoinPeerChoice;
             check.IsEnabled = usable && remote;
-            copy.IsEnabled = usable && remote && admin.Visibility == Visibility.Visible;
+
             remove.IsEnabled = usable && remote && meshEpoch is not null && admin.Visibility == Visibility.Visible;
             resetLocal.IsEnabled = usable && meshEpoch is not null;
             refresh.IsEnabled = usable;
@@ -396,8 +416,7 @@ internal sealed partial class PairingWindow
             {
                 if (Current(s)) notice.Text = joining
                     ? error is WindowsLanMesh.JoinFailure failure ? failure.Message : "Could not save the LAN mesh on this device. Reopen LAN mesh and try again."
-                    : error is IOException or InvalidDataException or PairingEndpointException ? error.Message :
-                        "The LAN mesh operation could not be completed. Check the peer and LAN path, then try again.";
+                    : "The LAN mesh operation could not be completed. Check the peer and LAN path, then try again.";
             }
             finally
             {
@@ -421,21 +440,6 @@ internal sealed partial class PairingWindow
                     "Select a paired device, then choose Admit selected device.";
             });
         }
-        private Task CopyAsync()
-        {
-            if (members.SelectedItem is not MemberChoice item || item.Pin == localPin) return Task.CompletedTask;
-            string? text = null;
-            return RunAsync("Preparing invitation…", null, async (s, ct) =>
-                text = await Task.Run(() => mesh.Export(item.Pin), ct), () =>
-            {
-                var data = new DataPackage();
-                data.SetText(text!);
-                bool copied = Clipboard.SetContentWithOptions(data, new ClipboardContentOptions
-                { IsAllowedInHistory = false, IsRoamable = false });
-                notice.Text = copied ? "Invitation copied. Share it privately with the selected member." : "Windows could not copy the invitation.";
-            });
-        }
-
         public void Dispose()
         {
             if (disposed) return;
@@ -444,7 +448,6 @@ internal sealed partial class PairingWindow
             owner.Activated -= Activated;
             owner.AppWindow.Changed -= WindowChanged;
             devices.UnregisterPropertyChangedCallback(UIElement.VisibilityProperty, visibilityToken);
-            invitation.Text = "";
             UpdateForeground();
         }
     }

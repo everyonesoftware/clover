@@ -10,6 +10,12 @@ These checks require two Windows PCs and a physical Android phone, with Tailscal
 - [ ] Take the second PC offline before the first PC attempts to reach the phone. Verify a new mutually authenticated direct LAN connection in both directions and confirm no forwarding through the second PC.
 - [ ] Restart and verify saved membership. Reject older revisions and invalid signatures; never treat an endpoint hint as identity proof.
 
+### Paired join and admin listener regression
+
+- [ ] On TOWER and the phone, select the already paired and admitted FRAMEWORK and choose **Join network** without copying or pasting anything. Keep the joining screen open, but close FRAMEWORK's Devices window so that only Clover in the tray remains running. Verify the joined roster on each. Repeat after a normal Clover restart on FRAMEWORK without opening its Devices window. For previously admitted but not joined devices, remove and re-admit on the upgraded admin without forgetting the direct pairing.
+- [ ] Quit Clover on FRAMEWORK and confirm a new join cannot complete. Reopen Clover and retry without changing firewall settings or clearing pairings. A removed member with an ordinary pairing must still be denied.
+- [ ] Once TOWER and the phone are joined and have the same roster, take FRAMEWORK offline and run the two directional direct checks. Do not treat closing Devices as taking FRAMEWORK offline in a build with the tray listener.
+
 ## Historical storage acceptance (retired)
 
 These were the original success criteria for the retired storage work, and are not active build or release gates.

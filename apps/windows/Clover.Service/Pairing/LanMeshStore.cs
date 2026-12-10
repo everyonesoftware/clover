@@ -15,8 +15,9 @@ internal sealed class LanMeshStore(string directory)
     internal long Epoch => Volatile.Read(ref epoch);
     private const int Limit = 16 * 1024;
     internal sealed record AdminBinding(string AdapterId, int PrefixLength);
-    private sealed record Saved(string LocalPin, AdminBinding? Binding, byte[] Packet);
-    internal sealed record Snapshot(LanMeshRoster Roster, AdminBinding? Binding);
+    // Local-only metadata: signatures and ordinary roster frames never contain pairing generations.
+    private sealed record Saved(string LocalPin, AdminBinding? Binding, byte[] Packet, Dictionary<string, Guid>? Admissions = null);
+    internal sealed record Snapshot(LanMeshRoster Roster, AdminBinding? Binding, IReadOnlyDictionary<string, Guid> Admissions);
 
     internal bool HasRecord()
     {
@@ -47,7 +48,7 @@ internal sealed class LanMeshStore(string directory)
         }
     }
 
-    internal LanMeshRoster Admit(X509Certificate2 identity, LanMeshMember candidate, Action<Snapshot> recheck, CancellationToken ct,
+    internal LanMeshRoster Admit(X509Certificate2 identity, LanMeshMember candidate, Guid generation, Action<Snapshot> recheck, CancellationToken ct,
         long expectedEpoch)
     {
         lock (gate)
@@ -62,7 +63,8 @@ internal sealed class LanMeshStore(string directory)
             ct.ThrowIfCancellationRequested();
             recheck(active);
             var signed = LanMeshCodec.Sign(identity, roster.Network, roster.Revision + 1, roster.Members.Append(candidate));
-            Write(local, signed, active.Binding, true, () => recheck(active), ct);
+            var admissions = new Dictionary<string, Guid>(active.Admissions) { [candidate.Pin] = generation };
+            Write(local, signed, active.Binding, true, () => recheck(active), ct, admissions);
             return signed;
         }
     }
@@ -81,7 +83,7 @@ internal sealed class LanMeshStore(string directory)
             if (roster.Revision == uint.MaxValue) throw new IOException("The LAN mesh cannot publish another roster revision.");
             ct.ThrowIfCancellationRequested();
             var signed = LanMeshCodec.Sign(identity, roster.Network, roster.Revision + 1, roster.Members.Where(m => m.Pin != memberPin));
-            Write(local, signed, active.Binding, true, static () => { }, ct);
+            Write(local, signed, active.Binding, true, static () => { }, ct, active.Admissions);
         }
     }
 
@@ -123,6 +125,22 @@ internal sealed class LanMeshStore(string directory)
         }
     }
 
+    internal ValueTask ReplyJoin(X509Certificate2 identity, string peer, Guid? generation, Func<LanMeshRoster, ValueTask> write,
+        Action<Snapshot> recheck, long epoch)
+    {
+        lock (gate)
+        {
+            RequireEpoch(epoch);
+            var local = LanMeshCodec.Pin(identity);
+            var active = ReadCore(local) ?? throw NoMesh();
+            if (active.Binding is null || local != active.Roster.AdminPin || generation is null ||
+                !active.Admissions.TryGetValue(peer, out var admitted) || generation != admitted) throw Mismatch();
+            LanMeshProtocol.RequireMembers(active.Roster, local, peer);
+            recheck(active);
+            return write(active.Roster);
+        }
+    }
+
     private LanMeshRoster AcceptCore(X509Certificate2 identity, string peer, LanMeshRoster incoming, bool allowStale,
         Action recheck, CancellationToken ct)
     {
@@ -134,7 +152,7 @@ internal sealed class LanMeshStore(string directory)
         ct.ThrowIfCancellationRequested();
         recheck();
         if (incoming.Revision <= roster.Revision) return roster;
-        Write(local, incoming, active.Binding, true, recheck, ct);
+        Write(local, incoming, active.Binding, true, recheck, ct, active.Admissions);
         return incoming;
     }
 
@@ -146,17 +164,22 @@ internal sealed class LanMeshStore(string directory)
             if (saved?.Packet is null || saved.LocalPin != local) throw Mismatch();
             var roster = LanMeshCodec.Decode(saved.Packet);
             Validate(local, roster, saved.Binding);
-            return new(roster, saved.Binding);
+            var admissions = saved.Admissions ?? [];
+            if (saved.Binding is null && admissions.Count != 0 || admissions.Any(p => p.Value == Guid.Empty || p.Key == local || roster.Find(p.Key) is null))
+                throw Mismatch();
+            return new(roster, saved.Binding, admissions);
         }
         catch (FileNotFoundException) { return null; }
         catch (DirectoryNotFoundException) { return null; }
         catch (JsonException error) { throw new IOException("The local LAN mesh record is invalid.", error); }
     }
 
-    private void Write(string local, LanMeshRoster roster, AdminBinding? binding, bool replace, Action recheck, CancellationToken ct)
+    private void Write(string local, LanMeshRoster roster, AdminBinding? binding, bool replace, Action recheck, CancellationToken ct,
+        IReadOnlyDictionary<string, Guid>? admissions = null)
     {
         Validate(local, roster, binding);
-        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(local, binding, roster.Packet.ToArray()));
+        var bytes = JsonSerializer.SerializeToUtf8Bytes(new Saved(local, binding, roster.Packet.ToArray(),
+            admissions?.Where(p => roster.Find(p.Key) is not null).ToDictionary()));
         if (bytes.Length > Limit) throw new IOException("The LAN mesh record exceeds its size limit.");
         PairingFiles.Write(path, bytes, replace, ct, recheck);
     }

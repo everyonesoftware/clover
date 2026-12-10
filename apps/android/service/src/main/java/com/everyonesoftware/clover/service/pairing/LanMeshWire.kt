@@ -15,7 +15,7 @@ import java.security.cert.X509Certificate
 import java.security.interfaces.RSAPublicKey
 import java.security.spec.MGF1ParameterSpec
 import java.security.spec.PSSParameterSpec
-import java.util.Base64
+
 import java.util.Collections
 
 internal data class LanMeshMember(val name: String, val address: InetAddress)
@@ -30,18 +30,10 @@ internal object LanMeshWire {
     const val PORT = 48558
     const val ALPN = "clover-lan-mesh/1"
     const val LIMIT = 8192
-    private const val PREFIX = "clover-mesh-v1:"
-    const val MAX_INVITATION = PREFIX.length + ((LIMIT + 2) / 3) * 4
+
     private const val MAGIC = 0x434c4d31
     private val pss = PSSParameterSpec("SHA-256", "MGF1", MGF1ParameterSpec.SHA256, 32, 1)
 
-    fun invitation(text: String): LanMeshRoster {
-        if (!text.startsWith(PREFIX) || text.length !in (PREFIX.length + 4)..MAX_INVITATION) throw invalid()
-        val encoded = text.substring(PREFIX.length)
-        val packet = try { Base64.getDecoder().decode(encoded) } catch (_: IllegalArgumentException) { throw invalid() }
-        if (Base64.getEncoder().encodeToString(packet) != encoded) throw invalid()
-        return decode(packet)
-    }
 
     fun decode(packet: ByteArray): LanMeshRoster {
         if (packet.size !in 1..LIMIT) throw invalid()
@@ -126,5 +118,5 @@ internal object LanMeshWire {
             !(first == 100 && second in 64..127)
     }
 
-    private fun invalid() = IOException("Invalid network invitation or mesh roster.")
+    private fun invalid() = IOException("Invalid LAN mesh roster.")
 }

@@ -23,7 +23,7 @@ internal class PeerTrust(
     constructor(context: Context) : this(AtomicPeerTrust(File(context.noBackupFilesDir, "clover-peer-trust-v1")))
     private constructor(file: AtomicPeerTrust) : this(file::open, file::publish)
 
-    private fun enrollments(identity: () -> ByteArray): List<PairingEnrollment> = synchronized(lock) {
+    fun enrollments(identity: () -> ByteArray): List<PairingEnrollment> = synchronized(lock) {
         open()?.use { PeerTrustRecord.read(it, identity()) }.orEmpty()
     }
 
@@ -39,7 +39,7 @@ internal class PeerTrust(
         action()
     }
 
-    /** Mesh bootstrap authorizes a current role-free leaf, including older role-free records without routes. */
+    /** Durable mesh reads still recognize older role-free records without route generations. */
     fun <T> withMeshAdmin(adminPin: String, localPin: ByteArray, action: (PairingEnrollment) -> T): T = synchronized(lock) {
         val admin = enrollments { localPin }.singleOrNull { it.peer.isRoleFree && it.peer.fingerprint == adminPin }
             ?: throw MeshAdminPairingMissing()

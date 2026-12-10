@@ -93,21 +93,19 @@ class LanMeshTest {
         val v2 = LanMeshWire.decode(MeshFixture.packet(2))
         val v3 = LanMeshWire.decode(MeshFixture.packet(3))
         val store = LanMeshStore(file, trust)
-        assertThrows(MeshAdminPairingMissing::class.java) { store.prepareJoin(v1, local) }
-        trust.save(local, admin, null)
-        assertThrows(MeshNotAdmitted::class.java) {
-            store.prepareJoin(LanMeshWire.decode(MeshFixture.packet(includeMember = false)), local)
-        }
-        val stale = store.prepareJoin(v1, local)
+        val first = trust.save(local, admin, null)
+        val stale = store.prepareJoin(first, local)
         trust.remove({ local }, admin.fingerprint)
-        trust.save(local, admin, null)
+        assertThrows(MeshAdminPairingMissing::class.java) { store.prepareJoin(first, local) }
+        val selected = trust.save(local, admin, null)
+        assertThrows(MeshAdminPairingMissing::class.java) { store.prepareJoin(first, local) }
         assertThrows(IOException::class.java) { store.join(v1, v2, local, stale) { it() } }
-        val admitted = store.prepareJoin(v1, local)
+        val admitted = store.prepareJoin(selected, local)
         assertThrows(IOException::class.java) { store.join(v1, v2, local, admitted) { throw IOException("Scope retired") } }
         assertFalse(file.exists())
         assertTrue(directory.root.listFiles()!!.isEmpty())
         store.join(v1, v2, local, admitted) { it() }
-        assertThrows(IOException::class.java) { store.prepareJoin(v1, local) }
+        assertThrows(IOException::class.java) { store.prepareJoin(selected, local) }
         val reopened = LanMeshStore(file, trust)
         assertTrue(reopened.read { local }!!.samePacket(v2))
         assertThrows(IOException::class.java) { reopened.read { MeshFixture.adminPin.unhex() } }
@@ -130,10 +128,10 @@ class LanMeshTest {
     }
 
     private fun assertJoinRejectsChangedAddress(packet: ByteArray) {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
         val confirmed = LanMeshWire.decode(packet)
-        val expected = store.prepareJoin(invitation, local)
+        val expected = store.prepareJoin(selected, local)
         assertThrows(MeshConfirmationRejected::class.java) {
             store.join(invitation, confirmed, local, expected) { it() }
         }
@@ -141,15 +139,22 @@ class LanMeshTest {
         assertNull(store.read { local })
     }
 
-    private fun enrolledStore(): Triple<LanMeshStore, java.io.File, ByteArray> {
+    private fun LanMeshStore.join(path: LanMeshRoster, confirmed: LanMeshRoster, local: ByteArray,
+        expected: MeshJoinPreparation, publish: (() -> Unit) -> Unit): LanMeshRoster =
+        join(confirmed, local, expected, path.members.getValue(local.hex()).address,
+            path.members.getValue(expected.enrollment.peer.fingerprint).address, publish = publish)
+
+    private data class Enrolled(val store: LanMeshStore, val file: java.io.File, val local: ByteArray, val selected: PairingEnrollment)
+
+    private fun enrolledStore(): Enrolled {
         var trustBytes: ByteArray? = null
         val trust = PeerTrust({ trustBytes?.inputStream() }) { encode ->
             trustBytes = ByteArrayOutputStream().also(encode).toByteArray()
         }
         val file = directory.root.resolve("mesh")
         val local = MeshFixture.memberPin.unhex()
-        trust.save(local, PairingPeer("Admin", MeshFixture.adminPin, emptyNetwork), null)
-        return Triple(LanMeshStore(file, trust), file, local)
+        val selected = trust.save(local, PairingPeer("Admin", MeshFixture.adminPin, emptyNetwork), null)
+        return Enrolled(LanMeshStore(file, trust), file, local, selected)
     }
 
     @Test fun joinPathLossBeforeRenameLeavesNoRoster() {
@@ -165,9 +170,9 @@ class LanMeshTest {
     }
 
     @Test fun joinCancellationAtFinalPublicationGateLeavesNoRoster() {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
-        val expected = store.prepareJoin(invitation, local)
+        val expected = store.prepareJoin(selected, local)
         val cancellation = PairingCancellation()
         assertThrows(MeshUnavailable::class.java) {
             store.join(invitation, invitation, local, expected) { write ->
@@ -178,9 +183,9 @@ class LanMeshTest {
     }
 
     @Test fun joinPublicationWinnerKeepsMembershipWithoutEvidenceAfterCancellation() {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
-        val expected = store.prepareJoin(invitation, local)
+        val expected = store.prepareJoin(selected, local)
         val cancellation = PairingCancellation()
         val joined = settleMeshJoin(local.hex(), cancellation) { committed ->
             committed(store.join(invitation, invitation, local, expected) { write ->
@@ -192,10 +197,10 @@ class LanMeshTest {
     }
 
     private fun joinWithPathLoss(afterRename: Boolean): MeshJoinPublication {
-        val (store, _, local) = enrolledStore()
+        val (store, _, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
         val confirmed = LanMeshWire.decode(MeshFixture.packet(2))
-        val expected = store.prepareJoin(invitation, local)
+        val expected = store.prepareJoin(selected, local)
         val cancellation = PairingCancellation()
         var scope: String? = "wifi"
         return Socket().use { raw ->
@@ -213,10 +218,10 @@ class LanMeshTest {
     }
 
     @Test fun joinDeadlineAfterRenameKeepsMembershipWithoutVerifiedEvidence() {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
         val confirmed = LanMeshWire.decode(MeshFixture.packet(2))
-        val expected = store.prepareJoin(invitation, local)
+        val expected = store.prepareJoin(selected, local)
         val published = CountDownLatch(1)
         val timedOut = CountDownLatch(1)
         val raw = object : Socket() {
@@ -314,22 +319,20 @@ class LanMeshTest {
         }
     }
 
-    @Test fun signedCanonicalInvitationPreservesTheExactBytes() {
+    @Test fun signedCanonicalRosterPreservesTheExactBytes() {
         val packet = MeshFixture.packet(7, "Téléphone 📱")
-        val roster = LanMeshWire.invitation("clover-mesh-v1:" + Base64.getEncoder().encodeToString(packet))
+        val roster = LanMeshWire.decode(packet)
         assertEquals(7L, roster.revision)
         assertEquals(MeshFixture.adminPin, roster.adminPin)
         assertEquals("Téléphone 📱", roster.members.getValue(MeshFixture.memberPin).name)
         assertArrayEquals(packet, roster.bytes())
     }
 
-    @Test fun invalidSignatureAndNoncanonicalTextFailClosed() {
+    @Test fun invalidSignatureAndNoncanonicalNameFailClosed() {
         val packet = MeshFixture.packet()
         packet[packet.lastIndex] = (packet.last().toInt() xor 1).toByte()
         assertThrows(IOException::class.java) { LanMeshWire.decode(packet) }
-        assertThrows(IOException::class.java) {
-            LanMeshWire.invitation("clover-mesh-v1:" + Base64.getEncoder().encodeToString(MeshFixture.packet()) + "\n")
-        }
+
         assertThrows(IOException::class.java) { LanMeshWire.decode(MeshFixture.packet(memberName = "Phone\u200b")) }
     }
 
@@ -347,11 +350,11 @@ class LanMeshTest {
     }
 
     @Test fun signedThirdMemberRemovalPropagatesWithoutAllowingAnOldPacketToRestoreIt() {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val third = "42".repeat(32)
         val before = LanMeshWire.decode(MeshFixture.packet(3, extra = mapOf(third to ("Third" to "192.168.1.4"))))
         val after = LanMeshWire.decode(MeshFixture.packet(4))
-        store.join(before, before, local, store.prepareJoin(before, local)) { it() }
+        store.join(before, before, local, store.prepareJoin(selected, local)) { it() }
         store.exchange(after, local, before.adminPin, { it() }) { assertTrue(it.samePacket(after)) }
         store.exchange(before, local, before.adminPin, { fail("An old roster must not write") }) {
             assertTrue(it.samePacket(after))
@@ -364,10 +367,10 @@ class LanMeshTest {
     }
 
     @Test fun resetRejectsLateJoinAndRosterPacketsButAllowsANewExplicitJoin() {
-        val (store, file, local) = enrolledStore()
+        val (store, file, local, selected) = enrolledStore()
         val invitation = LanMeshWire.decode(MeshFixture.packet())
-        val delayed = store.prepareJoin(invitation, local)
-        store.join(invitation, invitation, local, store.prepareJoin(invitation, local)) { it() }
+        val delayed = store.prepareJoin(selected, local)
+        store.join(invitation, invitation, local, store.prepareJoin(selected, local)) { it() }
         store.clear()
         assertFalse(file.exists())
         assertThrows(IOException::class.java) {
@@ -377,7 +380,7 @@ class LanMeshTest {
             store.exchange(invitation, local, invitation.adminPin, { fail("Mesh traffic must never rejoin") }) { fail("The cleared network must never reply") }
         }
         assertNull(store.read { local })
-        store.join(invitation, invitation, local, store.prepareJoin(invitation, local)) { it() }
+        store.join(invitation, invitation, local, store.prepareJoin(selected, local)) { it() }
         assertArrayEquals(invitation.bytes(), file.readBytes())
     }
 

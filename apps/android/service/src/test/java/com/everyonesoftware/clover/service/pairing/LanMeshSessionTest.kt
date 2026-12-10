@@ -86,7 +86,8 @@ class LanMeshSessionTest {
         override fun localPin() = MeshFixture.memberPin
         override fun read() = roster
         override fun leave() { beforeDelete(); roster = null }
-        override fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
+        override fun joinChoices(): List<PairingEnrollment> = emptyList()
+        override fun join(selected: PairingEnrollment, cancellation: PairingCancellation, recheck: () -> Unit,
             publish: (() -> Unit) -> Unit): MeshJoinPublication = error("Unexpected join")
         override fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
             publish: (() -> Unit) -> Unit): LanMeshRoster = error("Unexpected check")

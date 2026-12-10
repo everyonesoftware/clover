@@ -12,15 +12,16 @@ internal enum class MeshOutgoing { UNKNOWN, CHECKING, VERIFIED, UNAVAILABLE }
 internal data class MeshRow(val pin: String, val name: String, val local: Boolean, val admin: Boolean,
     val outgoing: MeshOutgoing, val inbound: Boolean)
 internal data class MeshView(val loading: Boolean = true, val unavailable: Boolean = false, val revision: Long? = null,
-    val listening: Boolean = false, val rows: List<MeshRow> = emptyList())
-internal enum class MeshJoinResult { JOINED, INVALID, NOT_ADMITTED, ADMIN_PAIRING_MISSING, UNAVAILABLE, AUTHENTICATION, CONFIRMATION, STATE_ERROR }
+    val listening: Boolean = false, val rows: List<MeshRow> = emptyList(), val joinChoices: List<PairingEnrollment> = emptyList())
+internal enum class MeshJoinResult { JOINED, ROUTE_NEEDED, NOT_ADMITTED, ADMIN_PAIRING_MISSING, UNAVAILABLE, AUTHENTICATION, CONFIRMATION, STATE_ERROR }
 
 internal interface LanMeshBackend {
     fun watch(changed: () -> Unit): AutoCloseable
     fun localPin(): String
     fun read(): LanMeshRoster?
     fun leave()
-    fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
+    fun joinChoices(): List<PairingEnrollment>
+    fun join(selected: PairingEnrollment, cancellation: PairingCancellation, recheck: () -> Unit,
         publish: (() -> Unit) -> Unit): MeshJoinPublication
     fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
         publish: (() -> Unit) -> Unit): LanMeshRoster
@@ -82,6 +83,7 @@ internal class LanMeshSession(private val mesh: LanMeshBackend, private val chan
     private var listenerAt: InetAddress? = null
     private var localPin: String? = null
     private var roster: LanMeshRoster? = null
+    private var joinChoices = emptyList<PairingEnrollment>()
     private var active: PairingCancellation? = null
     private var userJob = false
     private var repairing = false
@@ -111,10 +113,10 @@ internal class LanMeshSession(private val mesh: LanMeshBackend, private val chan
         try { worker.execute(work) } catch (_: RejectedExecutionException) { /* Closed by the UI. */ }
     }
 
-    fun join(text: String, complete: (MeshJoinResult) -> Unit): Boolean = enqueueUser { epoch ->
+    fun join(selected: PairingEnrollment, complete: (MeshJoinResult) -> Unit): Boolean = enqueueUser { epoch ->
         val result = try {
             val joined = attempt(epoch) { cancel ->
-                mesh.join(text, cancel, { check(epoch) }, { write -> publish(epoch, write) })
+                mesh.join(selected, cancel, { check(epoch) }, { write -> publish(epoch, write) })
             }
             synchronized(gate) {
                 if (current(epoch)) {
@@ -127,7 +129,7 @@ internal class LanMeshSession(private val mesh: LanMeshBackend, private val chan
                 }
             }
             MeshJoinResult.JOINED
-        } catch (_: MeshInvalidInvitation) { MeshJoinResult.INVALID }
+        } catch (_: MeshRouteNeeded) { MeshJoinResult.ROUTE_NEEDED }
         catch (_: MeshNotAdmitted) { MeshJoinResult.NOT_ADMITTED }
         catch (_: MeshAdminPairingMissing) { MeshJoinResult.ADMIN_PAIRING_MISSING }
         catch (_: MeshUnavailable) { MeshJoinResult.UNAVAILABLE }
@@ -225,12 +227,14 @@ internal class LanMeshSession(private val mesh: LanMeshBackend, private val chan
         val current = try { mesh.read()?.let { it to mesh.localPin() } }
         catch (_: Exception) {
             synchronized(gate) {
-                if (current(epoch)) { roster = null; clearEvidence(); detachListener(); update(unavailable = true) }
+                if (current(epoch)) { roster = null; joinChoices = emptyList(); clearEvidence(); detachListener(); update(unavailable = true) }
             }
             return
         }
+        val choices = if (current == null) runCatching { mesh.joinChoices() }.getOrDefault(emptyList()) else emptyList()
         val address = synchronized(gate) {
             if (!current(epoch)) return
+            joinChoices = choices
             if (current != null) adopt(current.first, current.second)
             else { roster = null; localPin = null; clearEvidence() }
             val target = localPin?.let { roster?.members?.get(it)?.address }
@@ -307,7 +311,7 @@ internal class LanMeshSession(private val mesh: LanMeshBackend, private val chan
             listening = listener != null, rows = current?.members?.map { (pin, member) ->
                 MeshRow(pin, member.name, pin == localPin, pin == current.adminPin,
                     outgoing[pin] ?: MeshOutgoing.UNKNOWN, pin in inbound)
-            }.orEmpty())
+            }.orEmpty(), joinChoices = if (current == null && !unavailable) joinChoices else emptyList())
         if (next != view) { view = next; changed() }
     }
 

@@ -31,14 +31,9 @@ internal static class Program
             using var stopEvent = new EventWaitHandle(false, EventResetMode.ManualReset, ServiceLifetime.StopEventName(executable));
             string pairingDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Everyonesoftware", "Clover", "pairing");
-            // Peer sessions are owned by the Devices window. No background data listener is needed.
-            var controller = new TrayController((ready, token) =>
-            {
-                token.ThrowIfCancellationRequested();
-                ready();
-                return Task.Delay(Timeout.Infinite, token);
-            });
-            using var tray = new NativeTrayWindow(controller, new PairingManager(pairingDirectory));
+            var pairing = new PairingManager(pairingDirectory);
+            var controller = new TrayController(pairing.LanMesh.RunServiceAsync);
+            using var tray = new NativeTrayWindow(controller, pairing);
             var stopRegistration = ThreadPool.RegisterWaitForSingleObject(stopEvent, (_, _) => tray.RequestQuit(), null, Timeout.Infinite, true);
             try
             {

@@ -49,7 +49,7 @@ import com.everyonesoftware.clover.service.pairing.AndroidPairing
 import com.everyonesoftware.clover.service.pairing.AndroidLanMesh
 import com.everyonesoftware.clover.service.pairing.LanMeshSession
 import com.everyonesoftware.clover.service.pairing.LanMeshSessions
-import com.everyonesoftware.clover.service.pairing.LanMeshWire
+import com.everyonesoftware.clover.service.pairing.PairingEnrollment
 import com.everyonesoftware.clover.service.pairing.MeshJoinResult
 import com.everyonesoftware.clover.service.pairing.MeshOutgoing
 import com.everyonesoftware.clover.service.pairing.MeshView
@@ -117,7 +117,7 @@ class PairingActivity : ComponentActivity() {
     private var meshSession: LanMeshSession? = null
     private var meshPanel: LinearLayout? = null
     private var meshRendered: Pair<MeshView, Boolean>? = null
-    private var meshDraft: EditText? = null
+    private var refreshMeshJoin: (() -> Unit)? = null
     private var meshLeaveDialog: AlertDialog? = null
     private var observedMeshLeave: CompletableFuture<Boolean>? = null
     private var networkWatch: AutoCloseable? = null
@@ -439,6 +439,7 @@ class PairingActivity : ComponentActivity() {
 
     private fun renderMesh() {
         if (Build.VERSION.SDK_INT < 29) return
+        if (page == Page.MESH_JOIN) refreshMeshJoin?.invoke()
         val panel = meshPanel?.takeIf { page == Page.DEVICES } ?: return
         val leaving = LanMeshSessions.leaving != null
         val view = meshSession?.takeIf { it.isOpen }?.view ?: MeshView()
@@ -534,35 +535,63 @@ class PairingActivity : ComponentActivity() {
         if (!resumed || Build.VERSION.SDK_INT < 29) return
         val session = meshSession?.takeIf { it.isOpen && LanMeshSessions.leaving == null } ?: return
         layout(Page.MESH_JOIN, R.string.mesh_join)
-        window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val owner = content
         text(getString(R.string.mesh_join_help), 15f)
-        val draft = EditText(this).apply {
-            setHint(R.string.mesh_invitation)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS or InputType.TYPE_TEXT_FLAG_MULTI_LINE
-            importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
-            imeOptions = EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_PERSONALIZED_LEARNING
-            isSaveEnabled = false
-            minLines = 2
-            maxLines = 4
-            content.addView(this, LinearLayout.LayoutParams(-1, -2))
-        }.also { meshDraft = it }
+        val group = android.widget.RadioGroup(this).apply { owner.addView(this, LinearLayout.LayoutParams(-1, -2)) }
+        val empty = status(R.string.mesh_join_route_needed)
         val feedback = text("").apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
         val submit = deviceAction(R.string.mesh_join, filled = true) {}
-        submit.setOnClickListener {
-            if (draft.length() > LanMeshWire.MAX_INVITATION || draft.length() == 0) {
-                feedback.setText(R.string.mesh_invalid)
-                return@setOnClickListener
+        var choices: List<PairingEnrollment>? = null
+        var busy = false
+        val rows = mutableMapOf<Int, PairingEnrollment>()
+        fun updateControls() {
+            for (id in rows.keys) group.findViewById<View>(id).isEnabled = !busy
+            submit.isEnabled = !busy && rows[group.checkedRadioButtonId] != null
+        }
+        group.setOnCheckedChangeListener { _, _ -> updateControls() }
+        fun refreshChoices() {
+            if (busy) return
+            val current = session.view.joinChoices
+            if (current == choices) return
+            val selected = rows[group.checkedRadioButtonId]
+            val focused = rows[group.findFocus()?.id]
+            choices = current
+            group.clearCheck()
+            group.removeAllViews()
+            rows.clear()
+            val names = current.groupingBy { it.peer.name }.eachCount()
+            for (choice in current) {
+                val peer = choice.peer
+                val row = android.widget.RadioButton(this).apply {
+                    id = View.generateViewId()
+                    text = if (names[peer.name] == 1) peer.name
+                    else getString(R.string.mesh_join_distinct_peer, peer.name, peer.fingerprint.takeLast(8))
+                    setTextColor(getColor(R.color.service_text))
+                    minHeight = dp(48)
+                }
+                rows[row.id] = choice
+                group.addView(row, android.widget.RadioGroup.LayoutParams(-1, -2))
+                if (selected == choice) group.check(row.id)
+                if (focused == choice) row.requestFocus()
             }
+            empty.visibility = if (current.isEmpty()) View.VISIBLE else View.GONE
+            updateControls()
+        }
+        refreshMeshJoin = ::refreshChoices
+        refreshChoices()
+        submit.setOnClickListener {
+            val selected = rows[group.checkedRadioButtonId] ?: return@setOnClickListener
+            if (busy) return@setOnClickListener
             feedback.setText(R.string.mesh_join_checking)
-            submit.isEnabled = false
-            draft.isEnabled = false
-            if (!session.join(draft.text.toString()) { result ->
+            busy = true
+            updateControls()
+            if (!session.join(selected) { result ->
                 runOnUiThread {
-                    if (page != Page.MESH_JOIN || meshDraft !== draft || meshSession !== session || !resumed) return@runOnUiThread
+                    if (page != Page.MESH_JOIN || content !== owner || meshSession !== session || !resumed) return@runOnUiThread
                     if (result == MeshJoinResult.JOINED) devices(R.string.mesh_joined, reopenPeer = null)
                     else {
                         feedback.setText(when (result) {
-                            MeshJoinResult.INVALID -> R.string.mesh_invalid
+                            MeshJoinResult.ROUTE_NEEDED -> R.string.mesh_join_route_needed
                             MeshJoinResult.NOT_ADMITTED -> R.string.mesh_not_admitted
                             MeshJoinResult.ADMIN_PAIRING_MISSING -> R.string.mesh_admin_pairing_missing
                             MeshJoinResult.UNAVAILABLE -> R.string.mesh_join_unavailable
@@ -571,14 +600,16 @@ class PairingActivity : ComponentActivity() {
                             MeshJoinResult.STATE_ERROR -> R.string.mesh_join_state_error
                             MeshJoinResult.JOINED -> R.string.mesh_joined
                         })
-                        submit.isEnabled = true
-                        draft.isEnabled = true
+                        busy = false
+                        refreshChoices()
+                        updateControls()
                     }
                 }
             }) {
                 feedback.setText(R.string.mesh_join_busy)
-                submit.isEnabled = true
-                draft.isEnabled = true
+                busy = false
+                refreshChoices()
+                updateControls()
             }
         }
         button(R.string.mesh_cancel) { cancelMeshJoin() }
@@ -1275,8 +1306,7 @@ class PairingActivity : ComponentActivity() {
         if (!meshPage(next)) stopMesh()
         meshPanel = null
         meshRendered = null
-        meshDraft?.text?.clear()
-        meshDraft = null
+        refreshMeshJoin = null
         overview = null
         closeOverview = null
         page = next

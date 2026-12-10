@@ -28,18 +28,18 @@ import org.junit.runner.RunWith
 @RunWith(AndroidJUnit4::class)
 @SdkSuppress(minSdkVersion = 29)
 class LanMeshDeviceTest {
-    @Test fun explicitJoinRejectsMalformedInvitationWithoutWritingMeshState() {
+    @Test fun joinWithoutAQualifiedPairingOffersNoTextEntryOrSubmit() {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File(context.noBackupFilesDir, "clover-lan-mesh-v1")
         assertFalse(file.exists())
         ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
             scenario.awaitText("Join network", click = true)
             scenario.onActivity { activity ->
-                val invitation = activity.window.decorView.children().filterIsInstance<EditText>().single()
-                invitation.setText("not an invitation")
-                activity.window.decorView.children().filterIsInstance<Button>().single { it.text == "Join network" }.performClick()
+                val views = activity.window.decorView.children()
+                assertFalse("Join must not accept pasted text", views.any { it is EditText })
+                assertFalse(views.filterIsInstance<Button>().any { it.text == "Join network" && it.isEnabled })
             }
-            scenario.awaitText("Invalid network invitation. Ask the administrator to copy it again.")
+            scenario.awaitText("A verified local network route to a paired device is needed.")
         }
         assertFalse(file.exists())
     }
@@ -127,42 +127,48 @@ class LanMeshInteropDeviceTest {
 
     @Test fun confirmAndSyncOverScopedWifi() {
         assumeTrue("Requires a fresh, explicitly owned emulator.", arguments.getString("ownedMeshEmulator") == "true")
-        val (text, notAdmitted, wrongSource) = File(context.filesDir, "mesh-fixture-invitation").readLines()
-        val invited = LanMeshWire.invitation(text)
         val local = DeviceIdentity.load(createIfMissing = false).fingerprint
         val trusted = PeerTrust(context)
-        val admin = PairingPeer("Admin", invited.adminPin, emptyNetwork)
-        val guest = invited.members.getValue(local.hex()).address
+        val admin = PairingPeer("Admin", File(context.filesDir, "mesh-fixture-admin-pin").readText(), emptyNetwork)
         val manager = context.getSystemService(ConnectivityManager::class.java)
         val lan = AutomaticLanPath(manager, PairingVpn(manager))
         val remote = InetAddress.getByAddress(byteArrayOf(10, 0, 2, 2))
         val scope = checkNotNull(lan.select(remote))
-        assertEquals(guest, scope.local)
+        val guest = scope.local
         assertFalse(meshFile.exists())
         assertTrue(trusted.read { local }.isEmpty())
-        assertThrows(MeshAdminPairingMissing::class.java) {
-            AndroidLanMesh(context).join(text, PairingCancellation(), { }, { it() })
-        }
-        assertFalse(meshFile.exists())
+        val routes = ConnectionStore(context)
+        val enrollment = trusted.save(local, admin, null)
+        val noLan = trusted.save(local, PairingPeer("Tailscale only", "A".repeat(64), emptyNetwork), null)
+        val offLink = trusted.save(local, PairingPeer("Off link", "B".repeat(64), emptyNetwork), null)
         val capability = ScopedRouteListener.openMesh(guest, scope.device, { false }, { true }) { _, _ -> error("No input") }
         val canListen = capability != null
         capability?.close()
         try {
+            routes.savePeer(enrollment, PairingCancellation(), listOf(SavedConnection(PairingMode.LAN, "10.0.2.2", 48555))) { }
+            routes.savePeer(noLan, PairingCancellation(), listOf(SavedConnection(PairingMode.TAILSCALE, "100.80.2.3", 48555))) { }
+            routes.savePeer(offLink, PairingCancellation(), listOf(SavedConnection(PairingMode.LAN, "192.168.88.91", 48555))) { }
             ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
                 scenario.awaitText("Join network", click = true)
-                val unavailable = "Could not reach the administrator over the local network. Connect both devices to the same Wi-Fi or Ethernet network and keep Devices open on the administrator."
-                fun failure(invitation: String, feedback: String) {
-                    scenario.submitMeshInvitation(invitation)
-                    scenario.awaitText(feedback)
+                scenario.onActivity { activity ->
+                    val views = activity.window.decorView.children()
+                    assertEquals(listOf("Admin"), views.filterIsInstance<android.widget.RadioButton>().map { it.text.toString() }.toList())
+                    assertFalse(views.any { it is EditText })
+                    assertFalse(views.filterIsInstance<Button>().single { it.text == "Join network" }.isEnabled)
+                }
+                scenario.awaitText("Admin", click = true)
+                assertFalse(meshFile.exists())
+                fun failure(feedback: Int) {
+                    scenario.awaitText("Join network", click = true)
+                    scenario.awaitText(context.getString(feedback))
                     assertFalse(meshFile.exists())
                 }
-                failure(notAdmitted, "This invitation does not include this device. Ask the administrator to add it and send a new invitation.")
-                failure(text, "Pair directly with the network administrator in Add Device, then try the invitation again.")
-                trusted.save(local, admin, null)
-                failure(wrongSource, unavailable)
-                failure(text, "Could not authenticate the administrator. Check that this invitation came from the device you paired with and that it supports TLS 1.3.")
-                failure(text, "The administrator did not confirm this invitation. Ask them to check your membership and send a new invitation.")
-                scenario.submitMeshInvitation(text)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_join_authentication)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_join_authentication)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_not_admitted)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_join_confirmation)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_join_confirmation)
+                scenario.awaitText("Join network", click = true)
                 scenario.awaitText("Members · revision 2")
                 scenario.awaitText("Members · revision 3")
                 scenario.awaitText("Offline member")
@@ -182,7 +188,7 @@ class LanMeshInteropDeviceTest {
                 }
                 scenario.awaitText("To this device: no check received")
                 assertEquals(4L, LanMeshStore(meshFile, trusted).read { local }!!.revision)
-                assertEquals(listOf(admin), trusted.read { local })
+                assertEquals(setOf(admin, noLan.peer, offLink.peer), trusted.read { local }.toSet())
                 fun claim() = ScopedRouteListener.openMesh(guest, scope.device, { false }, { true }) { _, _ -> }
                 if (canListen) {
                     assertEquals(null, claim()?.also { it.close() })
@@ -203,32 +209,29 @@ class LanMeshInteropDeviceTest {
                 scenario.clickMeshDialogButton(android.R.id.button1)
                 scenario.awaitText("Left the LAN network on this device.")
                 assertFalse(meshFile.exists())
-                assertEquals(listOf(admin), trusted.read { local })
+                assertEquals(setOf(admin, noLan.peer, offLink.peer), trusted.read { local }.toSet())
                 if (canListen) {
                     assertTrue("Confirmed Leave must close the exact scoped port before reporting success",
                         claim()?.let { it.close(); true } ?: false)
                 }
                 scenario.awaitText("Join network", click = true)
-                failure(text, unavailable) // The fixture has now closed its TCP listener.
+                scenario.awaitText("Admin", click = true)
+                failure(com.everyonesoftware.clover.service.R.string.mesh_join_unavailable)
             }
         } finally {
             meshFile.delete()
-            if (admin in trusted.read { local }) trusted.remove({ local }, admin.fingerprint)
+            for (saved in listOf(enrollment, noLan, offLink)) {
+                routes.retirePeer(saved)
+                trusted.remove({ local }, saved.peer.fingerprint)
+            }
             File(context.filesDir, "mesh-fixture-pin").delete()
-            File(context.filesDir, "mesh-fixture-invitation").delete()
+            File(context.filesDir, "mesh-fixture-admin-pin").delete()
         }
     }
 }
 
 private fun ActivityScenario<PairingActivity>.clickMeshDialogButton(id: Int) = onActivity {
     WindowInspector.getGlobalWindowViews().mapNotNull { root -> root.findViewById<Button>(id) }.single().performClick()
-}
-
-private fun ActivityScenario<PairingActivity>.submitMeshInvitation(text: String) = onActivity { activity ->
-    activity.window.decorView.children().filterIsInstance<EditText>().single().setText(text)
-    val submit = activity.window.decorView.children().filterIsInstance<Button>().single { it.text == "Join network" }
-    assertTrue(submit.isEnabled)
-    submit.performClick()
 }
 
 private fun ActivityScenario<PairingActivity>.awaitText(text: String, click: Boolean = false) {

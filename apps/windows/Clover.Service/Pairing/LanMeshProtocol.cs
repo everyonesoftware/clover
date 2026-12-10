@@ -1,4 +1,5 @@
 using System.Buffers.Binary;
+using System.Net;
 using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
@@ -13,18 +14,40 @@ internal static class LanMeshProtocol
     internal sealed class RosterRejection() : AuthenticationException("The mesh peer did not return an acceptable roster.");
     internal const int Port = 48558;
     private static readonly SslApplicationProtocol Alpn = new("clover-lan-mesh/1");
+    private static readonly SslApplicationProtocol JoinAlpn = new("clover-lan-mesh-join/1");
     private const SslProtocols Versions = SslProtocols.Tls12 | SslProtocols.Tls13;
 
     internal static async Task<LanMeshRoster> FetchAsync(TcpClient socket, X509Certificate2 identity, LanMeshRoster send,
         string target, Action requirePath, CancellationToken ct)
     {
+        RequireMembers(send, LanMeshCodec.Pin(identity), target);
+        return await RequestAsync(socket, identity, target, Alpn, async (tls, token) =>
+            await WriteAsync(tls, send, token).ConfigureAwait(false),
+            roster => ValidateAgainst(send, roster, LanMeshCodec.Pin(identity), target, allowStale: false), requirePath, ct).ConfigureAwait(false);
+    }
+
+    internal static Task<LanMeshRoster> FetchJoinAsync(TcpClient socket, X509Certificate2 identity, string target,
+        IPAddress localAddress, IPAddress remoteAddress, Action requirePath, CancellationToken ct) =>
+        RequestAsync(socket, identity, target, JoinAlpn, (tls, token) => tls.WriteAsync(new byte[4].AsMemory(), token),
+            roster =>
+            {
+                var local = LanMeshCodec.Pin(identity);
+                RequireMembers(roster, local, target);
+                if (roster.AdminPin != target || !roster.Admin.Address.Equals(remoteAddress) ||
+                    !localAddress.Equals(roster.Find(local)?.Address)) throw Rejected();
+            }, requirePath, ct);
+
+    private static async Task<LanMeshRoster> RequestAsync(TcpClient socket, X509Certificate2 identity, string target,
+        SslApplicationProtocol alpn, Func<SslStream, CancellationToken, ValueTask> send, Action<LanMeshRoster> validate,
+        Action requirePath, CancellationToken ct)
+    {
         string local = LanMeshCodec.Pin(identity);
-        RequireMembers(send, local, target);
         using var deadline = Deadline(socket, ct, out var abort);
         using var registration = abort;
         var token = deadline.Token;
         requirePath();
-        using var tls = new SslStream(socket.GetStream());
+        // The caller owns the socket and rechecks its live endpoints before publishing Join.
+        using var tls = new SslStream(socket.GetStream(), leaveInnerStreamOpen: true);
         try
         {
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
@@ -32,10 +55,10 @@ internal static class LanMeshProtocol
                 TargetHost = "clover-lan-mesh", ClientCertificates = [identity],
                 LocalCertificateSelectionCallback = (_, _, _, _, _) => identity,
                 RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && LanMeshCodec.Pin(cert) == target,
-                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
+                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [alpn],
                 AllowTlsResume = false, AllowRenegotiation = false,
             }, token).ConfigureAwait(false);
-            if (Verify(tls, local) != target) throw Rejected();
+            if (Verify(tls, local, alpn) != target) throw Rejected();
         }
         catch (Exception error) when (error is IOException or SocketException or ObjectDisposedException or OperationCanceledException)
         {
@@ -46,9 +69,9 @@ internal static class LanMeshProtocol
         LanMeshRoster received;
         try
         {
-            await WriteAsync(tls, send, token).ConfigureAwait(false);
+            await send(tls, token).ConfigureAwait(false);
             received = await ReadAsync(tls, token).ConfigureAwait(false);
-            ValidateAgainst(send, received, local, target, allowStale: false);
+            validate(received);
         }
         catch (Exception error) when (error is AuthenticationException or InvalidDataException or IOException or SocketException or
             ObjectDisposedException or OperationCanceledException)
@@ -63,7 +86,8 @@ internal static class LanMeshProtocol
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, bool> authorize,
         Func<string, LanMeshRoster, Func<LanMeshRoster, ValueTask>, CancellationToken, ValueTask> reply,
-        Action requirePath, CancellationToken ct)
+        Action requirePath, CancellationToken ct,
+        Func<string, Func<LanMeshRoster, ValueTask>, CancellationToken, ValueTask>? join = null)
     {
         using var deadline = Deadline(socket, ct, out var abort);
         using var registration = abort;
@@ -77,20 +101,32 @@ internal static class LanMeshProtocol
             ClientCertificateRequired = true,
             RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && LanMeshCodec.Pin(cert) is var pin &&
                 pin != local && authorize(pin),
-            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [Alpn],
+            CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions,
+            ApplicationProtocols = join is null ? [Alpn] : [Alpn, JoinAlpn],
             AllowTlsResume = false, AllowRenegotiation = false,
         }, token).ConfigureAwait(false);
-        var peer = Verify(tls, local);
+        bool bootstrap = join is not null && tls.NegotiatedApplicationProtocol == JoinAlpn;
+        var peer = Verify(tls, local, bootstrap ? JoinAlpn : Alpn);
         if (!authorize(peer)) throw Rejected();
+        if (bootstrap)
+        {
+            var request = new byte[4];
+            await tls.ReadExactlyAsync(request, token).ConfigureAwait(false);
+            if (BinaryPrimitives.ReadUInt32BigEndian(request) != 0) throw Rejected();
+            await join!(peer, WriteReply, token).ConfigureAwait(false);
+            return;
+        }
         var received = await ReadAsync(tls, token).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         requirePath();
-        await reply(peer, received, send =>
+        await reply(peer, received, WriteReply, token).ConfigureAwait(false);
+
+        ValueTask WriteReply(LanMeshRoster send)
         {
             token.ThrowIfCancellationRequested();
             requirePath();
             return WriteAsync(tls, send, token);
-        }, token).ConfigureAwait(false);
+        }
     }
 
     internal static void ValidateAgainst(LanMeshRoster current, LanMeshRoster incoming, string local, string remote, bool allowStale)
@@ -107,9 +143,9 @@ internal static class LanMeshProtocol
         if (local == remote || roster.Find(local) is null || roster.Find(remote) is null) throw Rejected();
     }
 
-    private static string Verify(SslStream tls, string local)
+    private static string Verify(SslStream tls, string local, SslApplicationProtocol alpn)
     {
-        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != Alpn ||
+        if (!tls.IsEncrypted || !tls.IsMutuallyAuthenticated || tls.NegotiatedApplicationProtocol != alpn ||
             tls.SslProtocol is not (SslProtocols.Tls12 or SslProtocols.Tls13) ||
             tls.LocalCertificate is not { } chosen || LanMeshCodec.Pin(chosen) != local) throw Rejected();
         using var cert = tls.RemoteCertificate ?? throw Rejected();

@@ -73,7 +73,10 @@ test('service readiness and quit only use the installation lifecycle signal', ()
   assert.match(program, /ServiceLifetime\.StopEventName\(executable\)/);
   assert.match(program, /args is \["--stop"\].*ServiceLifetime\.StopBundled\(executable\)/);
   assert.match(program, /RegisterWaitForSingleObject\(stopEvent, \(_, _\) => tray\.RequestQuit\(\)/);
-  assert.match(program, /ready\(\);\s*return Task\.Delay\(Timeout\.Infinite, token\)/);
+  assert.match(program, /new TrayController\(pairing\.LanMesh\.RunServiceAsync\)/);
+  const mesh = source('Pairing/LanMeshWindowsJoin.cs');
+  assert.match(mesh, /StartService\(\);\s*ready\(\);\s*await Task\.Delay\(Timeout\.Infinite, token\)/);
+  assert.match(mesh, /finally \{ await StopServiceAsync\(\)\.ConfigureAwait\(false\); \}/);
 });
 test('terminal worker failure enters the same shutdown drain as Quit', () => {
   const native = source('NativeTrayWindow.cs').replaceAll('\r\n', '\n');

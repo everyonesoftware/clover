@@ -3,6 +3,7 @@ package com.everyonesoftware.clover.service.pairing
 import java.io.File
 import java.io.FileNotFoundException
 import java.io.IOException
+import java.net.InetAddress
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
@@ -18,11 +19,27 @@ internal class LanMeshStore(private val file: File, private val peers: PeerTrust
         peers.withMeshAdmin(roster.adminPin, pin) { roster }
     }
 
-    fun prepareJoin(invitation: LanMeshRoster, local: ByteArray): MeshJoinPreparation = synchronized(gate) {
+    fun prepareJoin(selected: PairingEnrollment, local: ByteArray): MeshJoinPreparation = synchronized(gate) {
         if (readPacket() != null) throw IOException("This device already joined a network.")
-        val localPin = local.hex()
-        if (localPin == invitation.adminPin || localPin !in invitation.members) throw MeshNotAdmitted()
-        peers.withMeshAdmin(invitation.adminPin, local) { MeshJoinPreparation(it, resetEpoch) }
+        withSelected(selected, local) { MeshJoinPreparation(selected, resetEpoch) }
+    }
+
+    fun requireJoin(expected: MeshJoinPreparation, local: ByteArray) = synchronized(gate) {
+        requireEmpty(expected)
+        withSelected(expected.enrollment, local) { }
+    }
+
+    private fun requireEmpty(expected: MeshJoinPreparation) {
+        if (expected.resetEpoch !== resetEpoch || readPacket() != null) throw IOException("Cannot join this network.")
+    }
+
+    private fun <T> withSelected(expected: PairingEnrollment, local: ByteArray, action: () -> T): T {
+        if (!expected.peer.isRoleFree || expected.generation == null || expected.localPin != local.hex() ||
+            expected.peer.fingerprint == expected.localPin) throw MeshAdminPairingMissing()
+        return peers.withMeshAdmin(expected.peer.fingerprint, local) {
+            if (it != expected) throw MeshAdminPairingMissing()
+            action()
+        }
     }
 
     fun clear() = synchronized(gate) {
@@ -32,21 +49,19 @@ internal class LanMeshStore(private val file: File, private val peers: PeerTrust
         if (!Files.notExists(file.toPath())) throw IOException("Could not clear the LAN network.")
     }
 
-    fun join(invitation: LanMeshRoster, confirmed: LanMeshRoster, local: ByteArray, expected: MeshJoinPreparation,
+    fun join(confirmed: LanMeshRoster, local: ByteArray, expected: MeshJoinPreparation,
+        localAddress: InetAddress, remoteAddress: InetAddress, currentLocal: () -> ByteArray = { local },
         publish: (() -> Unit) -> Unit): LanMeshRoster = synchronized(gate) {
-        if (expected.resetEpoch !== resetEpoch || readPacket() != null) throw IOException("Cannot join this network.")
+        requireEmpty(expected)
         val localPin = local.hex()
-        val adminPin = invitation.adminPin
-        meshConfirmation {
-            LanMeshWire.effective(invitation, confirmed, localPin, adminPin)
-            // The TLS exchange used the invitation's exact source and destination.
-            if (confirmed.revision < invitation.revision || listOf(localPin, adminPin).any {
-                    invitation.members[it]?.address != confirmed.members[it]?.address
-                }) throw MeshConfirmationRejected()
+        val adminPin = expected.enrollment.peer.fingerprint
+        if (confirmed.adminPin != adminPin) throw MeshConfirmationRejected()
+        val localMember = confirmed.members[localPin] ?: throw MeshNotAdmitted()
+        if (localPin == adminPin || localMember.address != localAddress || confirmed.members[adminPin]?.address != remoteAddress) {
+            throw MeshConfirmationRejected()
         }
-        peers.withMeshAdmin(invitation.adminPin, local) {
-            if (it != expected.enrollment) throw MeshAdminPairingMissing()
-            save(confirmed, publish)
+        save(confirmed) { write ->
+            withSelected(expected.enrollment, currentLocal()) { publish(write) }
         }
         confirmed
     }

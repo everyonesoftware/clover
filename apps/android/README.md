@@ -39,7 +39,7 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater restart **5**, pairing UI and socket
-fixtures **39**, mesh invitation rejection **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
+fixtures **39**, empty mesh join UI **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
 later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
 
@@ -128,14 +128,15 @@ For the opt-in `TrustedConnectionDeviceTest` on a disposable enrolled installati
 
 ## Join a LAN network
 
-First pair with the Windows network administrator. When the administrator adds
-this phone and shares an invitation, open **Devices → LAN network → Join
-network** and paste it while the administrator's Devices surface is open. The
-phone verifies its own membership, the existing administrator pin, and the
-administrator's current signed roster over the local link before saving. Android
-does not create networks or admit other members. Android's mesh uses TLS 1.3 to
-prohibit renegotiation; it cannot join a TLS-1.2-only host. Ordinary pairing and
-Tailscale are unchanged.
+First pair with the Windows network administrator and ask them to add this
+phone to their network. Open **Devices → LAN network → Join network**, select
+the paired administrator and choose **Join network**. Both devices must be on
+the same local network with a verified saved LAN route and Clover running on
+Windows. The phone verifies the selected pairing, both LAN addresses and its
+membership in the current signed roster before saving. Android does not create
+networks or admit other members. Both devices need a Clover version that
+supports paired join; Android requires TLS 1.3. Ordinary pairing and Tailscale
+are unchanged.
 
 The member list is not an online-device list. **Check connection** verifies a
 direct outgoing path, separately from an observed incoming check. While Devices
@@ -149,7 +150,7 @@ Use **Leave network** in the LAN network section of **Devices** and confirm to
 clear this device's mesh state, including when the local roster cannot be read.
 This leaves the device identity, direct pairings and saved connections intact.
 It does not remove the device from the administrator's roster. To participate
-again, explicitly join using an invitation the administrator can still confirm.
+again, explicitly select the paired administrator and join while still admitted.
 
 For mixed-runtime tests, run
 `com.everyonesoftware.clover.service.pairing.LanMeshCrossRuntime` with the Android
@@ -159,14 +160,14 @@ TARGET-PIN ROSTER-FILE EXPECTED-REVISION`. Only use disposable test identities.
 The socket is loopback; the signed file is raw roster bytes. As client the
 expected revision is the reply; as server it is the request. To drive the
 production Android UI over emulator Wi-Fi, the same runner accepts `avd
-ANDROID-PIN ANDROID-IP INVITATION-FILE ADMIN-PIN-FILE`. Run
+ANDROID-PIN ANDROID-IP ADMIN-PIN-FILE`. Run
 `LanMeshInteropDeviceTest#prepareOwnedIdentity` on a fresh owned emulator with
 `-e ownedMeshEmulator true` and read `files/mesh-fixture-pin` with package-scoped
-`run-as`. Start the host fixture, copy its invitation to
-`files/mesh-fixture-invitation` in the app via `run-as`, and run
+`run-as`. Start the host fixture, copy its disposable admin pin to
+`files/mesh-fixture-admin-pin` in the app via `run-as`, and run
 `LanMeshInteropDeviceTest#confirmAndSyncOverScopedWifi` with the same opt-in flag.
-The host writes a test-only bundle with three signed invitations. It must print
-its `PASS` line and the instrumented method must pass. This checks safe join
+The host must print its `PASS` line and the instrumented method must pass.
+This checks the explicit selection, join-only ALPN and request, safe rejection
 feedback, emulator-to-host TLS, signed third-member removal, and the foreground
 port lifecycle, not physical LAN interoperability. On the same owned emulator,
 the separate `LanMeshInteropDeviceTest#confirmedLeaveRecoversUnreadableMeshWithoutRemovingIdentityPairingOrRoutes`

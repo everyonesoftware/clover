@@ -9,8 +9,10 @@ import java.io.File
 import java.io.IOException
 import java.net.InetAddress
 import java.net.InetSocketAddress
+import java.net.NetworkInterface
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLSocket
 
 /** Native transport only. No DNS, connection fallback, or modification of pairwise trust. */
@@ -19,7 +21,9 @@ internal class AndroidLanMesh(context: Context) : LanMeshBackend {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val lan = AutomaticLanPath(connectivity, PairingVpn(connectivity))
     private val blocked = ConcurrentHashMap.newKeySet<Network>()
-    private val store = LanMeshStore(File(context.noBackupFilesDir, "clover-lan-mesh-v1"), PeerTrust(context))
+    private val peers = PeerTrust(context)
+    private val connections = ConnectionStore(context)
+    private val store = LanMeshStore(File(context.noBackupFilesDir, "clover-lan-mesh-v1"), peers)
 
     override fun watch(changed: () -> Unit) = observeOverviewNetworks(connectivity, blocked, changed)
 
@@ -28,21 +32,90 @@ internal class AndroidLanMesh(context: Context) : LanMeshBackend {
     override fun read() = store.read { identity().fingerprint }
     override fun leave() = store.clear()
 
-    override fun join(text: String, cancellation: PairingCancellation, recheck: () -> Unit,
+    override fun joinChoices(): List<PairingEnrollment> {
+        val local = identity().fingerprint
+        val scopes = lan.snapshot()
+        return peers.enrollments { local }.filter { enrollment ->
+            enrollment.generation != null && savedLan(enrollment).any { scopes(it)?.let(::eligibleMeshPath) == true }
+        }
+    }
+
+    private fun eligibleMeshPath(scope: AutomaticLanPath.Scope): Boolean = scope.network !in blocked &&
+        LanMeshWire.usable(scope.local) && runCatching {
+            NetworkInterface.getByName(scope.device)?.let {
+                it.index == scope.index && it.isUp && !it.isVirtual && !it.isLoopback && !it.isPointToPoint
+            } == true
+        }.getOrDefault(false)
+
+    private fun savedLan(enrollment: PairingEnrollment): List<InetAddress> {
+        fun read(load: () -> List<SavedConnection>) = try { load() } catch (_: IOException) { emptyList() }
+        // Keep the verified overview preference, then the explicitly saved route. Mesh has its own fixed port.
+        return (read { connections.readRecovery(enrollment) } + read { connections.readPeer(enrollment) }).asSequence()
+            .filter { it.mode == PairingMode.LAN }
+            .mapNotNull { canonicalIpv4Literal(it.host) }
+            .filter { LanMeshWire.usable(it) && PairingLan.minimumPrefix(it) <= 31 }
+            .distinct().toList()
+    }
+
+    override fun join(selected: PairingEnrollment, cancellation: PairingCancellation, recheck: () -> Unit,
         publish: (() -> Unit) -> Unit): MeshJoinPublication {
-        val invitation = try { LanMeshWire.invitation(text) } catch (_: IOException) { throw MeshInvalidInvitation() }
         val identity = identity()
-        val expected = store.prepareJoin(invitation, identity.fingerprint)
-        return settleMeshJoin(identity.fingerprint.hex(), cancellation) { committed ->
-            connect(identity, invitation, invitation.adminPin, cancellation, recheck) { confirmed, path ->
-                val joined = store.join(invitation, confirmed, identity.fingerprint, expected) { write ->
-                    publish { publishMeshJoin(cancellation, path, write) }
+        val expected = store.prepareJoin(selected, identity.fingerprint)
+        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(LanMeshProtocol.DEADLINE_MS)
+        val candidates = savedLan(selected)
+        for (remote in candidates) {
+            cancellation.check()
+            recheck()
+            val scope = lan.select(remote)?.takeIf(::eligibleMeshPath) ?: continue
+            val remaining = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
+            if (remaining <= 0) break
+            var connected = false
+            try {
+                return cancellation.withChild { attempt ->
+                    settleMeshJoin(selected.localPin, attempt) { committed ->
+                        val raw = Socket()
+                        meshLanAttempt {
+                            attempt.run(raw, remaining, ::MeshUnavailable) {
+                                lan.bind(remote, raw, attempt, ConnectionVerification(), expected = scope) { source, live ->
+                                    fun path() {
+                                        recheck()
+                                        if (!eligibleMeshPath(scope) || remote !in savedLan(selected)) throw MeshUnavailable()
+                                        live()
+                                        if (connected && (raw.isClosed || raw.inetAddress != remote || raw.localAddress != source)) {
+                                            throw MeshUnavailable()
+                                        }
+                                    }
+                                    store.requireJoin(expected, identity.fingerprint)
+                                    meshTcpConnect {
+                                        raw.bind(InetSocketAddress(source, 0))
+                                        path()
+                                        raw.soTimeout = remaining.toInt()
+                                        raw.connect(InetSocketAddress(remote, LanMeshWire.PORT), minOf(1_400L, remaining).toInt())
+                                    }
+                                    connected = true
+                                    store.requireJoin(expected, identity.fingerprint)
+                                    LanMeshProtocol.join(raw, identity.keyManager(), identity.certificate, selected.peer.fingerprint,
+                                        ::configure, ::path) { confirmed ->
+                                        val joined = store.join(confirmed, identity.fingerprint, expected, raw.localAddress,
+                                            raw.inetAddress, { identity().fingerprint }) { write ->
+                                            publish { publishMeshJoin(attempt, ::path, write) }
+                                        }
+                                        committed(joined)
+                                        path()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                committed(joined)
-                path()
-                joined
+            } catch (failure: MeshUnavailable) {
+                // Once TCP is established, neither protocol/identity rejection nor a stalled TLS/reply may downgrade.
+                if (connected) throw failure
+                cancellation.check()
             }
         }
+        if (candidates.isEmpty() || candidates.none { lan.select(it)?.let(::eligibleMeshPath) == true }) throw MeshRouteNeeded()
+        throw MeshUnavailable()
     }
 
     override fun check(sent: LanMeshRoster, target: String, cancellation: PairingCancellation, recheck: () -> Unit,
@@ -162,9 +235,9 @@ internal fun settleMeshJoin(localPin: String, cancellation: PairingCancellation,
     return MeshJoinPublication(checkNotNull(durable), localPin, pathVerified)
 }
 
-internal class MeshInvalidInvitation : IOException()
 internal class MeshNotAdmitted : IOException()
 internal class MeshAdminPairingMissing : IOException()
+internal class MeshRouteNeeded : IOException()
 internal class MeshUnavailable : IOException()
 internal class MeshAuthenticationFailed : IOException()
 internal class MeshConfirmationRejected : IOException()

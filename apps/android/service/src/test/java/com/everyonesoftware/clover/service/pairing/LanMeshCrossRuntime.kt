@@ -4,53 +4,52 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
-import java.util.Base64
+
 
 /** Opt-in interoperable harness. The disposable fixture listener binds only host loopback. */
 object LanMeshCrossRuntime {
     @JvmStatic fun main(args: Array<String>) {
         val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
         if (args.firstOrNull() == "avd") {
-            require(args.size == 5) { "avd ANDROID-PIN ANDROID-IP INVITATION-FILE ADMIN-PIN-FILE" }
-            val (pin, address, invitePath, adminPath) = args.drop(1)
-            val invite = MeshFixture.packet(2, joiningPin = pin, adminAddress = "10.0.2.2", memberAddress = address)
-            val initial = LanMeshWire.decode(invite)
+            require(args.size == 4) { "avd ANDROID-PIN ANDROID-IP ADMIN-PIN-FILE" }
+            val (pin, address, adminPath) = args.drop(1)
+            val initial = LanMeshWire.decode(MeshFixture.packet(2, joiningPin = pin, adminAddress = "10.0.2.2", memberAddress = address))
             val extra = mapOf(MeshFixture.memberPin to ("Offline member" to "10.0.2.222"))
             val current = LanMeshWire.decode(MeshFixture.packet(3, joiningPin = pin, adminAddress = "10.0.2.2",
                 memberAddress = address, extra = extra))
             val removedThird = LanMeshWire.decode(MeshFixture.packet(4, joiningPin = pin, adminAddress = "10.0.2.2", memberAddress = address))
             val excludesJoiner = MeshFixture.packet(3, includeMember = false, adminAddress = "10.0.2.2")
             val wrongSource = MeshFixture.packet(2, joiningPin = pin, adminAddress = "10.0.2.2", memberAddress = "192.168.88.91")
-            // Test-only bundle, not a production invitation format.
-            File(invitePath).writeText(listOf(invite, excludesJoiner, wrongSource).joinToString("\n") {
-                "clover-mesh-v1:" + Base64.getEncoder().encodeToString(it)
-            })
+            val wrongRemote = MeshFixture.packet(2, joiningPin = pin, adminAddress = "10.0.2.3", memberAddress = address)
             File(adminPath).writeText(MeshFixture.adminPin)
             val (certificate, key) = MeshFixture.admin
             val manager = MeshFixture.keyManager(certificate to key)
             ServerSocket(LanMeshWire.PORT, 4, loopback).use { server ->
                 server.soTimeout = 60_000
                 println("READY")
-                val wrongLeaf = MeshFixture.member
                 server.accept().use { raw ->
                     raw.soTimeout = 4_000
                     check(runCatching {
-                        LanMeshProtocol.serve(raw, MeshFixture.keyManager(wrongLeaf), wrongLeaf.first, { it == pin }) { _, _, _ ->
-                            error("Wrong leaf reached the roster exchange")
-                        }
-                    }.exceptionOrNull() is MeshAuthenticationFailed)
+                        PairedMeshFixture.serve(raw, pin, initial.bytes(), alpn = "clover-lan-mesh/1")
+                    }.isFailure)
                 }
                 server.accept().use { raw ->
                     raw.soTimeout = 4_000
-                    LanMeshProtocol.serve(raw, manager, certificate, { it == pin }) { _, _, reply -> reply(LanMeshWire.decode(excludesJoiner)) }
+                    check(runCatching { PairedMeshFixture.serve(raw, pin, initial.bytes(), MeshFixture.member) }.isFailure)
                 }
-                val revisions = listOf(initial, current, removedThird)
+                for (packet in listOf(excludesJoiner, wrongSource, wrongRemote, initial.bytes())) {
+                    server.accept().use { raw ->
+                        raw.soTimeout = 4_000
+                        PairedMeshFixture.serve(raw, pin, packet)
+                    }
+                }
+                val revisions = listOf(current, removedThird)
                 revisions.forEachIndexed { index, answer ->
                     server.accept().use { raw ->
                         raw.soTimeout = 4_000
                         LanMeshProtocol.serve(raw, manager, certificate, { it == pin }) { remote, incoming, reply ->
-                            check(incoming.revision == if (index < 2) 2L else 3L)
-                            if (index == 2) Thread.sleep(250) // Let the emulator observe the explicit Check phase.
+                            check(incoming.revision == if (index == 0) 2L else 3L)
+                            if (index == 1) Thread.sleep(250) // Let the emulator observe the explicit Check phase.
                             reply(LanMeshWire.effective(answer, incoming, MeshFixture.adminPin, remote))
                         }
                     }

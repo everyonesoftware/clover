@@ -2,6 +2,7 @@ package com.everyonesoftware.clover.service.pairing
 
 import android.annotation.SuppressLint
 import androidx.annotation.RequiresApi
+import java.io.DataOutputStream
 import java.io.IOException
 import java.net.Socket
 import java.net.SocketTimeoutException
@@ -19,6 +20,19 @@ import javax.net.ssl.X509TrustManager
 @RequiresApi(29) // JSSE ALPN APIs also exist on the portable JDK.
 internal object LanMeshProtocol {
     const val DEADLINE_MS = 3_500L
+    private const val JOIN_ALPN = "clover-lan-mesh-join/1"
+
+    fun <T> join(socket: Socket, key: X509KeyManager, certificate: X509Certificate, target: String,
+        configure: (SSLSocket) -> Unit = {}, recheck: () -> Unit = {}, accept: (LanMeshRoster) -> T): T =
+        exchange(socket, key, certificate, true, { it == target }, configure, JOIN_ALPN) { tls, _ ->
+            recheck()
+            val roster = meshConfirmation {
+                DataOutputStream(tls.outputStream).apply { writeInt(0); flush() }
+                LanMeshWire.read(tls.inputStream)
+            }
+            recheck()
+            accept(roster)
+        }
 
     fun <T> client(socket: Socket, key: X509KeyManager, certificate: X509Certificate, target: String,
         sent: LanMeshRoster, configure: (SSLSocket) -> Unit = {}, recheck: () -> Unit = {},
@@ -58,7 +72,7 @@ internal object LanMeshProtocol {
 
     @SuppressLint("CustomX509TrustManager") // Admission is pinned to an exact leaf, not a public CA identity.
     private fun <T> exchange(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
-        client: Boolean, admits: (String) -> Boolean, configure: (SSLSocket) -> Unit,
+        client: Boolean, admits: (String) -> Boolean, configure: (SSLSocket) -> Unit, alpn: String = LanMeshWire.ALPN,
         operate: (SSLSocket, String) -> T): T {
         val local = sha256(certificate.encoded).hex()
         fun allowed(pin: String) = pin != local && admits(pin)
@@ -86,14 +100,14 @@ internal object LanMeshProtocol {
                 tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.2" || it == "TLSv1.3" }.toTypedArray()
                 // The protected Android RSA key can sign, not decrypt a static RSA exchange.
                 tls.enabledCipherSuites = tls.enabledCipherSuites.filterNot { it.startsWith("TLS_RSA_") }.toTypedArray()
-                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(LanMeshWire.ALPN) }
+                tls.sslParameters = tls.sslParameters.apply { applicationProtocols = arrayOf(alpn) }
                 configure(tls)
                 tls.startHandshake()
                 val session = tls.session
                 val peer = session.peerCertificates.firstOrNull()?.encoded?.let { sha256(it).hex() }
                     ?: throw MeshAuthenticationFailed()
                 val ours = session.localCertificates?.firstOrNull() ?: throw MeshAuthenticationFailed()
-                if (!authenticated.get() || !allowed(peer) || tls.applicationProtocol != LanMeshWire.ALPN ||
+                if (!authenticated.get() || !allowed(peer) || tls.applicationProtocol != alpn ||
                     !MessageDigest.isEqual(ours.encoded, certificate.encoded)) throw MeshAuthenticationFailed()
                 session.invalidate()
                 peer

@@ -1,11 +1,12 @@
 using System.Net;
+using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Authentication;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
 using Clover.Service.Pairing;
 
-internal static class MeshHarness
+internal static partial class MeshHarness
 {
     internal static async Task RunAsync()
     {
@@ -42,6 +43,7 @@ internal static class MeshHarness
             b.PathLive = true;
             Check(b.Read().Revision == 1);
             b.Mesh.Admit(approval, ct);
+            await BootstrapWireAsync(a, b, ct);
             var offerA = LanMeshCodec.Import(b.Mesh.Export(a.Pin));
             Check(offerA.Revision == 2 && offerA.Find(a.Pin) is not null);
             Reject<IOException>(() => b.Mesh.Admit(approval, ct));
@@ -99,8 +101,46 @@ internal static class MeshHarness
             await StaleCheckAfterRejoinAsync(a, b, offerA, offerC, ct);
             await RemovalAndResetAsync(a, b, c, offerC, ct);
             await ReopenDuringResetAsync(b, ct);
+            await PairedJoinLifecycleAsync(root, ct);
         }
         finally { Directory.Delete(root, recursive: true); }
+    }
+
+    private static async Task BootstrapWireAsync(Device client, Device admin, CancellationToken ct)
+    {
+        using var listener = Listen();
+        var fixture = new WindowsLanMesh(admin.Path, admin.Pairing, admin.Open,
+            new(() => [admin.Binding], _ => true, (_, _) => true, (_, _) => true, Loopback:
+                new(() => throw new NotSupportedException(), (_, _) => throw new NotSupportedException(), _ => client.Address)));
+        var server = AcceptAsync();
+        try
+        {
+            using var socket = new TcpClient(AddressFamily.InterNetwork);
+            await socket.ConnectAsync(IPAddress.Loopback, Port(listener), ct);
+            using var tls = new SslStream(socket.GetStream());
+            var joinAlpn = new SslApplicationProtocol("clover-lan-mesh-join/1");
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "clover-lan-mesh", ClientCertificates = [client.Identity],
+                LocalCertificateSelectionCallback = (_, _, _, _, _) => client.Identity,
+                RemoteCertificateValidationCallback = (_, leaf, _, _) => leaf is not null && LanMeshCodec.Pin(leaf) == admin.Pin,
+                ApplicationProtocols = [joinAlpn], AllowTlsResume = false, AllowRenegotiation = false,
+            }, ct);
+            Check(tls.NegotiatedApplicationProtocol == joinAlpn && tls.IsMutuallyAuthenticated,
+                "Paired join must use its own mutually authenticated ALPN on the regular listener.");
+            await tls.WriteAsync(new byte[4], ct);
+            var frame = new byte[4 + admin.Read().Packet.Length];
+            await tls.ReadExactlyAsync(frame, ct);
+            Check(System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(frame) == frame.Length - 4 &&
+                frame.AsSpan(4).SequenceEqual(admin.Read().Packet.Span));
+        }
+        finally { await server; }
+
+        async Task AcceptAsync()
+        {
+            using var accepted = await listener.AcceptTcpClientAsync(ct);
+            await fixture.ServeSocketAsync(accepted, admin.Binding, client.Address, adminOnly: true, ct);
+        }
     }
 
     private static async Task ReopenDuringResetAsync(Device admin, CancellationToken ct)

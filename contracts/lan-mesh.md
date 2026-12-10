@@ -1,5 +1,7 @@
 # Opt-in LAN mesh, version 1
 
+The [paired join extension](lan-mesh-join.md) replaces the historical invitation UI and Windows administrator foreground requirement described below. The v1 signed roster and ordinary exchange are unchanged.
+
 This is a foreground, same-LAN Clover connectivity test, not a VPN, relay, file-sharing protocol, or upgrade of existing trust. One network per installation; one Windows administrator for the first slice. Windows and Android can be members. A roster is not an online-device list.
 
 ## Enrollment and local state
