@@ -7,6 +7,8 @@ import java.io.IOException
 import java.net.InetAddress
 import java.security.Signature
 import java.util.Base64
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit.SECONDS
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -110,6 +112,134 @@ class PairedLanTest {
         assertEquals("Interrupted legacy write", legacyStage.readText())
     }
 
+    @Test fun rejectsGraphPublicationIfTheScopeRetiresAfterStaging() {
+        val keys = MeshFixture.admin
+        val root = MeshFixture.memberPin
+        val dir = folder.newFolder()
+        val state = File(dir, "state")
+        val stage = File(dir, "state.stage")
+        val store = PairedLanStore(state) { }
+        store.local(keys.first, "Fixture", emptyList(), setOf(root)) { body -> pairedLanTestSign(keys.second, body) }
+        val original = state.readBytes()
+        val incoming = PairedLanWire.decode(binary.getValue("initial"))
+        assertThrows(ConnectionRejected::class.java) {
+            store.merge(keys.first, setOf(root), root, listOf(incoming)) {
+                // Invalidating the scope at the final commit boundary must reject an already staged write.
+                assertTrue("The replacement must be staged before the final scope check", stage.isFile)
+                assertArrayEquals(original, state.readBytes())
+                throw ConnectionRejected()
+            }
+        }
+        assertFalse(stage.exists())
+        assertArrayEquals(original, state.readBytes())
+        assertFalse(root in PairedLanStore(state) { }.read(keys.first))
+    }
+
+    @Test fun socketLossWinsAgainstAnAlreadyStagedGraphMerge() = socketLossDuringGraphMerge(lossFirst = true)
+
+    @Test fun socketLossWaitsForTheGraphRenameWhenPublicationWins() = socketLossDuringGraphMerge(lossFirst = false)
+
+    private fun socketLossDuringGraphMerge(lossFirst: Boolean) {
+        val leaf = MeshFixture.admin
+        val root = MeshFixture.memberPin
+        val state = File(folder.newFolder(), "state")
+        val stage = File("$state.stage")
+        val store = PairedLanStore(state) { }
+        store.local(leaf.first, "Fixture", emptyList(), setOf(root)) { pairedLanTestSign(leaf.second, it) }
+        val original = state.readBytes()
+        val remote = PairedLanWire.decode(binary.getValue("initial"))
+        val publication = PairedLanPublication()
+        val attempt = PairingCancellation()
+        val loss = ConnectionRejected()
+        val paused = CompletableFuture<Unit>()
+        val release = CompletableFuture<Unit>()
+        val observed = CompletableFuture<ByteArray>()
+        val callback = Thread {
+            try {
+                attempt.networkLost(loss) // Same retirement call as both Android per-path monitors.
+                observed.complete(state.readBytes())
+            } catch (failure: Throwable) { observed.completeExceptionally(failure) }
+        }.apply { isDaemon = true }
+        fun waitBeforeRename() {
+            paused.complete(Unit)
+            release.get(5, SECONDS)
+        }
+        val result = CompletableFuture.supplyAsync {
+            runCatching {
+                store.merge(leaf.first, setOf(root), root, listOf(remote)) { rename ->
+                    publication.commitGraph(attempt, { if (lossFirst) waitBeforeRename() }, {
+                        if (!lossFirst) waitBeforeRename()
+                        rename()
+                    })
+                }
+            }.exceptionOrNull()
+        }
+        try {
+            paused.get(5, SECONDS)
+            assertTrue(stage.isFile)
+            assertArrayEquals(original, state.readBytes())
+            callback.start()
+            if (lossFirst) {
+                assertArrayEquals(original, observed.get(5, SECONDS))
+            } else {
+                // Wait for the callback to contend for the socket monitor, or to finish early on a broken build.
+                fun waitingForPublisher() = callback.state == Thread.State.BLOCKED &&
+                    callback.stackTrace.firstOrNull()?.let {
+                        it.className == PairingCancellation::class.java.name && it.methodName == "stop"
+                    } == true
+                val deadline = System.nanoTime() + SECONDS.toNanos(4)
+                while (!observed.isDone && !waitingForPublisher() && System.nanoTime() < deadline) {
+                    Thread.yield()
+                }
+                assertFalse("Network-loss callback returned before the graph rename", observed.isDone)
+                assertTrue("Network-loss callback did not contend with publication", waitingForPublisher())
+            }
+        } finally { release.complete(Unit) }
+        val failure = result.get(5, SECONDS)
+        val reopened = PairedLanStore(state) { }.read(leaf.first)
+        if (lossFirst) {
+            assertSame(loss, failure)
+            assertArrayEquals(original, state.readBytes())
+            assertFalse(root in reopened)
+        } else {
+            assertNull(failure)
+            assertArrayEquals(remote.bytes(), reopened.getValue(root).bytes())
+            assertArrayEquals(state.readBytes(), observed.get(5, SECONDS))
+        }
+        assertFalse(stage.exists())
+        assertSame(loss, assertThrows(ConnectionRejected::class.java) { attempt.checkPublicationPath() })
+    }
+
+    @Test fun retirementWinsAgainstAnAlreadyStagedGraphMerge() {
+        val leaf = MeshFixture.admin
+        val root = MeshFixture.memberPin
+        val state = File(folder.newFolder(), "state")
+        val store = PairedLanStore(state) { }
+        store.local(leaf.first, "Fixture", emptyList(), setOf(root)) { pairedLanTestSign(leaf.second, it) }
+        val original = state.readBytes()
+        val remote = PairedLanWire.decode(binary.getValue("initial"))
+        val publication = PairedLanPublication()
+        val staged = CompletableFuture<Unit>()
+        val release = CompletableFuture<Unit>()
+        val result = CompletableFuture.supplyAsync {
+            runCatching {
+                store.merge(leaf.first, setOf(root), root, listOf(remote)) { publish ->
+                    assertTrue(File("$state.stage").isFile)
+                    staged.complete(Unit)
+                    release.get(5, SECONDS)
+                    publication.commit({ error("A stopped owner cannot recheck the live scope") }, publish)
+                }
+            }.exceptionOrNull()
+        }
+        try {
+            staged.get(5, SECONDS)
+            assertTrue(publication.retire())
+        } finally { release.complete(Unit) }
+        assertTrue(result.get(5, SECONDS) is ConnectionRejected)
+        assertArrayEquals(original, state.readBytes())
+        assertFalse(root in PairedLanStore(state) { }.read(leaf.first))
+    }
+
     @Test fun canFinishInitializationAfterStatePublicationWithoutResigningTheStatement() {
         val keys = MeshFixture.admin
         val dir = folder.newFolder()
@@ -198,8 +328,9 @@ internal class PairedLanMemoryFiles {
     var state: ByteArray? = null
     var marker: ByteArray? = null
 
-    fun reopen() = PairedLanStore({ state?.inputStream() }, { encode ->
-        state = ByteArrayOutputStream().also(encode).toByteArray()
+    fun reopen() = PairedLanStore({ state?.inputStream() }, { encode, commit ->
+        val staged = ByteArrayOutputStream().also(encode).toByteArray()
+        commit { state = staged }
     }, { marker?.inputStream() }, { pin ->
         marker = pin.copyOf()
     })

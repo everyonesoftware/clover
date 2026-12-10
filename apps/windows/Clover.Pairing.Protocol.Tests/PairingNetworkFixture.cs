@@ -25,6 +25,11 @@ internal sealed partial class WindowsDeviceOverview
     internal static IReadOnlyList<NearbyDevice>? TestDiscoveryHints { get; set; }
     internal static Action? TestAdmission { get; set; }
 
+    internal Task? TestRecoveryWork(PairedDevice peer)
+    {
+        lock (gate) return jobs.GetValueOrDefault(peer.Fingerprint)?.Task;
+    }
+
     static partial void BeforeTestAdmission() => TestAdmission?.Invoke();
 
     static partial void ReadTestDiscoveryHints(ref IReadOnlyList<NearbyDevice>? hints) => hints = TestDiscoveryHints;

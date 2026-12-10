@@ -25,13 +25,18 @@ test(`${app} standard, round and themed adaptive icons resolve to the correct fa
     const xml = read(`${app}/src/main/res/drawable/ic_clover_${variant}.xml`);
     assert.match(xml, /android:viewportWidth="108" android:viewportHeight="108"/);
   }
-    const launchers = [...manifest.matchAll(/<activity\b([^>]*)>([\s\S]*?)<\/activity>/g)]
-      .filter(([, , body]) => body.includes('android.intent.category.LAUNCHER'));
+    const launchers = [...manifest.matchAll(/<(activity|activity-alias)\s([^>]*?)(?:\/>|>([\s\S]*?)<\/\1>)/g)]
+      .map(([, , attributes, body = '']) => [attributes, body])
+      .filter(([, body]) => body.includes('android.intent.category.LAUNCHER'));
     assert.equal(launchers.length, 1, 'only the device pairing activity may be a launcher');
-    assert.match(launchers[0][1], /android:name="\.pairing\.ui\.PairingActivity"/);
-    assert.match(launchers[0][1], /android:exported="true"/);
-    assert.match(launchers[0][2], /android:name="android\.intent\.action\.MAIN"/);
-    assert.doesNotMatch(manifest, /<activity-alias\b/);
+    assert.match(launchers[0][0], /android:name="\.pairing\.ui\.PairingActivity"/);
+    assert.match(launchers[0][0], /android:exported="true"/);
+    assert.match(launchers[0][1], /android:name="android\.intent\.action\.MAIN"/);
+    const aliases = [...manifest.matchAll(/<activity-alias\s([^>]*?)\s*\/>/g)];
+    assert.equal(aliases.length, 1);
+    assert.match(aliases[0][1], /android:name="\.pairing\.ui\.OpenPairingRequest"/);
+    assert.match(aliases[0][1], /android:targetActivity="\.pairing\.ui\.PairingActivity"/);
+    assert.match(aliases[0][1], /android:exported="false"/);
 });
 
 test('the Android Clover glyph matches the Windows SVG in color, shape and rotations', () => {

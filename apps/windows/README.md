@@ -26,9 +26,11 @@ An unavailable peer is different from an older peer that authenticated and said
 sharing was off. Use **Retry routes** even if no route is saved. Clover does not
 poll for snapshots or keep one on disk.
 
-Keep **Devices** open on the other device. All directly paired devices can read
-its hardware overview while Devices is open, not minimized, and not showing
-Settings, even if no peer is selected. The hardware snapshot itself omits IP
+Directly paired devices can read this PC’s hardware overview while Devices is open,
+not minimized and not showing Settings, even if no peer is selected. To allow
+read-only hardware snapshots while Clover is only in the tray, enable **Settings →
+Share hardware details in the background**. This is off by default. Trusted route
+recovery still works without sharing any hardware details. The snapshot omits IP
 addresses, Wi-Fi details and volume paths, and does not grant file access. Requests use TCP **48556**;
 existing routes try LAN first and fall back to a saved Tailscale route only on
 pre-authentication transport failure. New versions can exchange scoped endpoint
@@ -39,8 +41,8 @@ is open. Windows only opens an
 isolated listener on an exact eligible adapter address. Inbound requests must
 come from a currently scoped source and match the current direct enrollment;
 the receiver does not need a saved reverse route. Unavailable isolation or
-changed adapter scope fails closed. Windows reconciles its listeners after network
-changes while Devices is open. Legacy scoped requests still require
+changed adapter scope fails closed. The tray reconciles listeners after network changes.
+Legacy scoped requests still require
 their original network UUID and both enrolled certificates.
 
 1. On the coordinator, open **Devices → Trusted listener**. Choose **Manual LAN**, **Tailscale**, or **LAN and Tailscale**, select one adapter/address per chosen transport and enter a shared TCP port (default **48553**), then choose **Open listener**. In dual mode neither listener stays open if either address fails to bind. Once the screen shows that the listeners are open, use the displayed addresses and port on the already paired device. This is separate from **Add device** and does not advertise nearby, show pairing codes or enroll devices. Both listeners expire together after three minutes, or close together when you close them, close Devices or stop Service.
@@ -51,7 +53,9 @@ their original network UUID and both enrolled certificates.
 
 Pair devices normally through **Add Device**, approving the matching code on both devices. Existing role-free pairings also participate. **Devices** automatically learns peers connected by a chain of mutual pairing statements. Learned rows are not direct pairings and do not grant hardware details, saved-route actions, or file access. Legacy coordinator pairings and retired mesh rosters do not grant this trust; existing data is not migrated or deleted.
 
-A learned row can appear before Clover verifies a **direct LAN** connection. Keep Devices open and not minimized to sync and check LAN connections. Closing or minimizing Devices clears its recent checks, not the learned devices. Once the statements have propagated, the intermediate device need not be online for the two endpoints to verify each other. The Windows listener uses scoped TCP **48558** while Clover runs in the tray and stops when you quit. It makes no firewall changes and does not use Tailscale or relay traffic. Verification is directional and not a promise that a device is still online.
+A learned row can appear before Clover verifies a **direct LAN** connection. Clover continues checking authorized peers while running in the tray. Once the statements have propagated, the intermediate device need not be online for the two endpoints to verify each other. The Windows listener uses scoped TCP **48558** and stops when you quit. It makes no firewall changes and does not use Tailscale or relay traffic. Verification is directional and not a promise that a device is still online.
+
+An introduced device can request pairing while Devices is closed or minimized. Clover’s notification does not show the peer or its code. Click the live notification to open the matching-code confirmation; both people still have to approve. Expired notifications cannot reopen a session. If Windows notifications are unavailable, open Devices before retrying. New, unintroduced devices still require **Add Device**.
 
 Forgetting a direct pairing removes that local pairing. A device may still be reachable via another trusted pairing path, and an offline peer can retain an older view until it syncs. There is no network-wide removal.
 
@@ -71,6 +75,18 @@ Run each executable harness using `dotnet run --project apps/windows/<suite> -c 
 - `Clover.Tray.Tests`: lifecycle, exact-path stop signal, native tray structures and isolated registry tests.
 - `Clover.Update.Tests`: production controller/backend, verified manifests and package bytes, updater notes and real Devices XAML. Optional `-- --live` does a read-only production inventory check without installing anything.
 - `Clover.Pairing.Protocol.Tests`, `Clover.Pairing.Discovery.Tests`, `Clover.Pairing.State.Tests` and `Clover.Pairing.Window.Tests`: dedicated peer, native Windows and UI-controller harnesses.
+
+To run the Quit ordering regression in a scratch-only WinUI process (no installation, Explorer registration, or live peers), use a fresh `$scratch` directory:
+
+```powershell
+$fixture = (Resolve-Path apps/windows/Clover.Tray.Tests/native-quit-ordering.targets).Path
+dotnet publish apps/windows/Clover.Service -c Release -r win-x64 -warnaserror --artifacts-path "$scratch/build" -o "$scratch/publish" "-p:CustomAfterMicrosoftCommonTargets=$fixture"
+if ($LASTEXITCODE -ne 0) { throw 'Native Quit fixture publish failed' }
+foreach ($entry in 'confirmed-quit','stop-request','session-end') {
+    & "$scratch/publish/Clover.Service.exe" $entry "$scratch/$entry" | Write-Output
+    if ($LASTEXITCODE -ne 0) { throw "Native Quit fixture failed: $entry" }
+}
+```
 
 Run `dotnet run --project apps/windows/Clover.Pairing.Protocol.Tests -c Release -- --paired-lan` for ordinary pairing, the shared CLP1 vectors, replay, and A→C and C→A without B. On Windows this uses disposable DPAPI identities and Schannel over loopback. It does not verify host firewall behavior or physical network paths.
 

@@ -56,7 +56,8 @@ internal static class DeviceOverviewTls
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,
         Func<DeviceHardware?> collect, Func<Func<ValueTask>, ValueTask> publish,
-        CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null)
+        CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null, Func<bool>? mayPublishHardware = null,
+        Action? requirePublication = null)
     {
         using var tls = new SslStream(socket.GetStream());
         await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
@@ -76,12 +77,20 @@ internal static class DeviceOverviewTls
 
         ct.ThrowIfCancellationRequested();
         var hardware = collect();
-        var status = hardware is null ? DeviceOverviewStatus.InventoryUnavailable : DeviceOverviewStatus.Snapshot;
-        byte[] reply = DeviceOverviewWire.Encode(new(status, hardware));
         if (authorize(pin) != scope) throw new AuthenticationException("The device overview scope was retired.");
         ct.ThrowIfCancellationRequested();
-        await publish(() => tls.WriteAsync(tls.NegotiatedApplicationProtocol == V2
-            ? DeviceOverviewWire.AddOffers(reply, liveOffers?.Invoke() ?? []) : reply, ct)).ConfigureAwait(false);
+        await publish(() =>
+        {
+            if (mayPublishHardware?.Invoke() == false) hardware = null;
+            var status = hardware is null ? DeviceOverviewStatus.InventoryUnavailable : DeviceOverviewStatus.Snapshot;
+            var reply = DeviceOverviewWire.Encode(new(status, hardware));
+            if (tls.NegotiatedApplicationProtocol == V2)
+                reply = DeviceOverviewWire.AddOffers(reply, liveOffers?.Invoke() ?? []);
+            // Offer collection can run native scope checks. Recheck the owner after them.
+            requirePublication?.Invoke();
+            ct.ThrowIfCancellationRequested();
+            return tls.WriteAsync(reply, ct);
+        }).ConfigureAwait(false);
         await tls.ShutdownAsync().WaitAsync(ct).ConfigureAwait(false);
     }
 

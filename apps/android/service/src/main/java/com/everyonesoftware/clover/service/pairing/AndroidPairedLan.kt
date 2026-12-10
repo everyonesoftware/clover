@@ -17,6 +17,8 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 internal data class LearnedPairedDevice(val pin: String, val name: String, val verified: Boolean, val introducer: String? = null)
 
@@ -27,7 +29,27 @@ internal interface PairedLanSurface : AutoCloseable {
 internal class IntroducedApproval(val confirm: (PairingCancellation, PairingChallenge) -> Boolean,
     val received: (PairingCancellation, Exception?) -> Unit)
 
-/** One foreground Devices lifetime. A graph edge alone never writes direct trust. */
+/** Stop and the final publication of staged graph/trust bytes must have one ordering. */
+internal class PairedLanPublication {
+    private val gate = ReentrantLock(true)
+    private val open = AtomicBoolean(true)
+    val isOpen get() = open.get()
+
+    fun retire() = gate.withLock { open.compareAndSet(true, false) }
+
+    fun commit(recheck: () -> Unit, write: () -> Unit) = gate.withLock {
+        if (!isOpen) throw ConnectionRejected()
+        recheck()
+        write()
+    }
+
+    // Trust/store -> owner -> socket. The path callback only takes the socket gate;
+    // keep scope reads outside it, then order any recorded loss against the rename.
+    fun commitGraph(attempt: PairingCancellation, recheck: () -> Unit, write: () -> Unit) =
+        commit(recheck) { attempt.renameWhileSocketLive(write) }
+}
+
+/** One Devices or availability-service lifetime. A graph edge alone never writes direct trust. */
 @RequiresApi(29)
 internal class AndroidPairedLan(context: Context, private val overview: () -> ForegroundOverview?,
     private val changed: (List<LearnedPairedDevice>) -> Unit, private val approval: IntroducedApproval) : PairedLanSurface {
@@ -38,7 +60,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
     private val pairing = AndroidPairing(context)
     private val connections = ConnectionStore(context)
     private val store = PairedLanStore(File(context.noBackupFilesDir, "clover-paired-lan-v1"))
-    private val open = AtomicBoolean(true)
+    private val publication = PairedLanPublication()
     private val wakeQueued = AtomicBoolean()
     private val cancellation = PairingCancellation()
     private val blocked = ConcurrentHashMap.newKeySet<Network>()
@@ -72,8 +94,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
 
     private fun <T> withDirect(identity: DeviceIdentity, action: (List<PairingEnrollment>, String) -> T): T {
         requireOpen()
-        val current = DeviceIdentity.load(createIfMissing = false).fingerprint
-        if (!current.contentEquals(identity.fingerprint)) throw IOException("The local pairing identity changed.")
+        val current = verifyIdentity(identity)
         return trust.withPairedLanRoots({ current }) { direct ->
             if (direct.size > PairedLanWire.AUTHORS || direct.any { !PairedLanWire.validPin(it.peer.fingerprint) }) {
                 throw IOException("Invalid or oversized paired LAN direct-neighbor set.")
@@ -82,13 +103,22 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
         }
     }
 
+    private fun verifyIdentity(identity: DeviceIdentity): ByteArray = DeviceIdentity.load(createIfMissing = false).fingerprint.also {
+        if (!it.contentEquals(identity.fingerprint)) throw IOException("The local pairing identity changed.")
+    }
+
     private fun state(identity: DeviceIdentity, refresh: Boolean = false): State {
         val addresses = if (refresh) bindings().map { it.local } else emptyList()
         return withDirect(identity) { direct, pin ->
             val stored = store.read(identity.certificate)
             if (refresh && (direct.isNotEmpty() || stored.isNotEmpty())) {
                 val name = PeerLanPackets.displayName(listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" "))
-                store.local(identity.certificate, name, addresses, direct.mapTo(hashSetOf()) { it.peer.fingerprint }, identity::signPairedLan)
+                store.local(identity.certificate, name, addresses, direct.mapTo(hashSetOf()) { it.peer.fingerprint }, commit = { write ->
+                    publication.commit({
+                        verifyIdentity(identity)
+                        if (addresses.toSet() != bindings().mapTo(hashSetOf()) { it.local }) throw ConnectionRejected()
+                    }, write)
+                }, sign = identity::signPairedLan)
                 State(pin, direct, store.read(identity.certificate))
             } else State(pin, direct, stored)
         }
@@ -105,12 +135,12 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
             (target in current.roots || address in current.statements[target]?.addresses.orEmpty())
     }
 
-    private fun accept(identity: DeviceIdentity, remote: String, bundle: List<PairedLanStatement>, check: () -> Unit) =
+    private fun accept(identity: DeviceIdentity, remote: String, bundle: List<PairedLanStatement>,
+        attempt: PairingCancellation, check: () -> Unit) =
         withDirect(identity) { direct, _ ->
             check()
             store.merge(identity.certificate, direct.mapTo(hashSetOf()) { it.peer.fingerprint }, remote, bundle) { write ->
-                check()
-                write()
+                publication.commitGraph(attempt, { verifyIdentity(identity); check() }, write)
             }
         }
 
@@ -121,18 +151,18 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
     }
 
     private fun requireOpen() {
-        if (!open.get()) throw ConnectionRejected()
+        if (!publication.isOpen) throw ConnectionRejected()
     }
 
     private fun wake() {
-        if (open.get() && wakeQueued.compareAndSet(false, true)) worker.execute {
+        if (publication.isOpen && wakeQueued.compareAndSet(false, true)) worker.execute {
             wakeQueued.set(false)
             tick()
         }
     }
 
     private fun tick() {
-        if (!open.get()) return
+        if (!publication.isOpen) return
         try {
             if (watch == null) watch = observeOverviewNetworks(connectivity, blocked, ::wake)
             val identity = DeviceIdentity.load(createIfMissing = false)
@@ -196,7 +226,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
     }
 
     private fun show(devices: List<LearnedPairedDevice>) {
-        if (open.get() && view != devices) {
+        if (publication.isOpen && view != devices) {
             view = devices
             changed(devices)
         }
@@ -228,7 +258,9 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                             raw.connect(InetSocketAddress(remote, PairedLanProtocol.PORT), minOf(1_400L, remaining).toInt())
                             connected = true
                             PairedLanProtocol.client(raw, identity.keyManager(), identity.certificate, pin, { admit(identity, it) },
-                                ::scoped, { outgoing(identity, pin) }, { author, bundle -> accept(identity, author, bundle, ::scoped) })
+                                ::scoped, { outgoing(identity, pin) }, { author, bundle ->
+                                    accept(identity, author, bundle, attempt, ::scoped)
+                                })
                             if (!candidate(identity, pin, remote)) throw ConnectionRejected()
                             scoped()
                             Proof(remote, selected, SystemClock.elapsedRealtime() + 60_000)
@@ -254,7 +286,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
             lan.bind(remote, raw, attempt, ConnectionVerification(), expected = selected) { source, path ->
                 fun scoped() {
                     requireOpen()
-                    attempt.check()
+                    attempt.checkPublicationPath()
                     path()
                     if (scope(remote) != selected || raw.isClosed || raw.localAddress != source ||
                         (raw.isConnected && raw.inetAddress != remote)) throw ConnectionRejected()
@@ -291,33 +323,55 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
         fun authorized(state: State) = state.introduced(pin) &&
             (freshProof == null || (remote in state.statements[pin]?.addresses.orEmpty() && freshProof()))
         val name = PeerLanPackets.displayName(listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" "))
-        return IntroducedEnrollment(name, { candidate ->
-            candidate == pin && authorized(state(identity)) && legacy.read { identity }?.peer?.fingerprint != pin
-        }, { challenge ->
+        fun stillIntroduced() = authorized(state(identity)) && legacy.read { identity }?.peer?.fingerprint != pin
+        val watching = AtomicBoolean(true)
+        val authorizationWatch = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.ScheduledFuture<*>?>()
+        fun endWatch() {
+            watching.set(false)
+            authorizationWatch.getAndSet(null)?.cancel(false)
+        }
+        return IntroducedEnrollment(name, { candidate -> candidate == pin && stillIntroduced() }, { challenge ->
+            scoped()
+            if (!stillIntroduced()) throw ConnectionRejected()
             onPrompt()
+            // The user may never open the notification. Retire a revoked approval while it is
+            // waiting, independently of the paired-LAN round (which may be busy in another dial).
+            val watch = approvalWatch.scheduleWithFixedDelay({
+                if (!runCatching { scoped(); stillIntroduced() }.getOrDefault(false) && watching.compareAndSet(true, false)) {
+                    attempt.cancel()
+                }
+            }, 500, 500, TimeUnit.MILLISECONDS)
+            authorizationWatch.set(watch)
+            if (!watching.get()) endWatch()
             approval.confirm(attempt, challenge)
         }, { peer ->
+            endWatch() // The durable write below rechecks under the trust gate, before the local edge changes.
             withDirect(identity) { direct, local ->
                 if (peer.fingerprint != pin || !authorized(State(local, direct, store.read(identity.certificate)))) throw ConnectionRejected()
                 val legacyPeer = legacy.read { identity }?.peer
                 scoped()
                 // The trust gate excludes concurrent root and statement changes. The final scope
                 // callback runs after staging and just before the durable trust file is replaced.
-                trust.save(identity.fingerprint, peer, legacyPeer, recheck = {
-                    scoped()
-                    if (freshProof?.invoke() == false) throw ConnectionRejected()
+                trust.save(identity.fingerprint, peer, legacyPeer, commit = { write ->
+                    publication.commit({
+                        verifyIdentity(identity)
+                        scoped()
+                        if (freshProof?.invoke() == false) throw ConnectionRejected()
+                        // Cancellation wins before the final publication boundary; later loss is uncertain.
+                        attempt.publish {}
+                    }, write)
                 })
             }
-        })
+        }, ::endWatch)
     }
 
     private fun updateListeners(identity: DeviceIdentity?, current: List<AutomaticLanPath.Binding>) {
         listeners.entries.removeAll { (binding, listener) ->
             (binding !in current || listener.finished.isDone).also { if (it) listener.close() }
         }
-        if (identity == null || !open.get()) return
+        if (identity == null || !publication.isOpen) return
         for (binding in current.filterNot { it in listeners }) {
-            fun ready() = open.get() && binding.network !in blocked && binding in bindings()
+            fun ready() = publication.isOpen && binding.network !in blocked && binding in bindings()
             fun source(remote: InetAddress) = scope(remote)?.takeIf(binding::matches)
             val listener = ScopedRouteListener.openPairedLan(binding.local, binding.device, { source(it) != null }, ::ready) { socket, answer ->
                 val attempt = PairingCancellation()
@@ -328,7 +382,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                     attempt.run(socket, PairedLanProtocol.APPROVAL_MS + PairedLanProtocol.DEADLINE, { SocketTimeoutException() }) {
                         lan.monitorIngress(original, remote) { attempt.networkLost(ConnectionRejected()) }.use {
                             fun scoped() {
-                                attempt.check()
+                                attempt.checkPublicationPath()
                                 if (!ready() || source(remote) != original || socket.isClosed || socket.localAddress != binding.local) {
                                     throw ConnectionRejected()
                                 }
@@ -336,7 +390,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                             socket.soTimeout = PairedLanProtocol.DEADLINE.toInt()
                             PairedLanProtocol.server(socket, identity.keyManager(serveChecks = true), identity.certificate,
                                 { admit(identity, it) }, ::scoped, accept = { author, bundle, reply ->
-                                accept(identity, author, bundle, ::scoped)
+                                accept(identity, author, bundle, attempt, ::scoped)
                                 val response = outgoing(identity, author)
                                 answer { scoped(); reply(response) }
                             }, attempt = attempt, introduced = { pin, exchange ->
@@ -360,7 +414,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
     }
 
     override fun close() {
-        if (!open.compareAndSet(true, false)) return
+        if (!publication.retire()) return
         periodic.cancel(false)
         cancellation.cancel()
         operations.forEach { it.cancel() }
@@ -374,6 +428,8 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
 
     private companion object {
         val worker = ScheduledThreadPoolExecutor(1) { Thread(it, "clover-paired-lan").apply { isDaemon = true } }
+            .apply { removeOnCancelPolicy = true }
+        val approvalWatch = ScheduledThreadPoolExecutor(1) { Thread(it, "clover-introduced-authorization").apply { isDaemon = true } }
             .apply { removeOnCancelPolicy = true }
     }
 }

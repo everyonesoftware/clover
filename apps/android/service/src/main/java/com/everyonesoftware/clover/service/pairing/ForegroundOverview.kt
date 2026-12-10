@@ -1,6 +1,7 @@
 package com.everyonesoftware.clover.service.pairing
 
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
@@ -10,7 +11,7 @@ internal class OverviewListener(val finished: CompletableFuture<Unit>, private v
     override fun close() = release()
 }
 
-/** One resumed Devices surface. Nothing in this object is durable. */
+/** One scoped listener lifetime. Nothing in this object is durable. */
 internal class ForegroundOverview {
     private val active = AtomicBoolean(true)
     private val listeners = mutableSetOf<OverviewListener>()
@@ -20,6 +21,8 @@ internal class ForegroundOverview {
     val lanRecovery = CompletableFuture<LanRecovery?>()
     // Give an already-waiting retirement priority over later replies.
     private val publication = ReentrantLock(true)
+    private var hardwareAllowed = true
+    private var hardwareEpoch = 0L
     val isOpen: Boolean get() = active.get()
 
     /** Final foreground check and bounded frame write share the retirement gate. */
@@ -27,6 +30,15 @@ internal class ForegroundOverview {
         if (!isOpen) throw ConnectionRejected()
         answer()
     }
+
+    fun allowHardware(allowed: Boolean) = publication.withLock {
+        if (hardwareAllowed != allowed) {
+            hardwareAllowed = allowed
+            hardwareEpoch++
+        }
+    }
+
+    fun hardwareGrant(): Long? = publication.withLock { hardwareEpoch.takeIf { isOpen && hardwareAllowed } }
 
     fun own(listener: OverviewListener, offer: (() -> SavedConnection?)? = null) {
         val adopted = publication.withLock {
@@ -72,5 +84,10 @@ internal class ForegroundOverview {
         }
         lanRecovery.complete(null)
         return { retired.forEach { runCatching { it.close() } } }
+    }
+
+    companion object {
+        // Serialize listener release and startup across Activity/service ownership transfers.
+        val servingIo = Executors.newSingleThreadExecutor()
     }
 }

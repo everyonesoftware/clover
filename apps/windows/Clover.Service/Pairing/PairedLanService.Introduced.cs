@@ -29,7 +29,8 @@ internal sealed partial class PairedLanService
             return await PairedLanTls.RequestIntroducedAsync(socket, identity, pin,
                 () => RequireSocket(socket, binding, address, incoming: false, token),
                 tls => ExchangeIntroducedAsync(tls, active, identity, pin, false,
-                    () => RequireSocket(socket, binding, address, incoming: false, token), confirm, token, RequireVerified),
+                    () => RequireSocket(socket, binding, address, incoming: false, token),
+                    (challenge, approval, _) => confirm(challenge, approval), token, RequireVerified),
                 token).ConfigureAwait(false);
 
             void Validate() => UseGraph(token, (_, graph) =>
@@ -53,22 +54,22 @@ internal sealed partial class PairedLanService
         CancellationToken ct)
     {
         using var operation = ClaimIntroduced(ct, out var active, requireHandlers: true);
-        var handlers = active.Handlers!;
+        var broker = active.BackgroundApproval;
         bool prompted = false;
         PairingPeer? peer = null;
         Exception? error = null;
         try
         {
-            peer = await ExchangeIntroducedAsync(tls, active, identity, pin, true, requirePath, (challenge, token) =>
+            peer = await ExchangeIntroducedAsync(tls, active, identity, pin, true, requirePath, (challenge, token, requireLive) =>
             {
                 prompted = true;
-                return handlers.Confirm(challenge, token);
+                return broker is null ? active.Handlers!.Confirm(challenge, token) : broker.WaitAsync(challenge, token, requireLive);
             }, operation.Token).ConfigureAwait(false);
         }
         catch (Exception failure) when (Expected(failure)) { error = failure; throw; }
         finally
         {
-            try { if (prompted) handlers.Settled(peer, error); }
+            try { if (prompted) (broker?.Settled ?? active.Handlers!.Settled)(peer, error); }
             finally { ReleaseIntroduced(); }
         }
     }
@@ -78,7 +79,8 @@ internal sealed partial class PairedLanService
         lock (foregroundGate)
         {
             ct.ThrowIfCancellationRequested();
-            if (introducedBusy || foreground is not { } current || requireHandlers && current.Handlers is null)
+            var current = !requireHandlers || foreground?.Handlers is not null ? foreground : background;
+            if (introducedBusy || current is null || requireHandlers && current.Handlers is null && current.BackgroundApproval is null)
                 throw new AuthenticationException("Devices is not available for introduced pairing.");
             var operation = CancellationTokenSource.CreateLinkedTokenSource(ct, current.Life.Token);
             introducedBusy = true;
@@ -102,7 +104,7 @@ internal sealed partial class PairedLanService
     }
 
     private async Task<PairingPeer> ExchangeIntroducedAsync(SslStream tls, ForegroundChecks active, X509Certificate2 identity,
-        string pin, bool receiver, Action requirePath, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
+        string pin, bool receiver, Action requirePath, Func<PairingChallenge, CancellationToken, Action, Task<bool>> confirm,
         CancellationToken ct, Action<PairedLanStore.View>? requireVerified = null)
     {
         using var session = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -136,10 +138,46 @@ internal sealed partial class PairedLanService
             approvalStarted = true;
             hello.CancelAfter(Timeout.InfiniteTimeSpan);
             Check();
-            if (!await confirm(challenge, approval).ConfigureAwait(false)) return false;
+            if (active.BackgroundApproval is not null ? !await ConfirmWhileLive(challenge, approval).ConfigureAwait(false)
+                : !await confirm(challenge, approval, Check).ConfigureAwait(false)) return false;
             approval.ThrowIfCancellationRequested();
             Check();
             return true;
+        }
+
+        async Task<bool> ConfirmWhileLive(PairingChallenge challenge, CancellationToken approval)
+        {
+            using var pending = CancellationTokenSource.CreateLinkedTokenSource(approval);
+            Exception? retirement = null;
+            var monitor = MonitorAsync();
+            try { return await confirm(challenge, pending.Token, Check).ConfigureAwait(false); }
+            catch (OperationCanceledException) when (Volatile.Read(ref retirement) is not null)
+            {
+                throw new IOException("Introduced pairing lost its authorization or scoped LAN path.", retirement);
+            }
+            finally
+            {
+                pending.Cancel();
+                await monitor.ConfigureAwait(false);
+            }
+
+            async Task MonitorAsync()
+            {
+                try
+                {
+                    while (true)
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(1), pending.Token).ConfigureAwait(false);
+                        Check();
+                    }
+                }
+                catch (Exception failure) when (Expected(failure))
+                {
+                    if (pending.IsCancellationRequested) return;
+                    Volatile.Write(ref retirement, failure);
+                    pending.Cancel();
+                }
+            }
         }
         void Save(PairingPeer peer)
         {

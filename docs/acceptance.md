@@ -11,6 +11,16 @@ Use two Windows PCs and a physical Android phone on an isolated test profile and
 - [ ] Restart and verify durable introductions. Forget a direct pairing on a disposable profile and check propagation: a peer without a remaining trusted path disappears; an alternate path may keep it listed. Reject older or forged updates; seeing a device does not prove reachability.
 - [ ] With the introducer still offline and Devices open at both introduced endpoints, select the learned peer and verify its introducer and LAN status. Press **Pair** from the device-name row. Confirm on one side and cancel on the other: neither device should become paired and both should still show the introduction. Retry, compare and approve the code on both devices; confirm the ordinary paired-device UI replaces the introduction on both, survives restart, and uses normal overview and route recovery. Repeat with the other platform initiating on disposable profiles. Do not approve a mismatched code or treat an uncertain acknowledgement as successful pairing.
 
+## Background availability (physical acceptance pending)
+
+Use the same isolated LAN and disposable profiles as above, with both apps on the candidate build and no direct pairing between the endpoints. See the [background availability contract](../contracts/background-availability.md). Keep the introducer offline after both endpoints have learned each other. Stage or reset only the disposable pairing state between directions; firmware, personal pairings, and firewall policy are not part of this test.
+
+- [ ] Enable **Keep Clover available** on the Pixel and return to the phone's home screen. Initiate from Framework. Require one generic notification on the Pixel, no unsolicited activity launch, no code in the notification, and no trust saved before both approve the matching code.
+- [ ] On disposable profiles, reverse the direction with Framework's Devices window closed and its tray process running. Require the Windows notification to open the exact live confirmation. Check ordinary paired-device views and durable trust on both endpoints after approval.
+- [ ] Approve on just one side and let the other request expire or decline. Neither endpoint should save trust. Tap a stale notification while a new request exists, send an unknown-peer attempt, and retry rapidly from an authorized peer. Require no wrong-session prompt, no unknown-peer notification, and bounded repeat notifications.
+- [ ] As directly paired peers, verify reachability and recover a route while the receiver's UI is closed. With background hardware sharing off, require no inventory data; enable it and require the snapshot from that receiver only. An introduced but unpaired peer must never receive a snapshot.
+- [ ] Stop Android availability, quit Windows Clover, remove the route, and revoke a disposable pairing in separate in-flight cases. Require retirement of the relevant work, no stale notification activation or new trust from a retired request, and preservation of unrelated pairings and routes. Check notification denial and an Android idle period separately; don't treat an ongoing notification as proof of connectivity.
+
 ## Historical storage acceptance (retired)
 
 These were the original success criteria for the retired storage work, and are not active build or release gates.

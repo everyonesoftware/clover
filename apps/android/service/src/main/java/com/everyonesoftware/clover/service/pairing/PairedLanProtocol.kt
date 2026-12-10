@@ -12,7 +12,8 @@ import javax.net.ssl.SSLSocket
 import javax.net.ssl.X509KeyManager
 
 internal class IntroducedEnrollment(val name: String, val admits: (String) -> Boolean,
-    val confirm: (PairingChallenge) -> Boolean, val save: (PairingPeer) -> Unit)
+    val confirm: (PairingChallenge) -> Boolean, val save: (PairingPeer) -> Unit,
+    val finished: () -> Unit = {})
 
 /** Application framing runs only inside the exact-leaf mutual TLS transport. */
 @RequiresApi(29)
@@ -98,7 +99,10 @@ internal object PairedLanProtocol {
                     approvalDeadline = timer.schedule({ attempt.networkLost(SocketTimeoutException("Pairing timed out.")) },
                         APPROVAL_MS, TimeUnit.MILLISECONDS)
                 }, ::current, scoped, enrollment.confirm, enrollment.save)
-        } finally { approvalDeadline?.cancel(false) }
+        } finally {
+            approvalDeadline?.cancel(false)
+            enrollment.finished()
+        }
     }
 
     private fun shortPhase(attempt: PairingCancellation, exchange: (() -> Unit) -> Unit) {

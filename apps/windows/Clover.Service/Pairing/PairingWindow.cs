@@ -15,17 +15,20 @@ internal sealed partial class PairingWindow : IDisposable
     private readonly PairingWindowController controller;
     private readonly Func<bool> running;
     private readonly Action quit;
+    private readonly TrayDeviceOverview? overview;
     private CloverUpdateSettings? updates;
     private Func<bool>? backFromSettings;
     private Window? window;
     private bool disposed;
 
-    internal PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running, Action quit)
+    internal PairingWindow(PairingManager pairing, Action<Action> post, Func<bool> running, Action quit, TrayDeviceOverview? overview = null)
     {
         this.running = running;
         this.quit = quit;
+        this.overview = overview;
         view = new DevicesView(() => window is { } owner ? WindowNative.GetWindowHandle(owner) : 0);
-        controller = new(pairing, view, post, running, overviewFactory: pairing.OpenDeviceOverview, learned: pairing.PairedLan);
+        controller = new(pairing, view, post, running,
+            overviewFactory: overview is null ? pairing.OpenDeviceOverview : overview.OpenView, learned: pairing.PairedLan);
     }
 
     internal void Show(TrayWin32.Point anchor)
@@ -93,12 +96,51 @@ internal sealed partial class PairingWindow : IDisposable
             controller.SetMinimized(owner.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized });
     }
 
+    internal async Task<bool> ConfirmBackgroundIntroducedAsync(TrayWin32.Point anchor, IntroducedCodePresentation presentation, CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || !PairingNotifications.OnInteractiveDesktop()) return false;
+        Show(anchor);
+        if (window is not { Content: FrameworkElement root } owner) return false;
+        backFromSettings?.Invoke();
+        if (!root.IsLoaded)
+        {
+            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            RoutedEventHandler loaded = (_, _) => ready.TrySetResult();
+            root.Loaded += loaded;
+            try { await ready.Task.WaitAsync(ct); }
+            finally { root.Loaded -= loaded; }
+        }
+        if (!ReferenceEquals(window, owner) || ct.IsCancellationRequested || !PairingNotifications.OnInteractiveDesktop()) return false;
+        bool approved = await controller.ConfirmBackgroundIntroducedAsync(presentation, ct);
+        return approved && PairingNotifications.OnInteractiveDesktop();
+    }
+
+    internal void CompleteBackgroundIntroduced(PairingPeer? peer, Exception? failure) =>
+        controller.CompleteBackgroundIntroduced(peer, failure);
+
     private void BindSettings(FrameworkElement root)
     {
         var devices = (Grid)root.FindName("DevicesSection");
         var settings = (ScrollViewer)root.FindName("SettingsSection");
         var open = (Button)root.FindName("SettingsButton");
         var back = (Button)root.FindName("BackToDevices");
+        var sharing = (ToggleSwitch)root.FindName("BackgroundHardwareSharing");
+        var sharingStatus = (TextBlock)root.FindName("BackgroundHardwareStatus");
+        sharing.IsEnabled = overview is not null;
+        if (overview is { } availability)
+        {
+            sharing.IsOn = availability.BackgroundHardware;
+            bool restoring = false;
+            sharing.Toggled += (_, _) =>
+            {
+                if (restoring) return;
+                if (availability.SetBackgroundHardware(sharing.IsOn)) { sharingStatus.Text = ""; return; }
+                restoring = true;
+                sharing.IsOn = availability.BackgroundHardware;
+                restoring = false;
+                sharingStatus.Text = "Couldn’t save the hardware sharing setting.";
+            };
+        }
         updates = new CloverUpdateSettings(root, running, quit);
         backFromSettings = () =>
         {

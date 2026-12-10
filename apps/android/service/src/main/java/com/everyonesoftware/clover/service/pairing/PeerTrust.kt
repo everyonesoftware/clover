@@ -18,10 +18,10 @@ internal data class PairingDevices(val peers: List<PairingPeer>, val peerStoreUn
 
 internal class PeerTrust private constructor(
     private val open: () -> InputStream?,
-    private val publish: ((OutputStream) -> Unit, () -> Unit) -> Unit,
+    private val publish: ((OutputStream) -> Unit, (() -> Unit) -> Unit) -> Unit,
 ) {
     constructor(open: () -> InputStream?, publish: ((OutputStream) -> Unit) -> Unit) :
-        this(open, { encode, recheck -> publish { stream -> encode(stream); recheck() } })
+        this(open, { encode, commit -> commit { publish(encode) } })
     constructor(context: Context) : this(AtomicPeerTrust(File(context.noBackupFilesDir, "clover-peer-trust-v1")))
     private constructor(file: AtomicPeerTrust) : this(file::open, file::publish)
 
@@ -75,14 +75,14 @@ internal class PeerTrust private constructor(
         if (peers.any { it.fingerprint == legacy?.fingerprint }) throw duplicate()
     }
 
-    fun save(identity: ByteArray, peer: PairingPeer, legacy: PairingPeer?, recheck: () -> Unit = {}): PairingEnrollment = synchronized(lock) {
+    fun save(identity: ByteArray, peer: PairingPeer, legacy: PairingPeer?, commit: (() -> Unit) -> Unit = { it() }): PairingEnrollment = synchronized(lock) {
         val peers = enrollments { identity }
         // The discovery result may be stale. Recheck both stores at publication.
         if (peer.fingerprint == legacy?.fingerprint || peers.any { it.peer.fingerprint in setOf(peer.fingerprint, legacy?.fingerprint) }) {
             throw duplicate()
         }
         val enrollment = PairingEnrollment(peer, identity.hex(), UUID.randomUUID())
-        write(identity, peers + enrollment, recheck)
+        write(identity, peers + enrollment, commit)
         enrollment
     }
 
@@ -96,8 +96,8 @@ internal class PeerTrust private constructor(
         removed
     }
 
-    private fun write(identity: ByteArray, peers: List<PairingEnrollment>, recheck: () -> Unit = {}) {
-        publish({ PeerTrustRecord.write(it, identity, peers) }, recheck)
+    private fun write(identity: ByteArray, peers: List<PairingEnrollment>, commit: (() -> Unit) -> Unit = { it() }) {
+        publish({ PeerTrustRecord.write(it, identity, peers) }, commit)
         // AtomicFile.finishWrite logs some errors rather than throwing them.
         if (open()?.use { PeerTrustRecord.read(it, identity) } != peers) throw IOException("Could not save peer trust.")
     }
@@ -116,17 +116,16 @@ private class AtomicPeerTrust(private val base: File) {
         null
     }
 
-    fun publish(encode: (OutputStream) -> Unit, recheck: () -> Unit) {
+    fun publish(encode: (OutputStream) -> Unit, commit: (() -> Unit) -> Unit) {
         val stream = file.startWrite()
         try {
             encode(stream)
             stream.fd.sync()
-            recheck()
+            commit { file.finishWrite(stream) }
         } catch (e: Exception) {
             file.failWrite(stream)
             throw e
         }
-        file.finishWrite(stream)
     }
 }
 

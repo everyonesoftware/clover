@@ -117,7 +117,7 @@ class PairedLanDeviceTest {
         try {
             val store = PairedLanStore(file)
             val addr = InetAddress.getByAddress(byteArrayOf(10, 0, 2, 16))
-            val packet = store.local(identity.certificate, "Protected Android", listOf(addr), setOf(b), identity::signPairedLan)
+            val packet = store.local(identity.certificate, "Protected Android", listOf(addr), setOf(b), sign = identity::signPairedLan)
             assertArrayEquals(packet.bytes(), PairedLanStore(file).read(identity.certificate).getValue(a).bytes())
             val other = PairedLanWire.signed(PairedLanWire.body(leaf, 1, "Fixture", emptyList(), setOf(a))) { bytes ->
                 Signature.getInstance("SHA256withRSA/PSS").run { initSign(fixtureKey); update(bytes); sign() }

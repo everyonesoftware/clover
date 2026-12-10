@@ -25,11 +25,12 @@ internal sealed partial class PairedLanService : IPairedLanDevices
     private PublishedDevices devices = new([], null);
     private static readonly TimeSpan Interval = TimeSpan.FromSeconds(3);
     internal sealed record VerifiedPath(PairingEndpoint Endpoint, IPAddress Address, long At);
-    internal sealed class ForegroundChecks(IntroducedPairingHandlers? handlers)
+    internal sealed class ForegroundChecks(IntroducedPairingHandlers? handlers, BackgroundPairingApproval? background = null)
     {
         // A worker can finish after retirement, but only this session owns its evidence.
         internal CancellationTokenSource Life { get; } = new();
         internal IntroducedPairingHandlers? Handlers { get; } = handlers;
+        internal BackgroundPairingApproval? BackgroundApproval { get; } = background;
         internal ConcurrentDictionary<string, VerifiedPath> Verified { get; } = new(StringComparer.Ordinal);
     }
     private sealed record PublishedDevices(PairedLanDevice[] Rows, ForegroundChecks? Foreground);
@@ -61,8 +62,7 @@ internal sealed partial class PairedLanService : IPairedLanDevices
         Changed?.Invoke();
     }
 
-    // The tray owns both loops. Only the outbound loop depends on the Devices
-    // page; the responder keeps serving scoped, authorized requests when hidden.
+    // The tray owns both loops. Devices still owns its own explicit pairing work.
     internal async Task RunServiceAsync(Action ready, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
@@ -78,6 +78,7 @@ internal sealed partial class PairedLanService : IPairedLanDevices
         finally
         {
             SetDevicesAvailable(false);
+            SetBackgroundApproval(null);
             Publish([]);
         }
     }
@@ -194,18 +195,19 @@ internal sealed partial class PairedLanService : IPairedLanDevices
     {
         while (!ct.IsCancellationRequested)
         {
-            await RunForegroundAsync(SyncRoundAsync, ct).ConfigureAwait(false);
+            await RunForegroundAsync(SyncRoundAsync, ct, allowBackground: true).ConfigureAwait(false);
             await Task.Delay(Interval, ct).ConfigureAwait(false);
         }
     }
 
-    internal async Task RunForegroundAsync(Func<ForegroundChecks, CancellationToken, Task> run, CancellationToken ct)
+    internal async Task RunForegroundAsync(Func<ForegroundChecks, CancellationToken, Task> run, CancellationToken ct,
+        bool allowBackground = false)
     {
         ForegroundChecks active;
         CancellationTokenSource round;
         lock (foregroundGate)
         {
-            if (foreground is not { } current) return;
+            if ((foreground ?? (allowBackground ? background : null)) is not { } current) return;
             active = current;
             round = CancellationTokenSource.CreateLinkedTokenSource(ct, active.Life.Token);
         }
@@ -374,7 +376,8 @@ internal sealed partial class PairedLanService : IPairedLanDevices
         Changed?.Invoke();
     }
 
-    private bool IsCurrent(ForegroundChecks active) => ReferenceEquals(active, Volatile.Read(ref foreground));
+    private bool IsCurrent(ForegroundChecks active) => ReferenceEquals(active,
+        active.BackgroundApproval is not null ? Volatile.Read(ref background) : Volatile.Read(ref foreground));
     private static IOException LostPath() => new("A unique physical on-link LAN path is not available.");
     private static bool Expected(Exception failure) => failure is IOException or InvalidDataException or SocketException or
         NetworkInformationException or AuthenticationException or CryptographicException or UnauthorizedAccessException or

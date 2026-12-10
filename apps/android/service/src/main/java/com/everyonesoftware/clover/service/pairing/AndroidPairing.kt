@@ -229,7 +229,7 @@ internal class AndroidPairing(context: Context) {
                             enrolled[pin]?.takeIf { session.isOpen }?.let { enrollment ->
                                 runCatching { withOverviewEnrollment(enrollment, identity) { enrollment.peer } }.getOrNull()
                             }
-                        }, collect = collect, offers = session::ownedOffers) { peer, answer ->
+                        }, collect = collect, offers = session::ownedOffers, hardwareGrant = session::hardwareGrant) { peer, answer ->
                         synchronized(replyGate) {
                             withOverviewEnrollment(enrolled.getValue(peer.fingerprint), identity) {
                                 withPath {

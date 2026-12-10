@@ -150,13 +150,15 @@ internal object DeviceOverview {
     }
 
     fun respond(input: InputStream, output: OutputStream, network: UUID, collect: () -> DeviceHardware?,
-        offers: (() -> List<SavedConnection>)? = null, authorized: (() -> Unit) -> Unit) {
+        offers: (() -> List<SavedConnection>)? = null, hardwareGrant: () -> Long? = { 0L }, authorized: (() -> Unit) -> Unit) {
         for (expected in request(network)) if (input.read() != (expected.toInt() and 255)) throw ConnectionRejected()
-        authorized {} // Verify the same live enrollment, path and foreground before and after collection.
-        val reading = collect()
+        var grant: Long? = null
+        authorized { grant = hardwareGrant() } // Same enrollment, path and lifetime before and after collection.
+        val reading = if (grant != null && hardwareGrant() == grant) collect() else null
         val frame = try { encode(reading) } catch (_: ConnectionRejected) { encode(null) }
         authorized {
-            output.write(if (offers == null) frame else encodeRecovery(frame, offers()))
+            val available = if (grant != null && hardwareGrant() == grant) frame else encode(null)
+            output.write(if (offers == null) available else encodeRecovery(available, offers()))
             output.flush()
         }
     }

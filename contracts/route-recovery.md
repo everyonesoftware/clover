@@ -1,5 +1,7 @@
 # Foreground paired route recovery
 
+This describes the original Devices-owned recovery lifetime. [Background availability](background-availability.md) extends that lifetime where supported without changing authentication, scope, or framing.
+
 Devices remain identified by the existing directly paired TLS leaves and enrollment generation (and the exact legacy network UUID where applicable), not addresses. Recovery does not enroll, rotate pins, grant file access, or run in the background. Each direction stores and reports its own connections. This contract targets the IPv4 transports Clover can safely scope today; it is not a promise of arbitrary VPN, DNS, relay, or background availability.
 
 ## Discovery and verification

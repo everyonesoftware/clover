@@ -20,7 +20,7 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.security.cert.X509Certificate
 
 /** Separate durability namespace. Reading or writing it never opens the retired roster file. */
-internal class PairedLanStore(private val open: () -> InputStream?, private val publish: ((OutputStream) -> Unit) -> Unit,
+internal class PairedLanStore(private val open: () -> InputStream?, private val publish: ((OutputStream) -> Unit, (() -> Unit) -> Unit) -> Unit,
     private val openMarker: () -> InputStream?, private val publishMarker: (ByteArray) -> Unit,
     private val syncDirectory: () -> Unit = {}) {
     @RequiresApi(27)
@@ -28,14 +28,14 @@ internal class PairedLanStore(private val open: () -> InputStream?, private val 
     constructor(base: File, syncDirectory: (File) -> Unit) : this(
         PairedLanFile(base), PairedLanFile(File("$base.initialized")), { syncDirectory(base.absoluteFile.parentFile!!) })
     private constructor(file: PairedLanFile, marker: PairedLanFile, syncDirectory: () -> Unit) : this(
-        file::open, file::publish, marker::open, { pin -> marker.publish { it.write(pin) } }, syncDirectory)
+        file::open, file::publish, marker::open, { pin -> marker.publish({ it.write(pin) }) { it() } }, syncDirectory)
 
     fun read(leaf: X509Certificate): Map<String, PairedLanStatement> = synchronized(gate) {
         read(sha256(leaf.encoded).hex())
     }
 
     fun local(leaf: X509Certificate, name: String, addresses: List<InetAddress>, roots: Set<String>,
-        sign: (ByteArray) -> ByteArray): PairedLanStatement = synchronized(gate) {
+        commit: (() -> Unit) -> Unit = { it() }, sign: (ByteArray) -> ByteArray): PairedLanStatement = synchronized(gate) {
         val pin = sha256(leaf.encoded).hex()
         val current = read(pin)
         val previous = current[pin]
@@ -47,7 +47,7 @@ internal class PairedLanStore(private val open: () -> InputStream?, private val 
             PairedLanWire.body(leaf, sequence + 1, name, addresses, roots)
         }
         val statement = PairedLanWire.signed(body, sign)
-        save(pin, current + (pin to statement))
+        save(pin, current + (pin to statement), commit)
         statement
     }
 
@@ -63,10 +63,10 @@ internal class PairedLanStore(private val open: () -> InputStream?, private val 
         val after = PairedLanGraph.members(next, pin, roots)
         if (remote !in after) {
             // Preserve authenticated withdrawals and their replay floors, but not new membership from a rejected exchange.
-            if (before.containsAll(after) && next != current) commit { save(pin, next) }
+            if (before.containsAll(after) && next != current) save(pin, next, commit)
             throw IOException("Paired LAN peer is no longer authorized.")
         }
-        if (next != current) commit { save(pin, next) }
+        if (next != current) save(pin, next, commit)
         next
     }
 
@@ -106,14 +106,14 @@ internal class PairedLanStore(private val open: () -> InputStream?, private val 
         }
     }
 
-    private fun save(pin: String, statements: Map<String, PairedLanStatement>) {
+    private fun save(pin: String, statements: Map<String, PairedLanStatement>, commit: (() -> Unit) -> Unit) {
         val marker = readMarker(pin)
-        publish { output ->
+        publish({ output ->
             val data = DataOutputStream(output)
             data.writeInt(MAGIC)
             data.write(pin.unhex())
             PairedLanWire.writeBundle(data, statements.values)
-        }
+        }, commit)
         val durable = readState(pin)
         if (durable == null || durable.keys != statements.keys || durable.any { (key, value) ->
                 !value.bytes().contentEquals(statements.getValue(key).bytes())
@@ -144,13 +144,13 @@ private class PairedLanFile(private val base: File) {
         }
     }
 
-    fun publish(encode: (OutputStream) -> Unit) {
+    fun publish(encode: (OutputStream) -> Unit, commit: (() -> Unit) -> Unit) {
         try {
             FileOutputStream(stage).use { stream ->
                 encode(stream)
                 stream.fd.sync()
             }
-            Files.move(stage.toPath(), base.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
+            commit { Files.move(stage.toPath(), base.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) }
         } finally {
             stage.delete()
         }

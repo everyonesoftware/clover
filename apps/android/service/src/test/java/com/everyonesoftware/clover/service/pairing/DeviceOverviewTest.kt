@@ -10,6 +10,29 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class DeviceOverviewTest {
+    @Test fun backgroundHardwareOffSkipsCollectionButStillReturnsRecoveryOffers() {
+        val session = ForegroundOverview().apply { allowHardware(false) }
+        val route = SavedConnection(PairingMode.LAN, "192.168.1.9", DeviceOverview.PORT)
+        val network = UUID(0, 0)
+        val output = ByteArrayOutputStream()
+        DeviceOverview.respond(DeviceOverview.request(network).inputStream(), output, network,
+            collect = { error("Hardware opt-out must skip collection") }, offers = { listOf(route) },
+            hardwareGrant = session::hardwareGrant, authorized = session::publish)
+        assertEquals(OverviewReply.InventoryUnavailable to listOf(route), DeviceOverview.receiveRecovery(output.toByteArray().inputStream()))
+    }
+
+    @Test fun hardwareGrantRetiredDuringCollectionCannotPublishEvenIfReenabled() {
+        val session = ForegroundOverview()
+        val network = UUID(0, 0)
+        val output = ByteArrayOutputStream()
+        DeviceOverview.respond(DeviceOverview.request(network).inputStream(), output, network, collect = {
+            session.allowHardware(false)
+            session.allowHardware(true)
+            DeviceHardware(model = "Retired reading")
+        }, hardwareGrant = session::hardwareGrant, authorized = session::publish)
+        assertEquals(OverviewReply.InventoryUnavailable, DeviceOverview.receive(output.toByteArray().inputStream()))
+    }
+
     @Test fun overviewV2MatchesSharedRecoveryFrames() {
         val source = File(checkNotNull(System.getProperty("clover.routeVectors"))).readText()
         fun field(name: String) = Regex("\"$name\"\\s*:\\s*\"([^\"]+)\"").find(source)!!.groupValues[1]

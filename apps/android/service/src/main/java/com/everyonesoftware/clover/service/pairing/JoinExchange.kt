@@ -143,13 +143,13 @@ internal class PairingCancellation {
     fun cancel() = stop(CancellationException("Pairing was cancelled."))
     fun networkLost(reason: IOException? = null) {
         val loss = reason ?: IOException("The selected pairing VPN path changed or was lost.")
-        // A live path can disappear and return while an irrevocable write is waiting at its final gate.
-        lostNetwork.compareAndSet(null, loss)
-        stop(loss)
+        stop(loss, networkLoss = loss)
     }
     fun checkNetwork() { lostNetwork.get()?.let { throw it } }
-    private fun stop(reason: Throwable) {
+    private fun stop(reason: Throwable, networkLoss: IOException? = null) {
         val accepted = synchronized(publicationGate) {
+            // Remember a loss even if the path returns or an irrevocable write has already started.
+            if (networkLoss != null) lostNetwork.compareAndSet(null, networkLoss)
             if (publicationStarted) {
                 if (lateStop == null) lateStop = reason
                 false
@@ -166,6 +166,12 @@ internal class PairingCancellation {
         check()
         checkNetwork()
         lateStop?.let { throw it }
+    }
+
+    /** Only the final atomic rename belongs here; stage, sync and live scope reads stay outside. */
+    fun renameWhileSocketLive(rename: () -> Unit) = synchronized(publicationGate) {
+        checkPublicationPath()
+        rename()
     }
 
     /** Cancellation and publication compete here. Never hold the gate during disk I/O:

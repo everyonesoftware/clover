@@ -191,6 +191,11 @@
       <TextBlock Text="Settings" FontSize="26" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}"
                  AutomationProperties.HeadingLevel="Level1" />
       <ContentControl x:Name="UpdatesHost" IsTabStop="False" HorizontalContentAlignment="Stretch" />
+      <ToggleSwitch x:Name="BackgroundHardwareSharing" Header="Share hardware details in the background" />
+      <TextBlock Text="Allow directly paired devices to read hardware details while Clover runs in the tray. This does not share files."
+                 TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
+      <TextBlock x:Name="BackgroundHardwareStatus" AutomationProperties.LiveSetting="Polite"
+                 TextWrapping="Wrap" Style="{StaticResource ServiceLabel}" />
        <ContentControl x:Name="ChangelogStagingHost" Visibility="Collapsed" IsTabStop="False">
          <Expander x:Name="WhatsNew" IsExpanded="False">
           <Expander.Header><Grid ColumnSpacing="16"><Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions><TextBlock Text="What’s new" FontWeight="SemiBold"/><TextBlock x:Name="ChangeCount" Grid.Column="1" FontSize="12" VerticalAlignment="Center"/></Grid></Expander.Header>

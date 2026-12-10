@@ -172,12 +172,13 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun serveOverview(socket: Socket, key: X509KeyManager, certificate: X509Certificate, cancellation: PairingCancellation,
         peerForPin: (String) -> PairingPeer?, collect: () -> DeviceHardware?, offers: () -> List<SavedConnection> = { emptyList() },
+        hardwareGrant: () -> Long? = { 0L },
         recheck: (PairingPeer, () -> Unit) -> Unit) {
         serve(socket, key, certificate, cancellation, overviewProtocols(), DeviceOverview.DEADLINE_MS,
             { peerForPin(it.hex()) != null }) { tls, pin ->
             val peer = peerForPin(pin.hex()) ?: throw ConnectionRejected()
             val readOffers = offers.takeIf { tls.applicationProtocol == DeviceOverview.RECOVERY_ALPN }
-            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect, readOffers) { answer ->
+            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect, readOffers, hardwareGrant) { answer ->
                 recheck(peer) { cancellation.check(); answer() }
             }
         }

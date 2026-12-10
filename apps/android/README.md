@@ -39,8 +39,9 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater restart **5**, pairing UI and socket
-fixtures **40**, empty mesh join UI **1**, and overview routes **7**, plus scoped mDNS **1** on API 34 and
-later. It never approves an installation prompt. Native hardware and two-device
+fixtures **40**, empty mesh join UI **1**, paired LAN **2**, overview routes **7**,
+background availability **1**, and background introduced pairing **2**, plus scoped
+mDNS **1** on API 34 and later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
 
 ## Release build
@@ -89,16 +90,23 @@ a separate pinned TLS endpoint. Saved LAN hostnames are resolved only on eligibl
 Wi-Fi or Ethernet networks; Tailscale still requires an IPv4 literal. The receiving
 device does not need a saved route back, but it must authenticate the enrolled requester and
 verify the live path. Android will not accept a request where it cannot enforce
-the required interface binding. Leaving Devices or pausing stops serving; pending
-replies are rechecked against the original enrollment, live path and foreground
-lifetime before publication. A bounded TLS write that already started may finish
-before the foreground session retires.
+the required interface binding. By default leaving Devices or pausing stops serving.
+Pending replies are rechecked against the original enrollment, live path, serving
+lifetime and hardware grant before publication.
+
+In **Settings**, choose **Keep Clover available** to keep existing paired connectivity
+and route recovery available when Devices is not open. Clover requires notification
+access, including pairing alerts. Its ongoing notification has a **Stop** action;
+Clover does not start itself again. Separately enable **Share hardware details in the
+background** to allow direct peers to read hardware while Devices is not open.
+With this off, authenticated recovery still works without collecting hardware details.
+A disconnected network or Android suspension can make Clover unreachable.
 
 Pairing requires Android 10 or later. Open **Clover** on Android and open Clover from the system tray on Windows.
 
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. If neither device can receive requests over LAN, try a QR invitation on an available transport. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then tries LAN and eligible Tailscale endpoints, and saves only the routes it verified from that device. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. The nearby list still discovers peers over LAN only; existing pairings are not backfilled.
 
-An introduced device with a verified direct LAN connection has a **Pair** action next to its name. Keep Clover **Devices** open on both devices and confirm the same six digits. This uses the verified LAN address only; a failed attempt does not fall back to discovery or another pairing method. **Introduced by** identifies the saved peer on the shortest trusted introduction path, not a relay. After confirmed pairing the device appears as an ordinary paired device without the introduction label.
+An introduced device with a verified direct LAN connection has a **Pair** action next to its name. Open **Devices** to initiate. The receiver can keep **Devices** open or, if it opted in to background availability, tap the private Clover pairing request notification to review the pending code. Both people must still approve the same six digits. New-device pairing still requires **Add Device**. Introduced pairing uses the verified LAN address only; a failed attempt does not fall back to discovery or another pairing method. **Introduced by** identifies the saved peer on the shortest trusted introduction path, not a relay. After confirmed pairing the device appears as an ordinary paired device without the introduction label.
 
 If nearby discovery is unavailable, choose **Show QR code** on one device and **Scan QR code** on the other, both from **Add device**. The code expires within two minutes and can be used only once. Clover tries scoped Wi-Fi/Ethernet first, then an eligible active Tailscale route if it cannot reach the first endpoint before authentication. Both devices still need to approve the same six digits. A failed or rejected QR attempt does not trigger any other enrollment method.
 
@@ -137,8 +145,8 @@ device from a direct local network connection that passed a mutual identity
 check. Devices learned this way do not receive hardware overview, saved-route
 management, or other direct-pair permissions.
 
-Android exchanges signed pairing statements only while Devices is in the
-foreground and only on a scoped Wi-Fi or Ethernet path. Android requires TLS 1.3
+Android exchanges signed pairing statements while Devices is in the foreground
+or background availability is active, and only on a scoped Wi-Fi or Ethernet path. Android requires TLS 1.3
 for these exchanges; if the platform cannot safely bind an inbound listener,
 it may still make outgoing checks. Forgetting a pairing changes the local trust
 graph; it does not remove the other device from someone else's pairings or

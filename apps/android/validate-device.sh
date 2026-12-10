@@ -66,6 +66,10 @@ if [[ ! "$sdk" =~ ^[0-9]+$ ]]; then
  exit 1
 fi
 if [[ "$sdk" -ge 34 ]]; then
-  run_test service-scoped-mdns com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.ScopedLanMdnsDeviceTest 1
+ run_test service-scoped-mdns com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.ScopedLanMdnsDeviceTest 1
+fi
+if [[ "$sdk" -ge 29 ]]; then
+ run_test service-background-availability "$package" "$package.BackgroundAvailabilityTest" 1
+ run_test service-background-introduced-pairing "$package" "$package.pairing.BackgroundIntroducedPairingTest" 2
 fi
 printf 'Device validation passed; instrumentation logs: %s\n' "$out"

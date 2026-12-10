@@ -98,5 +98,7 @@ test('The device inventory excludes retired apps and checks exact Service counts
   ['service-paired-lan', 'PairedLanDeviceTest', 2],
   ['service-overview-routes', 'OverviewRouteTest', 7],
   ['service-scoped-mdns', 'ScopedLanMdnsDeviceTest', 1],
+  ['service-background-availability', 'BackgroundAvailabilityTest', 1],
+  ['service-background-introduced-pairing', 'BackgroundIntroducedPairingTest', 2],
  ]);
 });

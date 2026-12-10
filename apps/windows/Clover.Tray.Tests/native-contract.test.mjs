@@ -73,7 +73,8 @@ test('service readiness and quit only use the installation lifecycle signal', ()
   assert.match(program, /ServiceLifetime\.StopEventName\(executable\)/);
   assert.match(program, /args is \["--stop"\].*ServiceLifetime\.StopBundled\(executable\)/);
   assert.match(program, /RegisterWaitForSingleObject\(stopEvent, \(_, _\) => tray\.RequestQuit\(\)/);
-  assert.match(program, /new TrayController\(pairing\.PairedLan\.RunServiceAsync\)/);
+  assert.match(program, /new TrayController\(\(ready, ct\) => RunAvailabilityAsync\(pairing\.PairedLan, overview, ready, ct\)\)/);
+  assert.match(program, /overview\.RunAsync\(life\.Token\)[\s\S]+pairedLan\.RunServiceAsync\(ready, life\.Token\)[\s\S]+life\.CancelAsync\(\)[\s\S]+await Task\.WhenAll\(lan, recovery\)/);
   assert.doesNotMatch(program, /LanMesh/);
   const pairedLan = source('Pairing/PairedLanService.cs');
   assert.match(pairedLan, /var listener = ReconcileAsync\(ready, life\.Token\);\s*var sync = SyncAsync\(life\.Token\);/);

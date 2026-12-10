@@ -4,6 +4,8 @@ Selecting a paired device in the Clover Service is a request for the remote devi
 
 This page specifies the v1 exchange retained for interoperability. See [foreground route recovery](route-recovery.md) for v2 route offers, verification, and persistence.
 
+[Background availability](background-availability.md) extends serving lifetime on supported devices and specifies a separate, default-off background hardware permission. The v1 exchange itself is unchanged.
+
 ## Reachability and access
 
 - Use only a previously verified saved route for the selected peer. Use its host with the dedicated hardware endpoint (TCP 48556), never the saved check or enrollment port. Prefer LAN; try a separately saved Tailscale route only after pre-authentication transport unavailability. No scanning, route repair, unscoped fallback or changes to the saved routes. A saved route does not mean the device is online. If no scoped path exists, the app explains that it could not retrieve hardware details and keeps the saved-route section visible.

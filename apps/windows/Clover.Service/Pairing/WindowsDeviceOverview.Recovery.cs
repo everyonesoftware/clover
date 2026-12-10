@@ -37,6 +37,7 @@ internal sealed partial class WindowsDeviceOverview
 
     private Task<IReadOnlyList<NearbyDevice>>? scanTask;
     private long scanStarted;
+    private long nextBackgroundScan;
 
     public event Action<PairedDevice>? RoutesChanged;
     public event Action? NetworkChanged;
@@ -44,7 +45,7 @@ internal sealed partial class WindowsDeviceOverview
     public RouteHealth Health(PairedDevice peer)
     {
         lock (gate)
-            return closed || scopeWork.IsCancellationRequested ? RouteHealth.Empty :
+            return IsRetired || scopeWork.IsCancellationRequested ? RouteHealth.Empty :
                 new(jobs.ContainsKey(peer.Fingerprint), routeEvidence.TryGetValue(peer.Fingerprint, out var observed)
                 ? new Dictionary<(PairingMode, string), RouteEvidence>(observed) : []);
     }
@@ -54,7 +55,7 @@ internal sealed partial class WindowsDeviceOverview
         if (publishRoute is null) return;
         lock (gate)
         {
-            if (closed || ct.IsCancellationRequested) return;
+            if (IsRetired || ct.IsCancellationRequested) return;
             if (!routeEvidence.TryGetValue(peer.Fingerprint, out var observed))
                 routeEvidence.Add(peer.Fingerprint, observed = []);
             if (observed.Count >= 16 && !observed.ContainsKey((route.Mode, route.Host))) observed.Remove(observed.Keys.First());
@@ -66,7 +67,7 @@ internal sealed partial class WindowsDeviceOverview
     // Called under gate only. Neither a selected peer nor a saved route is needed to serve.
     private void StartRecovery()
     {
-        if (publishRoute is null || admissions.Count == 0) return;
+        if (IsRetired || publishRoute is null || admissions.Count == 0) return;
         if (fixtureNetwork is null && networkDebounce is null)
         {
             networkDebounce = new(_ => RebindAfterNetworkChange());
@@ -80,6 +81,25 @@ internal sealed partial class WindowsDeviceOverview
         Volatile.Write(ref activeInterfaces, Current(PairingMode.Lan).Concat(Current(PairingMode.Tailscale))
             .Select(e => e.Scope.InterfaceIndex).Distinct().ToArray());
         BindRecoveryResponder();
+        QueueKnownPeerRecovery();
+    }
+
+    internal void MaintainBackgroundRecovery()
+    {
+        lock (gate)
+        {
+            if (IsRetired || publishRoute is null || admissions.Count == 0 || scopeWork.IsCancellationRequested ||
+                Environment.TickCount64 < nextBackgroundScan) return;
+            QueueKnownPeerRecovery();
+        }
+    }
+
+    // The same bounded jobs and shared LAN scan handle startup, network change,
+    // and occasional recovery when a remote peer returns or changes address.
+    // Previously verified addresses are not polled for hardware snapshots.
+    private void QueueKnownPeerRecovery()
+    {
+        nextBackgroundScan = Environment.TickCount64 + 60_000;
         foreach (var admission in admissions.Values.Take(MaxStartupPeers))
             _ = QueueRecovery(admission.Peer, admission.Enrollment, [], scan: true);
     }
@@ -91,7 +111,7 @@ internal sealed partial class WindowsDeviceOverview
     {
         lock (gate)
         {
-            if (closed || networkDebounce is null) return;
+            if (IsRetired || networkDebounce is null) return;
             if (!scopeWork.IsCancellationRequested) scopeWork.Cancel();
             networkDebounce.Change(350, Timeout.Infinite);
         }
@@ -101,7 +121,7 @@ internal sealed partial class WindowsDeviceOverview
     {
         lock (gate)
         {
-            if (closed || !scopeWork.IsCancellationRequested) return;
+            if (IsRetired || !scopeWork.IsCancellationRequested) return;
             recoveryResponder?.Dispose();
             recoveryResponder = null;
             scopeWork.Dispose();
@@ -135,6 +155,7 @@ internal sealed partial class WindowsDeviceOverview
 
     private void BindRecoveryResponder()
     {
+        if (IsRetired) return;
         var lan = listeners.Keys.Where(e => e.Mode == PairingMode.Lan).ToArray();
         var localPins = admissions.Values.Select(a => a.Enrollment.LocalPin).Distinct(StringComparer.Ordinal).ToArray();
         if (lan.Length == 0 || localPins.Length != 1 || recoveryResponder is not null) return;
@@ -163,7 +184,7 @@ internal sealed partial class WindowsDeviceOverview
                 {
                     lock (gate)
                     {
-                        if (closed || ct.IsCancellationRequested || !ReferenceEquals(recoveryResponder, socket)) return false;
+                        if (IsRetired || ct.IsCancellationRequested || !ReferenceEquals(recoveryResponder, socket)) return false;
                         var endpoint = lan.FirstOrDefault(e => e.Scope == scope);
                         return endpoint is not null && listeners.TryGetValue(endpoint, out var listener) && listener.IsListening &&
                             Isolated(endpoint) && InScope(endpoint, address, Current(PairingMode.Lan), strict: true);
@@ -179,7 +200,7 @@ internal sealed partial class WindowsDeviceOverview
     {
         lock (gate)
         {
-            if (publishRoute is null || closed || trigger.IsCancellationRequested || scopeWork.IsCancellationRequested ||
+            if (publishRoute is null || IsRetired || trigger.IsCancellationRequested || scopeWork.IsCancellationRequested ||
                 !admissions.TryGetValue(peer.Fingerprint, out var admission) || admission.Enrollment != enrollment ||
                 admission.Peer.NetworkId != peer.NetworkId) return Task.CompletedTask;
             bool created = false;
@@ -224,6 +245,7 @@ internal sealed partial class WindowsDeviceOverview
                 lock (gate)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (IsRetired) return;
                     offers = job.Pending.ToArray();
                     job.Pending.Clear();
                     discovery = !scanned && job.Scan ? ScanAsync(scope) : null;
@@ -262,12 +284,18 @@ internal sealed partial class WindowsDeviceOverview
                             if (active != job.Enrollment) throw Rejected();
                             lock (gate)
                             {
-                                if (closed || ct.IsCancellationRequested || !jobs.TryGetValue(peer.Fingerprint, out var current) ||
+                                if (IsRetired || ct.IsCancellationRequested || !jobs.TryGetValue(peer.Fingerprint, out var current) ||
                                     !ReferenceEquals(current, job)) throw Rejected();
-                                requireScope();
-                                publishRoute!(peer, identity, active.Generation, route, ct, requireScope);
+                                RequirePublication();
+                                publishRoute!(peer, identity, active.Generation, route, ct, RequirePublication);
                             }
                             return true;
+
+                            void RequirePublication()
+                            {
+                                requireScope();
+                                if (IsRetired) throw Rejected();
+                            }
                         });
                         Observe(peer, route, RouteEvidence.Verified, ct);
                         lock (gate)

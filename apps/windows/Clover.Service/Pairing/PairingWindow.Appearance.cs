@@ -218,7 +218,8 @@ internal sealed partial class PairingWindow
 
         public async Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct)
         {
-            if (ct.IsCancellationRequested || root?.XamlRoot is not { } current || dialog is not null) return false;
+            if (ct.IsCancellationRequested || !PairingNotifications.OnInteractiveDesktop() || root?.XamlRoot is not { } current || dialog is not null)
+                return false;
             addDeviceInfo?.Hide();
             var content = new StackPanel { Spacing = 12 };
             content.Children.Add(new TextBlock { Text = challenge.PeerName, TextWrapping = TextWrapping.Wrap });
@@ -247,7 +248,7 @@ internal sealed partial class PairingWindow
             try
             {
                 return await confirming.ShowAsync() == ContentDialogResult.Primary &&
-                    ReferenceEquals(dialog, confirming) && !ct.IsCancellationRequested;
+                    ReferenceEquals(dialog, confirming) && !ct.IsCancellationRequested && PairingNotifications.OnInteractiveDesktop();
             }
             finally { if (ReferenceEquals(dialog, confirming)) dialog = null; }
         }

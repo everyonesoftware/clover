@@ -20,6 +20,10 @@ internal sealed class NativeTrayWindow : IDisposable
     private const uint NIM_SETFOCUS = 3;
     private readonly TrayController controller;
     private readonly PairingWindow pairingWindow;
+    private readonly PairedLanService pairedLan;
+    private readonly TrayDeviceOverview? overview;
+    private readonly PairingNotifications pairingNotifications;
+    private readonly BackgroundPairingApproval backgroundApproval;
     private readonly WindowProc procedure;
     private readonly ConcurrentQueue<Action> posted = new();
     private readonly nint instance = GetModuleHandle(null);
@@ -33,10 +37,16 @@ internal sealed class NativeTrayWindow : IDisposable
     private string? loggedError;
     private bool CanShowTray => !quitting && controller.Status == TrayStatus.Running;
 
-    internal NativeTrayWindow(TrayController controller, PairingManager pairing)
+    internal NativeTrayWindow(TrayController controller, PairingManager pairing, TrayDeviceOverview? overview = null)
     {
         this.controller = controller;
-        pairingWindow = new PairingWindow(pairing, Post, () => CanShowTray, BeginQuit);
+        this.overview = overview;
+        pairedLan = pairing.PairedLan;
+        pairingWindow = new PairingWindow(pairing, Post, () => CanShowTray, BeginQuit, overview);
+        pairingNotifications = new(handle => Post(() => ActivatePairingNotification(handle)));
+        backgroundApproval = new(handle => Post(() => ShowPairingNotification(handle)),
+            handle => Post(() => pairingNotifications.Remove(handle)),
+            (peer, failure) => Post(() => pairingWindow.CompleteBackgroundIntroduced(peer, failure)));
         procedure = WindowMessage;
     }
 
@@ -58,11 +68,17 @@ internal sealed class NativeTrayWindow : IDisposable
         if (hwnd == 0) throw new Win32Exception();
         if (taskbarCreated == 0) Console.Error.WriteLine("Could not register the Explorer taskbar recreation message.");
         controller.Changed += ControllerChanged;
+        pairingNotifications.Register();
+        pairedLan.SetBackgroundApproval(backgroundApproval);
         // Also wakes the host for a stop signal queued before the HWND existed.
         Post(() => { if (!quitting) _ = StartServiceAsync(); });
     }
 
-    internal void RequestQuit() => Post(BeginQuit);
+    internal void RequestQuit()
+    {
+        overview?.SignalRetirement();
+        Post(BeginQuit);
+    }
     private void ControllerChanged() => Post(Refresh);
     private void Post(Action action)
     {
@@ -147,10 +163,31 @@ internal sealed class NativeTrayWindow : IDisposable
         }
         if (!CanShowTray)
         {
+            if (quitting) pairedLan.SetBackgroundApproval(null);
             quitDialog?.Hide();
             Hide();
             pairingWindow.Close();
         }
+    }
+
+    private void ShowPairingNotification(Guid handle)
+    {
+        if (!backgroundApproval.IsPending(handle)) return;
+        if (!CanShowTray || !pairingNotifications.Show(handle)) backgroundApproval.Unavailable(handle);
+    }
+
+    private void ActivatePairingNotification(Guid handle)
+    {
+        if (!CanShowTray || !PairingNotifications.OnInteractiveDesktop()) return;
+        if (!backgroundApproval.TryOpen(handle, (presentation, ct) =>
+        {
+            // Keep a hidden WinUI window even if this was the first time the
+            // user opened Devices. Closing it must not end the tray STA.
+            popup ??= CreatePopup();
+            return pairingWindow.ConfirmBackgroundIntroducedAsync(GetCursorPos(out var cursor) ? cursor : anchor, presentation, ct);
+        })) return;
+        pairingNotifications.Remove(handle);
+        Hide();
     }
 
     private void SyncIcon()
@@ -268,6 +305,9 @@ internal sealed class NativeTrayWindow : IDisposable
     private void BeginQuit()
     {
         if (quitting) return;
+        // Refresh can wait on pairing's foreground gate. Retire publication
+        // without taking a lock or running cancellation callbacks on the STA.
+        overview?.SignalRetirement();
         quitting = true;
         try { Refresh(); }
         finally { _ = DrainAndExitAsync(); }
@@ -282,6 +322,7 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private void EndSession()
     {
+        overview?.SignalRetirement();
         quitting = true;
         try
         {
@@ -295,6 +336,7 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private void Exit()
     {
+        pairingNotifications.Dispose();
         RemoveIcon();
         Application.Current.Exit();
     }
@@ -344,8 +386,11 @@ internal sealed class NativeTrayWindow : IDisposable
     public void Dispose()
     {
         if (disposed) return;
+        overview?.SignalRetirement();
         Volatile.Write(ref disposed, true);
         controller.Changed -= ControllerChanged;
+        pairedLan.SetBackgroundApproval(null);
+        pairingNotifications.Dispose();
         pairingWindow.Dispose();
         RemoveIcon();
         if (hwnd != 0) { KillTimer(hwnd, 1); DestroyWindow(hwnd); hwnd = 0; }

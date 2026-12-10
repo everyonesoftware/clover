@@ -1,0 +1,9 @@
+<Project>
+  <!-- Import only into a disposable native Windows test publish. -->
+  <PropertyGroup Condition="'$(MSBuildProjectName)' == 'Clover.Service'">
+    <StartupObject>NativeQuitOrdering</StartupObject>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'Clover.Service'">
+    <Compile Include="$(MSBuildThisFileDirectory)NativeQuitOrdering.cs" />
+  </ItemGroup>
+</Project>

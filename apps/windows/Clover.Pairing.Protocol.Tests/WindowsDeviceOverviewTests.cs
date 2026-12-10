@@ -73,6 +73,18 @@ internal static class WindowsDeviceOverviewTests
                 Need(reply.Hardware == hardware && collections == 1, $"{behavior}: paired peer did not receive a snapshot by default.");
                 Need((await Fetch(another, scope, clientAddress)).Hardware == hardware && collections == 2,
                     $"{behavior}: a second directly paired peer did not receive a snapshot by default.");
+                receiver.SetHardwareAvailable(false);
+                var background = await Fetch(client, scope, clientAddress);
+                Need(background.Status == DeviceOverviewStatus.InventoryUnavailable && background.Hardware is null && collections == 2,
+                    "Background check must authenticate and return status 02 without collecting hardware");
+                receiver.SetHardwareAvailable(true);
+                duringRead = () => { receiver.SetHardwareAvailable(false); receiver.SetHardwareAvailable(true); };
+                var retiredPermission = await Fetch(client, scope, clientAddress);
+                Need(retiredPermission.Status == DeviceOverviewStatus.InventoryUnavailable && retiredPermission.Hardware is null && collections == 3,
+                    "An in-flight snapshot cannot survive retiring and re-enabling hardware permission");
+                duringRead = null;
+                Need((await Fetch(client, scope, clientAddress)).Hardware == hardware && collections == 4,
+                    "A fresh request may collect hardware again after explicit opt-in");
                 Need(originals.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)) &&
                     Directory.GetFiles(clientDir).Length == originals.Count, "Overview rewrote enrollment or route state.");
                 if (legacy)

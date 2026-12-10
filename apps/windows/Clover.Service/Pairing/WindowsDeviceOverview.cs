@@ -26,13 +26,38 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     private IReadOnlyDictionary<string, Admission> admissions = new Dictionary<string, Admission>();
     private Task starting = Task.CompletedTask;
     private bool closed;
+    private bool retirementRequested;
+    private CancellationToken ownerLifetime;
+    // Read under gate. Either stop signal closes publication before the owner
+    // can acquire any cleanup locks and drain the listeners.
+    private bool IsRetired => closed || Volatile.Read(ref retirementRequested) || ownerLifetime.IsCancellationRequested;
+
+    internal void SignalRetirement() => Volatile.Write(ref retirementRequested, true);
+
+    internal void BindOwnerLifetime(CancellationToken ct)
+    {
+        lock (gate) ownerLifetime = ct;
+    }
+
+    private bool hardwareAvailable = true;
+    private long hardwareGeneration;
+
+    internal void SetHardwareAvailable(bool available)
+    {
+        lock (gate)
+        {
+            if (hardwareAvailable == available) return;
+            hardwareAvailable = available;
+            hardwareGeneration++;
+        }
+    }
 
     private sealed record Enrollment(Guid? Generation, string LocalPin);
     private sealed record Admission(PairedDevice Peer, Enrollment Enrollment);
 
     public Task StartAsync(IReadOnlyList<PairedDevice> peers)
     {
-        lock (gate) return closed ? Task.CompletedTask : starting = Task.Run(() => Start(peers));
+        lock (gate) return IsRetired ? Task.CompletedTask : starting = Task.Run(() => Start(peers));
     }
 
     private void Start(IReadOnlyList<PairedDevice> peers)
@@ -40,7 +65,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         var candidates = new Dictionary<string, Admission>(StringComparer.Ordinal);
         foreach (var peer in peers)
         {
-            lock (gate) { if (closed) return; }
+            lock (gate) { if (IsRetired) return; }
             try
             {
                 var enrollment = WithEnrollment(peer, (_, enrolled) => enrolled);
@@ -51,41 +76,58 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         if (fixtureNetwork is not null) BeforeTestAdmission();
         lock (gate)
         {
-            if (closed) return;
+            if (IsRetired) return;
+            bool changed = candidates.Count != admissions.Count || candidates.Any(p => admissions.GetValueOrDefault(p.Key) != p.Value);
+            foreach (var (pin, previous) in admissions)
+            {
+                if (candidates.GetValueOrDefault(pin) == previous) continue;
+                jobs.Remove(pin);
+                routeEvidence.Remove(pin);
+            }
             admissions = candidates;
-            ReconcileListeners();
-            StartRecovery();
+            if (ReconcileListeners() || changed)
+            {
+                recoveryResponder?.Dispose();
+                recoveryResponder = null;
+                StartRecovery();
+            }
+            else if (recoveryResponder is null && publishRoute is not null) BindRecoveryResponder();
         }
     }
 
     static partial void BeforeTestAdmission();
 
     // gate held. Compare address, prefix, adapter id and interface index, not the display name.
-    private void ReconcileListeners()
+    private bool ReconcileListeners()
     {
+        bool changed = false;
         PairingEndpoint[] desired = admissions.Count == 0 ? [] :
             Current(PairingMode.Tailscale).Concat(Current(PairingMode.Lan)).Where(Isolated).Take(MaxListeners).ToArray();
         foreach (var (endpoint, listener) in listeners.ToArray())
         {
             if (listener.IsListening && desired.Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
             listeners.Remove(endpoint);
+            changed = true;
             foreach (var (socket, owner) in activeClients)
                 if (ReferenceEquals(owner, listener)) socket.Dispose();
             listener.Dispose();
         }
         foreach (var endpoint in desired)
         {
+            if (IsRetired) break;
             if (listeners.Keys.Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
             try
             {
                 if (!Isolated(endpoint) || !Current(endpoint.Mode).Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
                 var listener = PairingDiscovery.ListenManual(endpoint, DeviceOverviewWire.Port);
                 listeners.Add(endpoint, listener);
+                changed = true;
                 var token = lifetime.Token;
                 _ = Task.Run(() => ListenAsync(endpoint, listener, token));
             }
             catch (Exception error) when (Expected(error)) { /* Bind other usable addresses independently. */ }
         }
+        return changed;
     }
 
     private IReadOnlyList<PairingEndpoint> Current(PairingMode mode)
@@ -101,7 +143,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     }
 
     private bool Owns(PairingEndpoint endpoint, PairingDiscovery.PairingTcpListener listener) =>
-        !closed && listeners.TryGetValue(endpoint, out var current) && ReferenceEquals(current, listener);
+        !IsRetired && listeners.TryGetValue(endpoint, out var current) && ReferenceEquals(current, listener);
 
     private IReadOnlyList<DeviceRouteOffer> LiveOffers() => listeners.Where(item => item.Value.IsListening)
         .Select(item => (item.Key, Offer: new DeviceRouteOffer(item.Key.Mode, item.Key.Scope.Address)))
@@ -128,7 +170,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             var offers = reply.Status == DeviceOverviewStatus.SharingOff ? [] : reply.Offers ?? [];
             ct.ThrowIfCancellationRequested();
             _ = RecoverAfterStartupAsync(peer, enrollment, offers, scan: reply.Status != DeviceOverviewStatus.SharingOff, scope);
-            ct.ThrowIfCancellationRequested();
+            RequireLiveRequest();
             return reply;
         }
         // An immediate selection can race the foreground listener startup. Don't
@@ -143,7 +185,17 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             ?? throw new ConnectionUnavailableException("No saved route could reach the device overview.");
         if (reply.Status != DeviceOverviewStatus.SharingOff && reply.Offers is { Count: > 0 } refreshedOffers)
             _ = RecoverAfterStartupAsync(peer, enrollment, refreshedOffers, scan: false, scope);
+        RequireLiveRequest();
         return reply;
+
+        void RequireLiveRequest()
+        {
+            lock (gate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (IsRetired) throw new OperationCanceledException(ownerLifetime);
+            }
+        }
 
         async Task<DeviceOverviewReply?> ReadSaved(IReadOnlyList<ConnectionRoute> candidates, bool allowReverified = false)
         {
@@ -178,7 +230,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         Task ready;
         lock (gate)
         {
-            if (closed) return;
+            if (IsRetired) return;
             ready = starting;
         }
         try
@@ -230,7 +282,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     {
         lock (gate)
         {
-            if (closed) throw new OperationCanceledException(cancellation);
+            if (IsRetired) throw new OperationCanceledException(cancellation);
             scope = scopeWork.Token;
             return CancellationTokenSource.CreateLinkedTokenSource(cancellation, lifetime.Token, scope);
         }
@@ -327,6 +379,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         }
         string localPin;
         Admission? selected = null;
+        long? collectedGeneration = null;
         try
         {
             RequireIngress();
@@ -335,7 +388,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             using var identity = OpenResponderIdentity(candidates.Values, ct);
             if (identity is null) return;
             localPin = DeviceOverviewTls.Pin(identity);
-            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, Collect,
+            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, CollectIfAllowed,
                 write =>
                 {
                     var admission = selected ?? throw Rejected();
@@ -351,9 +404,20 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                             return write();
                         }
                     });
-                }, ct, LiveOffers).ConfigureAwait(false);
+                }, ct, LiveOffers, () => hardwareAvailable && collectedGeneration == hardwareGeneration,
+                () => { if (IsRetired) throw Rejected(); }).ConfigureAwait(false);
         }
         finally { lock (gate) activeClients.Remove(socket); }
+
+        DeviceHardware? CollectIfAllowed()
+        {
+            lock (gate)
+            {
+                if (!Owns(endpoint, listener) || !hardwareAvailable || ct.IsCancellationRequested) return null;
+                collectedGeneration = hardwareGeneration;
+            }
+            return Collect();
+        }
 
         Guid? Authorize(string pin)
         {

@@ -3,6 +3,7 @@ package com.everyonesoftware.clover.service.pairing.ui
 import android.Manifest
 import android.app.AlertDialog
 import android.content.Context
+import android.content.Intent
 import android.content.res.ColorStateList
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
@@ -50,6 +51,7 @@ import com.everyonesoftware.clover.service.pairing.AutomaticRouteSetup
 import com.everyonesoftware.clover.service.pairing.ConnectionRejected
 import com.everyonesoftware.clover.service.pairing.ConnectionUnavailable
 import com.everyonesoftware.clover.service.pairing.ForegroundOverview
+import com.everyonesoftware.clover.service.pairing.BackgroundAvailabilityService
 import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.OverviewRecoveryReport
 import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
@@ -116,6 +118,43 @@ class PairingActivity : ComponentActivity() {
     private var introducedAttempt: PairingCancellation? = null
     private var introducedDialog: AlertDialog? = null
     private var introducedApproved = false
+    private var backgroundOwner: BackgroundAvailabilityService? = null
+    private var requestActivation: String? = null
+    private var availabilityToggle: Button? = null
+    private var availabilityStatus: TextView? = null
+    private var startAvailabilityAfterGrant = false
+    private val backgroundObserver = object : BackgroundAvailabilityService.Observer {
+        override fun availabilityChanged(service: BackgroundAvailabilityService?) {
+            if (backgroundOwner !== service) {
+                cancelHardwareRequest()
+                stopPairedLan()
+                stopServingOverview()
+                backgroundOwner = service
+            }
+            if (resumed && devicesPage(page)) {
+                if (service != null && foregroundOverview !== service.overview) cancelHardwareRequest()
+                startServingOverview()
+                startPairedLan()
+                resumeHardware?.invoke()
+            }
+            renderAvailabilitySettings()
+        }
+
+        override fun startFailed(message: Int) = showAvailabilityNotice(message)
+
+        override fun learnedChanged(devices: List<LearnedPairedDevice>) {
+            if (!resumed || !devicesPage(page)) return
+            learnedDevices = devices
+            renderLearnedDevices()
+        }
+
+        override fun showRequest(attempt: PairingCancellation, challenge: PairingChallenge,
+            decision: CompletableFuture<Boolean>) = showIntroduced(attempt, challenge, decision)
+
+        override fun requestFinished(attempt: PairingCancellation, failure: Exception?) {
+            finishIntroduced(pairedLanGeneration, attempt, failure)
+        }
+    }
     private var learnedDetail: Pair<String, LinearLayout>? = null
     private var pairedLanRows: LinearLayout? = null
     private var learnedDevices: List<LearnedPairedDevice> = emptyList()
@@ -144,6 +183,14 @@ class PairingActivity : ComponentActivity() {
         }
     }
 
+    private val requestAvailabilityNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (page == Page.SETTINGS && !isFinishing && !isDestroyed) {
+            if (granted) {
+                if (resumed) enableAvailability() else startAvailabilityAfterGrant = true
+            } else showAvailabilityNotice(R.string.availability_requires_notifications)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge(
@@ -164,10 +211,59 @@ class PairingActivity : ComponentActivity() {
                 }
             }
         })
-        // This exported launcher never consumes intent data, extras or restored secrets.
+        // An intent can carry only the opaque activation handle; it cannot create or approve a request.
+        readAvailabilityActivation(intent)
         devices(if (savedInstanceState?.getBoolean(UNCERTAIN) == true) R.string.pairing_uncertain else null,
             showLocal = savedInstanceState?.getBoolean(LOCAL_OPEN) == true)
         if (savedInstanceState?.getBoolean("settingsOpen") == true) settings()
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        readAvailabilityActivation(intent)
+        openNotificationRequest()
+    }
+
+    private fun readAvailabilityActivation(intent: Intent?) {
+        if (Build.VERSION.SDK_INT >= 29 && intent?.action == BackgroundAvailabilityService.OPEN_REQUEST) {
+            requestActivation = intent.getIdentifier()?.takeIf { it.length == 36 }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) openNotificationRequest()
+    }
+
+    private fun unlocked() = !getSystemService(android.app.KeyguardManager::class.java).isKeyguardLocked
+
+    private fun openNotificationRequest() {
+        if (Build.VERSION.SDK_INT < 29 || !resumed || isFinishing || isDestroyed) return
+        val id = requestActivation ?: return
+        val competingDialogFocused = nearbyAttempt?.dialog?.window?.decorView?.hasWindowFocus() == true
+        if ((!hasWindowFocus() && !competingDialogFocused) || !unlocked()) return
+        val service = backgroundOwner
+        if (service?.hasRequest(id) != true) {
+            requestActivation = null
+            return
+        }
+        // Keep the exact activation pending until cancellation settles; that worker may already
+        // own a trust or route write. It must not replace the new approval with its result later.
+        nearbyAttempt?.let {
+            it.nextQr = null
+            stopNearby()
+            return
+        }
+        if (page == Page.CONNECTION_WORK) {
+            cancelConnection()
+            return
+        }
+        if (introducedAttempt != null) return
+        if (!devicesPage(page)) {
+            getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(content.windowToken, 0)
+            devices(visibleNotice, reopenPeer = null)
+        }
+        if (service.openRequest(id)) requestActivation = null
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -184,7 +280,15 @@ class PairingActivity : ComponentActivity() {
     override fun onResume() {
         super.onResume()
         resumed = true
+        if (Build.VERSION.SDK_INT >= 29) {
+            BackgroundAvailabilityService.observer = backgroundObserver
+            backgroundObserver.availabilityChanged(BackgroundAvailabilityService.active)
+        }
         updateView?.refresh()
+        if (startAvailabilityAfterGrant) {
+            startAvailabilityAfterGrant = false
+            enableAvailability()
+        }
         val notice = resumeNotice
         if (notice != null || refreshIntroducedOnResume) {
             resumeNotice = null
@@ -194,6 +298,7 @@ class PairingActivity : ComponentActivity() {
         startServingOverview()
         startPairedLan()
         resumeHardware?.invoke()
+        openNotificationRequest()
     }
 
     override fun onPause() {
@@ -214,6 +319,9 @@ class PairingActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        if (Build.VERSION.SDK_INT >= 29 && BackgroundAvailabilityService.observer === backgroundObserver) {
+            BackgroundAvailabilityService.observer = null
+        }
         stopPairedLan()
         stopServingOverview()
         cancelHardwareRequest()
@@ -421,22 +529,19 @@ class PairingActivity : ComponentActivity() {
 
     private fun startPairedLan() {
         if (Build.VERSION.SDK_INT < 29 || !resumed || !devicesPage(page) || pairedLan != null) return
+        backgroundOwner?.let { service ->
+            pairedLan = service.pairedLan
+            learnedDevices = service.learned
+            renderLearnedDevices()
+            return
+        }
         val start = backend.startPairedLan ?: return
         val owner = ++pairedLanGeneration
         val approval = IntroducedApproval({ attempt, challenge ->
             val decision = CompletableFuture<Boolean>()
             overviewMain.post {
-                if (!currentPairedLan(owner) || !hasWindowFocus() || introducedDialog != null ||
-                    (introducedAttempt != null && introducedAttempt !== attempt) || runCatching { attempt.check() }.isFailure) {
+                if (!currentPairedLan(owner) || !showIntroduced(attempt, challenge, decision)) {
                     decision.complete(false)
-                } else {
-                    introducedAttempt = attempt
-                    introducedDialog = codeDialog(challenge, { matched ->
-                        if (introducedAttempt === attempt) {
-                            introducedApproved = matched
-                            decision.complete(matched)
-                        }
-                    }, { attempt.cancel() })
                 }
             }
             attempt.await(decision)
@@ -450,6 +555,20 @@ class PairingActivity : ComponentActivity() {
         }, approval)
     }
 
+    private fun showIntroduced(attempt: PairingCancellation, challenge: PairingChallenge,
+        decision: CompletableFuture<Boolean>): Boolean {
+        if (!currentPairedLan(pairedLanGeneration) || !hasWindowFocus() || !unlocked() || introducedDialog != null ||
+            (introducedAttempt != null && introducedAttempt !== attempt) || runCatching { attempt.check() }.isFailure) return false
+        introducedAttempt = attempt
+        introducedDialog = codeDialog(challenge, { matched ->
+            if (introducedAttempt === attempt && resumed && unlocked()) {
+                introducedApproved = matched
+                decision.complete(matched)
+            } else attempt.cancel()
+        }, { attempt.cancel() })
+        return true
+    }
+
     private fun currentPairedLan(owner: Int) = resumed && !isFinishing && !isDestroyed &&
         owner == pairedLanGeneration && devicesPage(page)
 
@@ -458,7 +577,7 @@ class PairingActivity : ComponentActivity() {
         introducedAttempt?.cancel()
         introducedDialog?.dismiss()
         introducedDialog = null
-        pairedLan?.close()
+        if (backgroundOwner == null) pairedLan?.close()
         pairedLan = null
         learnedDevices = emptyList()
         renderLearnedDevices()
@@ -567,10 +686,13 @@ class PairingActivity : ComponentActivity() {
         val attempt = PairingCancellation()
         introducedAttempt = attempt
         val owner = pairedLanGeneration
+        val service = backgroundOwner
         introducedIo.execute {
             val failure = try { surface.pair(pin, attempt); null } catch (error: Exception) { error }
             attempt.cancel()
-            overviewMain.post { finishIntroduced(owner, attempt, failure) }
+            overviewMain.post {
+                if (service == null) finishIntroduced(owner, attempt, failure) else service.finishRequest(attempt, failure)
+            }
         }
     }
 
@@ -580,6 +702,7 @@ class PairingActivity : ComponentActivity() {
         introducedDialog = null
         introducedAttempt = null
         introducedApproved = false
+        if (requestActivation != null) overviewMain.post(::openNotificationRequest)
         val saved = attempt.confirmedEnrollment
         val notice = when {
             saved -> null
@@ -602,14 +725,19 @@ class PairingActivity : ComponentActivity() {
             }
             // Overview serving snapshots direct trust at startup. Give a newly saved peer the
             // ordinary direct-peer behavior without requiring the user to reopen Devices.
-            retireOverview()
+            if (backgroundOwner == null) retireOverview()
             devices(notice, reopenPeer = null, reopenPin = learnedDetail?.first.takeIf { current })
         }
     }
 
     private fun startServingOverview() {
-        if (!resumed || foregroundOverview != null || Build.VERSION.SDK_INT < 29 ||
-            (page != Page.DEVICES && page != Page.DEVICE_OVERVIEW)) return
+        if (!resumed || Build.VERSION.SDK_INT < 29 || !devicesPage(page)) return
+        backgroundOwner?.let {
+            it.setForegroundDevices(true)
+            foregroundOverview = it.overview
+            return
+        }
+        if (foregroundOverview != null) return
         val serving = ForegroundOverview()
         foregroundOverview = serving
         if (networkWatch == null) {
@@ -635,7 +763,11 @@ class PairingActivity : ComponentActivity() {
     private fun stopServingOverview() {
         networkWatchGeneration++
         overviewMain.removeCallbacks(rebindOverview)
-        retireOverview()
+        val service = backgroundOwner
+        if (service == null) retireOverview() else {
+            if (BackgroundAvailabilityService.observer === backgroundObserver) service.setForegroundDevices(false)
+            foregroundOverview = null
+        }
         networkWatch?.close()
         networkWatch = null
     }
@@ -799,15 +931,18 @@ class PairingActivity : ComponentActivity() {
                 if (nearbyAttempt !== session) return@runOnUiThread
                 nearbyAttempt = null
                 session.dismissDialog()
-                if (isFinishing || isDestroyed || page != Page.NEARBY) return@runOnUiThread
-                when {
-                    !resumed -> resumeNotice = message
-                    session.nextQr != null && message in quietNearbyResults -> session.nextQr?.invoke()
-                    message in lanEndedResults && !session.interacting && request == generation -> view.finish(
-                        if (message == R.string.pairing_nearby_failed) R.string.pairing_lan_start_failed else message)
-                    message == R.string.pairing_lan_expired -> devices(R.string.pairing_nearby_failed)
-                    else -> devices(message)
+                refreshAvailabilityAfterEnrollment(message)
+                if (!isFinishing && !isDestroyed && page == Page.NEARBY) {
+                    when {
+                        !resumed -> resumeNotice = message
+                        session.nextQr != null && message in quietNearbyResults -> session.nextQr?.invoke()
+                        message in lanEndedResults && !session.interacting && request == generation -> view.finish(
+                            if (message == R.string.pairing_nearby_failed) R.string.pairing_lan_start_failed else message)
+                        message == R.string.pairing_lan_expired -> devices(R.string.pairing_nearby_failed)
+                        else -> devices(message)
+                    }
                 }
+                openNotificationRequest()
             }
         }
     }
@@ -888,10 +1023,19 @@ class PairingActivity : ComponentActivity() {
                 if (nearbyAttempt !== session) return@runOnUiThread
                 nearbyAttempt = null
                 session.dismissDialog()
+                refreshAvailabilityAfterEnrollment(message)
                 if (!isFinishing && !isDestroyed && page == Page.NEARBY) {
                     if (!resumed) resumeNotice = message else devices(message)
                 }
+                openNotificationRequest()
             }
+        }
+    }
+
+    private fun refreshAvailabilityAfterEnrollment(message: Int) {
+        if (Build.VERSION.SDK_INT >= 29 && (message == R.string.pairing_success || message == R.string.pairing_uncertain)) {
+            // Reopen the durable enrollment snapshot even when the peer's acknowledgement was lost.
+            BackgroundAvailabilityService.active?.refreshOverview()
         }
     }
 
@@ -901,7 +1045,11 @@ class PairingActivity : ComponentActivity() {
                 session.approved = approved
                 session.decision.complete(approved)
             }
-        }, { if (nearbyAttempt === session) stopNearby() })
+        }, { if (nearbyAttempt === session) stopNearby() }).also { dialog ->
+            dialog.window?.decorView?.viewTreeObserver?.addOnWindowFocusChangeListener { focused ->
+                if (focused) openNotificationRequest()
+            }
+        }
     }
 
     private fun codeDialog(challenge: PairingChallenge, decide: (Boolean) -> Unit, cancel: () -> Unit): AlertDialog {
@@ -955,8 +1103,55 @@ class PairingActivity : ComponentActivity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName
         version?.let { text(getString(R.string.pairing_current_version, it)) }
         deviceAction(R.string.pairing_refresh, R.drawable.ic_pairing_refresh) { devices() }
+        if (Build.VERSION.SDK_INT >= 29) {
+            availabilityToggle = button(R.string.availability_keep) {
+                val running = BackgroundAvailabilityService.active
+                if (running != null) running.stopAvailability()
+                else if (resumed && Build.VERSION.SDK_INT >= 33 &&
+                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                    requestAvailabilityNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } else enableAvailability()
+            }
+            text(getString(R.string.availability_explain))
+            availabilityStatus = status(R.string.availability_requires_notifications)
+            renderAvailabilitySettings()
+            content.addView(android.widget.Switch(this).apply {
+                setText(R.string.availability_hardware)
+                minHeight = dp(48)
+                isChecked = BackgroundAvailabilityService.backgroundHardware(this@PairingActivity)
+                setOnCheckedChangeListener { _, enabled ->
+                    BackgroundAvailabilityService.setBackgroundHardware(this@PairingActivity, enabled)
+                }
+            })
+            text(getString(R.string.availability_hardware_explain))
+        }
         updateView = ServiceUpdateView(this).also { content.addView(it) }
         button(R.string.pairing_back) { devices(visibleNotice) }
+    }
+
+    private fun enableAvailability() {
+        if (Build.VERSION.SDK_INT < 29 || !resumed || page != Page.SETTINGS || isFinishing || isDestroyed) return
+        if (!BackgroundAvailabilityService.notificationsAvailable(this)) {
+            showAvailabilityNotice(R.string.availability_requires_notifications)
+            return
+        }
+        try { BackgroundAvailabilityService.startFromVisibleActivity(this) }
+        catch (_: RuntimeException) { showAvailabilityNotice(R.string.availability_start_failed) }
+    }
+
+    private fun showAvailabilityNotice(message: Int) {
+        availabilityStatus?.apply { setText(message); visibility = View.VISIBLE }
+    }
+
+    private fun renderAvailabilitySettings() {
+        if (Build.VERSION.SDK_INT < 29 || page != Page.SETTINGS) return
+        val service = BackgroundAvailabilityService.active
+        availabilityToggle?.setText(if (service == null) R.string.availability_keep else R.string.availability_stop)
+        val ready = BackgroundAvailabilityService.notificationsAvailable(this)
+        availabilityStatus?.apply {
+            setText(if (ready) R.string.availability_active else R.string.availability_requires_notifications)
+            visibility = if (service != null || !ready) View.VISIBLE else View.GONE
+        }
     }
 
     private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?, container: LinearLayout,
@@ -1154,9 +1349,11 @@ class PairingActivity : ComponentActivity() {
                 getString(R.string.connection_failed)
             }
             runOnUiThread {
+                if (unpairing && detail == null) backgroundOwner?.refreshOverview()
                 if (isDestroyed || request != generation || (cancellable && connectionAttempt !== cancellation)) return@runOnUiThread
                 connectionAttempt = null
                 devices(reopenPeer = reopenPeer, feedback = detail?.let { PeerFeedback(peer, it) })
+                openNotificationRequest()
             }
         }
     }
@@ -1288,6 +1485,8 @@ class PairingActivity : ComponentActivity() {
 
     private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
         updateView = null
+        availabilityToggle = null
+        availabilityStatus = null
         addDeviceView?.close()
         addDeviceView = null
         stopScanner()
@@ -1559,7 +1758,7 @@ class PairingActivity : ComponentActivity() {
         private const val LOCAL_OPEN = "localDeviceOpen"
         private val io = Executors.newSingleThreadExecutor()
         private val localIo = Executors.newSingleThreadExecutor()
-        private val servingIo = Executors.newSingleThreadExecutor()
+        private val servingIo = ForegroundOverview.servingIo
         private val introducedIo = Executors.newSingleThreadExecutor()
         private val overviewIo = ThreadPoolExecutor(2, 2, 30, TimeUnit.SECONDS, ArrayBlockingQueue(1))
             .apply { allowCoreThreadTimeOut(true) }

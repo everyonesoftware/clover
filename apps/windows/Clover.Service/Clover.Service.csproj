@@ -25,6 +25,7 @@
     <PackageReference Include="Velopack" Version="1.2.161" />
     <PackageReference Include="EveryoneSoftware.WindowsCommon" Version="[0.1.15]" />
     <PackageReference Include="Microsoft.WindowsAppSDK.WinUI" Version="1.8.260803003" />
+
     <EmbeddedResource Include="TrayPopup.xaml" LogicalName="Clover.Service.TrayPopup.xaml" />
     <EmbeddedResource Include="ServiceTheme.xaml" LogicalName="Clover.Service.ServiceTheme.xaml" />
     <EmbeddedResource Include="Pairing/Devices.xaml" LogicalName="Clover.Service.Pairing.Devices.xaml" />
@@ -34,6 +35,29 @@
     <Content Include="Assets/Clover.png" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
     <None Update="Licenses/ZXing.Net.txt" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
   </ItemGroup>
+
+  <!-- AppNotificationManager in this 1.8 Foundation build requires the aggregate Insights resource DLL.
+       Use just that file from the matching Runtime MSIX; do not install it or import its full runtime payload. -->
+  <PropertyGroup>
+    <NotificationRuntimeVersion>1.8.260804001</NotificationRuntimeVersion>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(OS)' == 'Windows_NT' and '$(WindowsAppSDKSelfContained)' == 'true'">
+    <PackageDownload Include="Microsoft.WindowsAppSDK.Runtime" Version="[$(NotificationRuntimeVersion)]" />
+  </ItemGroup>
+  <Target Name="IncludeNotificationRuntimeResource" BeforeTargets="PrepareForBuild"
+          Condition="'$(OS)' == 'Windows_NT' and '$(WindowsAppSDKSelfContained)' == 'true'">
+    <PropertyGroup>
+      <NotificationRuntimeMSIX>$(NuGetPackageRoot)microsoft.windowsappsdk.runtime/$(NotificationRuntimeVersion)/tools/MSIX/win10-x64/Microsoft.WindowsAppRuntime.1.8.msix</NotificationRuntimeMSIX>
+      <NotificationResourceDirectory>$(IntermediateOutputPath)notification-runtime/$(NotificationRuntimeVersion)/</NotificationResourceDirectory>
+      <NotificationResource>Microsoft.WindowsAppRuntime.Insights.Resource.dll</NotificationResource>
+    </PropertyGroup>
+    <Unzip SourceFiles="$(NotificationRuntimeMSIX)" Include="$(NotificationResource)" DestinationFolder="$(NotificationResourceDirectory)" />
+    <Error Condition="!Exists('$(NotificationResourceDirectory)$(NotificationResource)')" Text="Missing self-contained notification runtime resource." />
+    <ItemGroup>
+      <None Include="$(NotificationResourceDirectory)$(NotificationResource)" Link="$(NotificationResource)"
+            CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 
   <Target Name="PublishMergedWinUIResources" AfterTargets="Publish" Condition="'$(OS)' == 'Windows_NT'">
     <Error Condition="!Exists('$(ProjectPriFullPath)')" Text="Windows publish requires the native merged WinUI resource index." />

@@ -5,6 +5,7 @@ internal sealed partial class PairingWindowController
     private const int LocalDeviceIndex = 0;
     private const int FirstPeerIndex = 1;
     private DevicesPage? devicesPage;
+    private (DevicesPage Page, CancellationTokenSource Operation)? backgroundIntroduced;
 
     private sealed class DevicesPage(int generation, IPairingText status, IPairingList list)
     {
@@ -218,6 +219,22 @@ internal sealed partial class PairingWindowController
         }
     }
 
+    internal async Task<bool> ConfirmBackgroundIntroducedAsync(IntroducedCodePresentation presentation, CancellationToken ct)
+    {
+        if (devicesPage is not { } page || !CanIntroduce(page) || attempt is not null || ct.IsCancellationRequested) return false;
+        var operation = BeginIntroduced(page, "Pairing with this device…");
+        backgroundIntroduced = (page, operation);
+        using var prompt = CancellationTokenSource.CreateLinkedTokenSource(ct, operation.Token);
+        return await presentation.PresentAsync(view.ConfirmPeerAsync, prompt.Token) && !prompt.IsCancellationRequested && CanIntroduce(page);
+    }
+
+    internal void CompleteBackgroundIntroduced(PairingPeer? peer, Exception? failure)
+    {
+        if (backgroundIntroduced is not { } active) return;
+        backgroundIntroduced = null;
+        CompleteIntroduced(active.Page, active.Operation, peer, failure, null);
+    }
+
     private async Task RequestIntroducedAsync(IPairedLanDevices surface, DevicesPage page, string pin, CancellationTokenSource operation)
     {
         PairingPeer? paired = null;
@@ -240,7 +257,7 @@ internal sealed partial class PairingWindowController
         if (!open || !running() || devicesPage is null) return;
         bool current = Current(page.Generation);
         var notice = failure is not null and not OperationCanceledException && current
-            ? "Couldn’t pair. Keep Devices open on both devices and check the direct LAN connection before trying again." : null;
+            ? "Couldn’t pair. Check that both devices are available over the direct LAN connection before trying again." : null;
         ShowDevices(notice, current && paired is not null ? new(paired.Name, paired.Fingerprint, Guid.Empty, false) : null,
             current && paired is null ? pin : null);
     }
@@ -363,8 +380,8 @@ internal sealed partial class PairingWindowController
                     DeviceOverviewStatus.Snapshot when reply.Hardware is not null => used is null
                         ? "Snapshot read just now" : $"Snapshot read just now over {RouteMode(used.Mode)}",
                     DeviceOverviewStatus.SharingOff => "Hardware sharing is off on this device.",
-                    DeviceOverviewStatus.InventoryUnavailable => "This device couldn’t read its hardware inventory. Try again.",
-                    _ => "Couldn’t read hardware details. Your pairing is unchanged. Keep Devices open on both devices and retry routes."
+                    DeviceOverviewStatus.InventoryUnavailable => "This device isn’t sharing a hardware snapshot right now.",
+                    _ => "Couldn’t read hardware details. Your pairing is unchanged. Check that the other device is available and retry routes."
                 };
                 view.SetPairedHardware(notice, reply?.Status == DeviceOverviewStatus.Snapshot ? reply.Hardware : null);
                 retry.Enabled = true;
