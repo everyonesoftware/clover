@@ -175,6 +175,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
             // Bound each round and rotate through the room so one slow peer cannot starve others.
             val batch = List(minOf(4, targets.size)) { targets[(position + it) % targets.size] }
             position = (position + batch.size) % targets.size
+            val cohort = batch.filterTo(hashSetOf()) { it in direct }
             var scan = true
             for (pin in batch) {
                 requireOpen()
@@ -182,7 +183,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                 if (pin !in current.members) continue
                 val enrollment = direct[pin]
                 val previous = if (enrollment != null) savedLan(enrollment) else emptyList()
-                val hints = if (enrollment != null) discover(pin, previous, scan) else emptyList()
+                val hints = if (enrollment != null) discover(pin, previous, scan, cohort) else emptyList()
                 if (enrollment != null) scan = false
                 val candidates = (hints + current.statements[pin]?.addresses.orEmpty() +
                     previous.mapNotNull { canonicalIpv4Literal(it.host) }).distinct().take(8)
@@ -204,9 +205,9 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
             .filter { it.mode == PairingMode.LAN }
     }
 
-    private fun discover(pin: String, previous: List<SavedConnection>, scan: Boolean): List<InetAddress> = try {
+    private fun discover(pin: String, previous: List<SavedConnection>, scan: Boolean, cohort: Set<String>): List<InetAddress> = try {
         cancellation.withChild { attempt ->
-            overview()?.lanRecovery?.getNow(null)?.find(pin, previous, attempt, pairedHints = true) { scan }.orEmpty()
+            overview()?.lanRecovery?.getNow(null)?.find(pin, previous, attempt, pairedHints = true, cohort = cohort) { scan }.orEmpty()
                 .mapNotNull { canonicalIpv4Literal(it.route.host) }
         }
     } catch (_: Exception) {

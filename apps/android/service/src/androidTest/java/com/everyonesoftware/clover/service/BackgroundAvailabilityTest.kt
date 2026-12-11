@@ -57,6 +57,8 @@ class BackgroundAvailabilityTest {
                 instrumentation.runOnMainSync {
                     assertNotNull("Hardware must be available with no Devices view and a legacy opt-out",
                         BackgroundAvailabilityService.active?.overview?.hardwareGrant())
+                    assertTrue("The service must own LAN maintenance with the Activity stopped",
+                        BackgroundAvailabilityService.active?.overview?.maintainRoutes == true)
                 }
             }
         } finally {

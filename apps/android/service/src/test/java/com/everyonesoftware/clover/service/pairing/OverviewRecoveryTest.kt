@@ -131,6 +131,24 @@ class OverviewRecoveryTest {
         assertNull(RecoveryPackets.hint(PeerLanPackets.answer(query, "Clover", pin, false)!!, query) { true })
     }
 
+    @Test fun recoveryScanKeepsLateRepliesForTheActiveCohort() {
+        val earlyPeer = "AA".repeat(32)
+        val latePeer = "BB".repeat(32)
+        val others = List(32) { "%02X".format(it).repeat(32) }
+        val enrolled = (others + earlyPeer + latePeer).toSet()
+        val query = RecoveryPackets.query()
+        val batch = RecoveryHintBatch<Int>(setOf(earlyPeer, latePeer), enrolled::contains)
+        val replies = others + List(24) { earlyPeer } + latePeer
+        for ((address, pin) in replies.withIndex()) {
+            if (batch.isFull) break
+            val packet = checkNotNull(RecoveryPackets.answer(query.encode(), pin))
+            batch.accept(packet, query) { address }
+        }
+        assertEquals(listOf(56), batch.hints.filter { it.pin == latePeer }.map { it.endpoint })
+        assertTrue(batch.hints.none { it.pin in others })
+        assertEquals(listOf(32, 33, 34), batch.hints.filter { it.pin == earlyPeer }.map { it.endpoint })
+    }
+
     @Test fun routeRecordRejectsWrongGenerationLocalPinAndNetwork() {
         val enrollment = PairingEnrollment(PairingPeer("Fixture", "AA".repeat(32), UUID.randomUUID()), "BB".repeat(32), UUID.randomUUID())
         val routes = listOf(moved, lan, tail)

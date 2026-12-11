@@ -24,6 +24,23 @@ internal sealed partial class WindowsDeviceOverview
 {
     internal static IReadOnlyList<NearbyDevice>? TestDiscoveryHints { get; set; }
     internal static Action? TestAdmission { get; set; }
+    internal static long? TestRecoveryClock { get; set; }
+    internal Task TestBackgroundWork { get { lock (gate) return backgroundRound; } }
+    internal int TestRecoveryPort
+    {
+        get { lock (gate) return ((IPEndPoint?)recoveryResponder?.LocalEndPoint)?.Port ?? 0; }
+    }
+    internal void NotifyTestAddressChange()
+    {
+        // Exercise the production OS-event callback as if the fixture inventory changed.
+        lock (gate) networkDebounce ??= new(_ => RebindAfterNetworkChange());
+        OnNetworkAddressChanged(null, EventArgs.Empty);
+    }
+    internal Task RunTestBackgroundRound()
+    {
+        MaintainBackgroundRecovery();
+        lock (gate) return backgroundRound;
+    }
 
     internal Task? TestRecoveryWork(PairedDevice peer)
     {
@@ -32,7 +49,14 @@ internal sealed partial class WindowsDeviceOverview
 
     static partial void BeforeTestAdmission() => TestAdmission?.Invoke();
 
-    static partial void ReadTestDiscoveryHints(ref IReadOnlyList<NearbyDevice>? hints) => hints = TestDiscoveryHints;
+    static partial void ReadTestDiscoveryHints(IReadOnlySet<string> known, ref IReadOnlyList<NearbyDevice>? hints) =>
+        hints = TestDiscoveryHints?.Where(hint => hint.Fingerprint is { } pin && known.Contains(pin)).Take(32).ToArray();
+    static partial void ReadTestRecoveryClock(ref long now) => now = TestRecoveryClock ?? now;
+    static partial void ReadTestRecoveryPort(ref int port)
+    {
+        // The normal harness tests the fixed port. Keep an installed tray untouched if it owns that port.
+        if (Environment.GetEnvironmentVariable("CLOVER_TEST_ISOLATED_RECOVERY_UDP") == "1") port = 0;
+    }
 
     static partial void TranslateTestDestination(ConnectionRoute route, ref ConnectionRoute destination)
     {

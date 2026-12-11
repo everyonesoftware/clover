@@ -21,6 +21,14 @@ Use the same isolated LAN and disposable profiles as above, with both apps on th
 - [ ] As directly paired peers, verify reachability, recover a route and request hardware details while the receiver's UI is closed, including a receiver upgraded from an older build where sharing was off. An introduced but unpaired peer must never receive a snapshot.
 - [ ] Stop Clover through Android's system controls, quit Windows Clover, remove the route, and revoke a disposable pairing in separate in-flight cases. Require retirement of the relevant work, no stale notification activation or new trust from a retired request, and preservation of unrelated pairings and routes. With notifications denied, verify already paired devices still work in the background but introduced pairing cannot alert the user. Check an Android idle period separately; don't treat an ongoing notification as proof of connectivity.
 
+## Automatic LAN route recovery (physical acceptance pending)
+
+Use a Windows PC and a physical Android phone with a disposable direct pairing. Keep the Windows tray and Android foreground service running but leave both Devices screens closed. Disable Tailscale on the test peers with the owner's approval. Record the IPs and pairing identities before the test. Use an owner-approved test LAN where a reconnect can be made to yield a different IPv4 address; a Wi-Fi toggle alone is not evidence of churn.
+
+- [ ] Take the phone offline, leave the PC's network unchanged, then reconnect the phone on the same LAN with a confirmed different IPv4 address. Before interacting with either UI, capture fresh authenticated LAN route evidence in both directions at the current addresses. Record elapsed time from network return to verification and confirm the pairing identities did not change.
+- [ ] Repeat with Windows changing address while the phone stays on the same address; then take both peers offline and bring them back with both addresses changed. Include an outage long enough to leave the quick retry phase. No Retry, Add Device, foregrounding, or Tailscale traffic may cause the observed recovery.
+- [ ] For the separate introduced-peer scenario, let both endpoints learn each other first, take the introducer offline, and repeat address churn. Record whether the endpoints independently reestablish authenticated LAN connectivity; a result for directly paired devices does not establish this behavior.
+
 ## Historical storage acceptance (retired)
 
 These were the original success criteria for the retired storage work, and are not active build or release gates.

@@ -139,21 +139,39 @@ class OverviewRouteTest {
         } finally { surface.retire()() }
     }
 
-    @Test fun foregroundEntryAndRebindVerifyEnrolledPeersWithoutASelection() = withFixture { context ->
+    @Test fun backgroundScopeRetriesAnUnavailablePeerWithoutUiOrNetworkEventAndCancelsOnRetirement() = withFixture { context ->
         val pin = DeviceIdentity.load(createIfMissing = true).fingerprint
-        val trust = PeerTrust(context)
         val peer = PairingPeer("Enrolled", "AB".repeat(32), emptyNetwork)
-        val enrollment = trust.save(pin, peer, null)
+        val enrollment = PeerTrust(context).save(pin, peer, null)
         val pairing = AndroidPairing(context)
-        repeat(2) {
-            val surface = ForegroundOverview()
+        val surface = ForegroundOverview(maintainRoutes = true)
+        val first = CompletableFuture<PairingEnrollment>()
+        val retry = CompletableFuture<PairingCancellation>()
+        val stopped = CompletableFuture<Unit>()
+        try {
+            pairing.serveOverviews(surface, open = { _, _, _, _, _, _ -> null }, recover = { enrolled, cancel ->
+                if (first.complete(enrolled)) throw ConnectionUnavailable()
+                if (enrolled == enrollment && retry.complete(cancel)) {
+                    try { cancel.await(CompletableFuture<Unit>()) }
+                    catch (_: java.util.concurrent.CancellationException) { stopped.complete(Unit) }
+                }
+            }) { error("No inbound request") }
+            val seconds = java.util.concurrent.TimeUnit.SECONDS
+            assertEquals(enrollment, first.get(3, seconds))
+            val next = try { retry.get(6, seconds) } catch (_: java.util.concurrent.TimeoutException) {
+                throw AssertionError("The running service scope did not retry after remote unavailability")
+            }
+            surface.retire()()
+            stopped.get(3, seconds)
+            assertThrows(java.util.concurrent.CancellationException::class.java) { next.check() }
+            val rebound = ForegroundOverview(maintainRoutes = true)
             val entered = CompletableFuture<PairingEnrollment>()
             try {
-                pairing.serveOverviews(surface, open = { _, _, _, _, _, _ -> null },
+                pairing.serveOverviews(rebound, open = { _, _, _, _, _, _ -> null },
                     recover = { enrolled, _ -> entered.complete(enrolled) }) { error("No inbound request") }
-                assertEquals(enrollment, entered.get(3, java.util.concurrent.TimeUnit.SECONDS))
-            } finally { surface.retire()() }
-        }
+                assertEquals(enrollment, entered.get(3, seconds))
+            } finally { rebound.retire()() }
+        } finally { surface.retire()() }
     }
 
     @Test fun wildcardRecoveryIgnoresADifferentDestinationOnTheSameInterface() {
@@ -177,6 +195,43 @@ class OverviewRouteTest {
                 assertEquals(sender.localPort, admitted.port)
                 assertArrayEquals(query, admitted.data.copyOf(admitted.length))
             }
+        }
+    }
+
+    @Test fun disjointRecoveryCohortsShareTheRateLimitButNotTheirCoverage() = withFixture { context ->
+        val cm = context.getSystemService(ConnectivityManager::class.java)
+        val vpn = PairingVpn(cm)
+        val lan = AutomaticLanPath(cm, vpn)
+        val (remote, scope) = onLinkGateway(context)
+        val binding = lan.bindings().single { it.matches(scope) }
+        val background = "AB".repeat(32)
+        val paired = "AC".repeat(32)
+        val foreground = "AD".repeat(32)
+        val session = ForegroundOverview()
+        val starts = mutableListOf<Long>()
+        val scanner = LanRecovery(session, lan, vpn, "AE".repeat(32), allowedNetwork = { true },
+            collectHints = { _, _, batch ->
+                starts.add(android.os.SystemClock.elapsedRealtime())
+                val query = RecoveryPackets.query()
+                // All three reply to each nonce, even when the scan covers only one of them.
+                val request = query.encode()
+                for (reply in listOf(RecoveryPackets.answer(request, background),
+                    RecoveryPackets.pairedAnswer(request, paired), RecoveryPackets.answer(request, foreground))) {
+                    batch.accept(requireNotNull(reply), query) { LanRecovery.Endpoint(remote, binding) }
+                }
+            }) { it in setOf(background, paired, foreground) }
+        try {
+            fun find(pin: String, pairedHints: Boolean = false, scan: Boolean = true) =
+                scanner.find(pin, emptyList(), PairingCancellation(), pairedHints) { scan }.map { it.route.port }
+            assertEquals(listOf(DeviceOverview.PORT), find(background))
+            assertEquals("A different cohort must get its own scan", listOf(PairedLanProtocol.PORT), find(paired, true))
+            assertEquals("A different scan must not overwrite fresh hints", listOf(DeviceOverview.PORT), find(background, scan = false))
+            assertEquals("An on-demand peer must not inherit another peer's miss", listOf(DeviceOverview.PORT), find(foreground))
+            assertEquals(3, starts.size)
+            assertTrue(starts.zipWithNext().all { (first, second) -> second - first >= 1490 })
+        } finally {
+            session.retire()()
+            scanner.close()
         }
     }
 

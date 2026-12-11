@@ -9,6 +9,12 @@ Background availability changes who owns existing scoped networking, not what a 
 - Background reachability and bounded route recovery retain current peer/graph authorization, binding and expiry checks. Hardware details are always available on request to directly paired peers while the serving lifetime is active; there is no Clover opt-out, and obsolete preferences are ignored. Preserve the existing inventory-unavailable result, framing and version negotiation. A locked device must not display a code or accept approval before the user opens Clover through the normal OS unlock path.
 - Stopping, quitting, losing scope, or losing the relevant peer authorization retires in-flight work and prevents stale callbacks from publishing data or saving state. Recheck the current local identity, enrolled peer generation or graph membership, network scope, and permission at publication. Stopping Clover does not remove saved pairings or routes.
 
+## Directly paired LAN recovery
+
+- The background owner starts a recovery round on startup and after a material local network change, without waiting for Devices to open. Retire the old scope at the first change notification, then coalesce the burst before reopening scoped listeners and recovery.
+- Continue bounded recovery rounds even when only the remote peer changed networks. Start with a two-second retry delay and back off to a sixty-second delay between rounds; these delays are scheduling policy, not a reconnection deadline. Rotate bounded batches across enrolled peers. A new scope starts at the quick cadence again; retiring the owner cancels pending work.
+- A LAN discovery response is only an address hint. Verify new routes with the current pairing identity and exact LAN scope before publishing. Do not treat the old address, a discovery response, or a previously saved route as proof of current reachability. A working Tailscale path is optional and must not be required for LAN rediscovery. This does not change introduced-peer protocols or authorize any new pairing.
+
 ## Incoming introduced requests
 
 1. Use the existing pinned mutual TLS and exact on-link scope, then validate the current graph and enrollment session before offering a local approval. An unknown or already-paired leaf must not generate an introduced-pairing notification. New-device enrollment still requires **Add Device**.
@@ -17,4 +23,4 @@ Background availability changes who owns existing scoped networking, not what a 
 
 ## Native acceptance
 
-Use the [physical checklist](../docs/acceptance.md#background-availability-physical-acceptance-pending). Keep protocol fixtures, running native process checks, and real two-device acceptance distinct.
+Use the [background availability](../docs/acceptance.md#background-availability-physical-acceptance-pending) and [LAN route recovery](../docs/acceptance.md#automatic-lan-route-recovery-physical-acceptance-pending) physical checklists. Keep protocol fixtures, running native process checks, and real two-device acceptance distinct.

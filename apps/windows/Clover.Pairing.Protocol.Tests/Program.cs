@@ -50,6 +50,11 @@ if (args is ["--route-recovery"])
     await RouteRecoveryTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
     return;
 }
+if (args is ["--background-recovery"])
+{
+    await RouteRecoveryTests.RunBackgroundAsync(hostIdentity, joinIdentity);
+    return;
+}
 if (args is ["--overview-surface"])
 {
     await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));

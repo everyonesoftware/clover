@@ -59,7 +59,7 @@ fi
 run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 40
 run_test service-lan-mesh "$package" "$package.pairing.LanMeshDeviceTest" 1
 run_test service-paired-lan "$package" "$package.pairing.PairedLanDeviceTest" 2
-run_test service-overview-routes com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.OverviewRouteTest 7
+run_test service-overview-routes com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.OverviewRouteTest 8
 sdk=$(adb -s "$serial" shell getprop ro.build.version.sdk | tr -d '\r')
 if [[ ! "$sdk" =~ ^[0-9]+$ ]]; then
  printf 'Invalid Android API level: %s\n' "$sdk" >&2

@@ -25,10 +25,15 @@ internal sealed partial class WindowsDeviceOverview
         internal Task Task { get; set; } = System.Threading.Tasks.Task.CompletedTask;
     }
 
-    private const int MaxStartupPeers = 16, MaxJobs = 24, MaxCandidates = 8;
+    private const int MaxBackgroundPeers = 16, MaxJobs = 24, MaxCandidates = 8;
+    private const int RecoveryConcurrency = 2, RecoveryBudgetMs = 14_000;
+    // Allow a full queue to drain (including one wave of scheduling slack),
+    // but do not leave obsolete waiters alive indefinitely under enrollment churn.
+    private const int RecoveryQueueMs = ((MaxJobs - 1) / RecoveryConcurrency + 1) * RecoveryBudgetMs;
     private readonly Dictionary<string, RecoveryJob> jobs = new(StringComparer.Ordinal);
-    private readonly Dictionary<string, Dictionary<(PairingMode, string), RouteEvidence>> routeEvidence = new(StringComparer.Ordinal);
-    private readonly SemaphoreSlim recoverySlots = new(2, 2);
+    private sealed record RouteObservation(RouteEvidence Evidence, long At);
+    private readonly Dictionary<string, Dictionary<(PairingMode, string), RouteObservation>> routeEvidence = new(StringComparer.Ordinal);
+    private readonly SemaphoreSlim recoverySlots = new(RecoveryConcurrency, RecoveryConcurrency);
     private CancellationTokenSource scopeWork = new();
     private Timer? networkDebounce;
     private WindowsPairingIngress.RouteWatch? routeWatch;
@@ -36,8 +41,14 @@ internal sealed partial class WindowsDeviceOverview
     private Socket? recoveryResponder;
 
     private Task<IReadOnlyList<NearbyDevice>>? scanTask;
+    private IReadOnlySet<string> scanPeers = new HashSet<string>();
     private long scanStarted;
-    private long nextBackgroundScan;
+    private const int ScanReuseMs = 1_800;
+    private static readonly int[] RecoveryDelaysMs = [2_000, 4_000, 8_000, 16_000, 30_000, 60_000];
+    private Timer? backgroundRecovery;
+    private Task backgroundRound = Task.CompletedTask;
+    private int retryStep;
+    private string? lastBackgroundPeer;
 
     public event Action<PairedDevice>? RoutesChanged;
     public event Action? NetworkChanged;
@@ -47,7 +58,7 @@ internal sealed partial class WindowsDeviceOverview
         lock (gate)
             return IsRetired || scopeWork.IsCancellationRequested ? RouteHealth.Empty :
                 new(jobs.ContainsKey(peer.Fingerprint), routeEvidence.TryGetValue(peer.Fingerprint, out var observed)
-                ? new Dictionary<(PairingMode, string), RouteEvidence>(observed) : []);
+                ? observed.ToDictionary(item => item.Key, item => item.Value.Evidence) : []);
     }
 
     private void Observe(PairedDevice peer, ConnectionRoute route, RouteEvidence evidence, CancellationToken ct)
@@ -59,7 +70,7 @@ internal sealed partial class WindowsDeviceOverview
             if (!routeEvidence.TryGetValue(peer.Fingerprint, out var observed))
                 routeEvidence.Add(peer.Fingerprint, observed = []);
             if (observed.Count >= 16 && !observed.ContainsKey((route.Mode, route.Host))) observed.Remove(observed.Keys.First());
-            observed[(route.Mode, route.Host)] = evidence;
+            observed[(route.Mode, route.Host)] = new(evidence, RecoveryClock());
         }
         RoutesChanged?.Invoke(peer);
     }
@@ -67,7 +78,12 @@ internal sealed partial class WindowsDeviceOverview
     // Called under gate only. Neither a selected peer nor a saved route is needed to serve.
     private void StartRecovery()
     {
-        if (IsRetired || publishRoute is null || admissions.Count == 0) return;
+        if (IsRetired || publishRoute is null || scopeWork.IsCancellationRequested) return;
+        if (admissions.Count == 0)
+        {
+            backgroundRecovery?.Change(Timeout.Infinite, Timeout.Infinite);
+            return;
+        }
         if (fixtureNetwork is null && networkDebounce is null)
         {
             networkDebounce = new(_ => RebindAfterNetworkChange());
@@ -81,27 +97,49 @@ internal sealed partial class WindowsDeviceOverview
         Volatile.Write(ref activeInterfaces, Current(PairingMode.Lan).Concat(Current(PairingMode.Tailscale))
             .Select(e => e.Scope.InterfaceIndex).Distinct().ToArray());
         BindRecoveryResponder();
+        backgroundRecovery ??= new(_ => MaintainBackgroundRecovery());
+        retryStep = 0;
         QueueKnownPeerRecovery();
     }
 
-    internal void MaintainBackgroundRecovery()
+    private void MaintainBackgroundRecovery()
     {
         lock (gate)
         {
-            if (IsRetired || publishRoute is null || admissions.Count == 0 || scopeWork.IsCancellationRequested ||
-                Environment.TickCount64 < nextBackgroundScan) return;
+            if (IsRetired || admissions.Count == 0 || scopeWork.IsCancellationRequested) return;
+            if (!backgroundRound.IsCompleted)
+            {
+                backgroundRecovery!.Change(RecoveryDelaysMs[0], Timeout.Infinite);
+                return;
+            }
             QueueKnownPeerRecovery();
         }
     }
 
-    // The same bounded jobs and shared LAN scan handle startup, network change,
-    // and occasional recovery when a remote peer returns or changes address.
-    // Previously verified addresses are not polled for hardware snapshots.
+    // One-shot scheduling is independent of the tray's slower enrollment refresh.
+    // Only one background batch runs at a time; steady-state discovery remains bounded.
     private void QueueKnownPeerRecovery()
     {
-        nextBackgroundScan = Environment.TickCount64 + 60_000;
-        foreach (var admission in admissions.Values.Take(MaxStartupPeers))
-            _ = QueueRecovery(admission.Peer, admission.Enrollment, [], scan: true);
+        var pins = admissions.Keys.Order(StringComparer.Ordinal).ToArray();
+        int start = lastBackgroundPeer is null ? 0 : Array.FindIndex(pins,
+            pin => StringComparer.Ordinal.Compare(pin, lastBackgroundPeer) > 0);
+        if (start < 0) start = 0;
+        var batch = new List<Task>();
+        foreach (var pin in pins.Skip(start).Take(MaxBackgroundPeers))
+        {
+            if (jobs.Count >= MaxJobs && !jobs.ContainsKey(pin)) break;
+            var admission = admissions[pin];
+            batch.Add(QueueRecovery(admission.Peer, admission.Enrollment, [], scan: true));
+            lastBackgroundPeer = pin;
+        }
+        backgroundRound = Task.WhenAll(batch);
+        if (batch.Count == 0)
+        {
+            backgroundRecovery!.Change(RecoveryDelaysMs[0], Timeout.Infinite);
+            return;
+        }
+        backgroundRecovery!.Change(RecoveryDelaysMs[retryStep], Timeout.Infinite);
+        if (retryStep < RecoveryDelaysMs.Length - 1) retryStep++;
     }
 
     private void OnNetworkAddressChanged(object? sender, EventArgs args) => ScheduleRebind();
@@ -111,8 +149,10 @@ internal sealed partial class WindowsDeviceOverview
     {
         lock (gate)
         {
-            if (IsRetired || networkDebounce is null) return;
-            if (!scopeWork.IsCancellationRequested) scopeWork.Cancel();
+            if (IsRetired || networkDebounce is null || scopeWork.IsCancellationRequested) return;
+            // Coalesce the rest of this burst without moving the first rebind deadline.
+            scopeWork.Cancel();
+            backgroundRecovery?.Change(Timeout.Infinite, Timeout.Infinite);
             networkDebounce.Change(350, Timeout.Infinite);
         }
     }
@@ -127,6 +167,7 @@ internal sealed partial class WindowsDeviceOverview
             scopeWork.Dispose();
             scopeWork = new();
             scanTask = null;
+            backgroundRound = Task.CompletedTask;
             jobs.Clear();
             // The last checked result is directional evidence, but not for the new scope.
             routeEvidence.Clear();
@@ -138,6 +179,8 @@ internal sealed partial class WindowsDeviceOverview
 
     private void RetireRecovery()
     {
+        backgroundRecovery?.Dispose();
+        backgroundRecovery = null;
         if (networkDebounce is not null)
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
@@ -161,7 +204,9 @@ internal sealed partial class WindowsDeviceOverview
         if (lan.Length == 0 || localPins.Length != 1 || recoveryResponder is not null) return;
         try
         {
-            var socket = recoveryResponder = PairingDiscovery.OpenDiscoveryListener(PairingDiscovery.RecoveryUdpPort);
+            int port = PairingDiscovery.RecoveryUdpPort;
+            if (fixtureNetwork is not null) ReadTestRecoveryPort(ref port);
+            var socket = recoveryResponder = PairingDiscovery.OpenDiscoveryListener(port);
             var ct = scopeWork.Token;
             _ = Task.Run(async () =>
             {
@@ -217,25 +262,28 @@ internal sealed partial class WindowsDeviceOverview
             if (created)
             {
                 var ct = scopeWork.Token;
-                job.Task = Task.Run(() => RecoverAsync(peer, job, ct));
+                // Register in admission order, not whichever worker reaches the semaphore first.
+                var slot = recoverySlots.WaitAsync(RecoveryQueueMs, ct);
+                job.Task = Task.Run(() => RecoverAsync(peer, job, slot, ct));
             }
             return job.Task;
         }
     }
 
-    private async Task RecoverAsync(PairedDevice peer, RecoveryJob job, CancellationToken scope)
+    private async Task RecoverAsync(PairedDevice peer, RecoveryJob job, Task<bool> slot, CancellationToken scope)
     {
-        using var budget = CancellationTokenSource.CreateLinkedTokenSource(scope);
-        budget.CancelAfter(TimeSpan.FromSeconds(14));
-        var ct = budget.Token;
-
         bool scanned = false;
         bool slotted = false;
         try
         {
-            RoutesChanged?.Invoke(peer);
-            await recoverySlots.WaitAsync(ct).ConfigureAwait(false);
-            slotted = true;
+            try { RoutesChanged?.Invoke(peer); }
+            finally { slotted = await slot.ConfigureAwait(false); }
+            if (!slotted) return;
+            // Waiting behind a slow peer must not consume any of this peer's probe budget.
+            using var budget = CancellationTokenSource.CreateLinkedTokenSource(scope);
+            budget.CancelAfter(RecoveryBudgetMs);
+            var ct = budget.Token;
+            ct.ThrowIfCancellationRequested();
             using var identity = WithEnrollment(peer, (cert, enrolled) => enrolled == job.Enrollment
                 ? new X509Certificate2(cert) : throw Rejected());
             while (true)
@@ -248,7 +296,7 @@ internal sealed partial class WindowsDeviceOverview
                     if (IsRetired) return;
                     offers = job.Pending.ToArray();
                     job.Pending.Clear();
-                    discovery = !scanned && job.Scan ? ScanAsync(scope) : null;
+                    discovery = !scanned && job.Scan ? ScanAsync(peer.Fingerprint, job, scope, ct) : null;
                     if (discovery is not null) scanned = true;
                     if (offers.Length == 0 && discovery is null)
                     {
@@ -258,7 +306,7 @@ internal sealed partial class WindowsDeviceOverview
                 }
                 if (discovery is not null)
                 {
-                    var found = await discovery.WaitAsync(ct).ConfigureAwait(false);
+                    var found = await discovery.ConfigureAwait(false);
                     lock (gate)
                         foreach (var candidate in FromDiscovery(found)) job.Add(candidate);
                 }
@@ -275,7 +323,7 @@ internal sealed partial class WindowsDeviceOverview
                     try
                     {
                         if (listRoutes(peer).Routes.Any(r => r.Mode == route.Mode && r.Host == route.Host) &&
-                            IsVerified(peer, route)) continue;
+                            IsVerified(peer, route, fresh: source.HasValue)) continue;
                         var (reply, requireScope) = await FetchRouteAsync(peer, job.Enrollment, route, identity, ct,
                             requireStored: false, source).ConfigureAwait(false);
                         if (reply.Status == DeviceOverviewStatus.SharingOff) continue;
@@ -324,24 +372,58 @@ internal sealed partial class WindowsDeviceOverview
             .Select(item => new RecoveryCandidate(new(PairingMode.Lan, item.Address), item.DiscoveryScope));
     }
 
-    private bool IsVerified(PairedDevice peer, ConnectionRoute route)
+    private bool IsVerified(PairedDevice peer, ConnectionRoute route, bool fresh = false)
     {
+        // Old evidence must not indefinitely suppress a new pinned LAN probe.
         lock (gate) return routeEvidence.TryGetValue(peer.Fingerprint, out var items) &&
-            items.GetValueOrDefault((route.Mode, route.Host)) == RouteEvidence.Verified;
+            items.GetValueOrDefault((route.Mode, route.Host)) is { Evidence: RouteEvidence.Verified } proof &&
+            (!fresh || RecoveryClock() - proof.At < 60_000);
     }
 
-    // One shared bounded round per network scope; late peers share that round instead of each broadcasting.
-    private Task<IReadOnlyList<NearbyDevice>> ScanAsync(CancellationToken ct)
+    private long RecoveryClock()
     {
         long now = Environment.TickCount64;
-        if (scanTask is not null && (!scanTask.IsCompleted || now - scanStarted < 1800)) return scanTask;
-        scanStarted = now;
+        if (fixtureNetwork is not null) ReadTestRecoveryClock(ref now);
+        return now;
+    }
+
+    // Share one round per scope. A late job outside the current cohort waits for
+    // the next round instead of silently missing a reply the scanner filtered out.
+    private async Task<IReadOnlyList<NearbyDevice>> ScanAsync(string pin, RecoveryJob job, CancellationToken scope, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task<IReadOnlyList<NearbyDevice>> round;
+            bool covered;
+            int wait;
+            lock (gate)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (IsRetired || jobs.GetValueOrDefault(pin) != job) throw Rejected();
+                long now = RecoveryClock(), remaining = ScanReuseMs - (now - scanStarted);
+                if (scanTask is null || scanTask.IsCompleted && remaining <= 0)
+                {
+                    scanStarted = now;
+                    scanPeers = jobs.Where(item => item.Value.Scan).Select(item => item.Key).ToHashSet(StringComparer.Ordinal);
+                    scanTask = StartScan(scope, scanPeers);
+                }
+                round = scanTask;
+                covered = scanPeers.Contains(pin);
+                wait = round.IsCompleted && remaining > 0 ? (int)remaining : 0;
+            }
+            if (covered) return await round.WaitAsync(ct).ConfigureAwait(false);
+            if (wait > 0) await Task.Delay(wait, ct).ConfigureAwait(false);
+            else await round.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private Task<IReadOnlyList<NearbyDevice>> StartScan(CancellationToken ct, IReadOnlySet<string> known)
+    {
         var bindings = Current(PairingMode.Lan).Where(e => e.Scope.Broadcast is not null).Take(MaxListeners).ToArray();
-        var known = admissions.Keys.ToHashSet(StringComparer.Ordinal);
         IReadOnlyList<NearbyDevice>? fixtureHints = null;
-        if (fixtureNetwork is not null) ReadTestDiscoveryHints(ref fixtureHints);
-        if (fixtureHints is not null) return scanTask = Task.FromResult(fixtureHints);
-        return scanTask = PairingDiscovery.FindAsync(bindings.Select(e => e.Scope).ToArray(), s => s.Broadcast,
+        if (fixtureNetwork is not null) ReadTestDiscoveryHints(known, ref fixtureHints);
+        if (fixtureHints is not null) return Task.FromResult(fixtureHints);
+        return PairingDiscovery.FindAsync(bindings.Select(e => e.Scope).ToArray(), s => s.Broadcast,
             PairingDiscovery.RecoveryUdpPort, TimeSpan.FromMilliseconds(900), ct, peerMode: true, acceptRecovery: (scope, peerAddress, pin) =>
             {
                 if (!known.Contains(pin) || !new DeviceRouteOffer(PairingMode.Lan, peerAddress).Eligible || ct.IsCancellationRequested)
@@ -352,5 +434,7 @@ internal sealed partial class WindowsDeviceOverview
                 Current(PairingMode.Lan).Any(e => e.Scope == scope) && network.UsesExactRoute(scope, target));
     }
 
-    static partial void ReadTestDiscoveryHints(ref IReadOnlyList<NearbyDevice>? hints);
+    static partial void ReadTestDiscoveryHints(IReadOnlySet<string> known, ref IReadOnlyList<NearbyDevice>? hints);
+    static partial void ReadTestRecoveryClock(ref long now);
+    static partial void ReadTestRecoveryPort(ref int port);
 }

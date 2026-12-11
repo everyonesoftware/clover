@@ -22,6 +22,7 @@ internal static class RouteRecoveryTests
             Need(WindowsPairingIngress.UsesOnLinkIPv4Route(new(IPAddress.Loopback, 8, index), IPAddress.Parse("127.0.0.2")),
                 "Native source-specific on-link route readback failed.");
         await LanOnlyAsync(host, client, index);
+        await RunBackgroundAsync(host, client);
         await OfferChainAsync(host, client, index);
         using var alien = create();
         foreach (string behavior in new[] { "replace", "startup", "wrong leaf", "scope lost", "v1 candidate", "re-enroll", "foreground ended", "tray quit" })
@@ -302,6 +303,292 @@ internal static class RouteRecoveryTests
         }
     }
 
+    internal static async Task RunBackgroundAsync(X509Certificate2 host, X509Certificate2 client)
+    {
+        int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            .GetIPProperties().GetIPv4Properties().Index;
+        await BackgroundReturnAsync(host, client, index);
+        await BackgroundReturnAsync(host, client, index, localChange: true);
+        await SameAddressAsync(host, client, index);
+        await RotatingBackgroundAsync(host, client, index);
+        await QueuedBackgroundPeerAsync(host, client, index);
+    }
+
+    private static async Task QueuedBackgroundPeerAsync(X509Certificate2 host, X509Certificate2 client, int index)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+        using var release = new ManualResetEventSlim();
+        var root = Path.Combine(Path.GetTempPath(), "clover-background-queued-" + Guid.NewGuid().ToString("N"));
+        var state = new PairingState(root, _ => new(client));
+        var pin = DeviceOverviewTls.Pin(host);
+        var peer = new PairedDevice("reachable peer", pin, Guid.Empty, false);
+        PairedDevice[] blockers = [new("slow peer 1", 1.ToString("X64"), Guid.Empty, false),
+            new("slow peer 2", 2.ToString("X64"), Guid.Empty, false)];
+        var scope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
+        var route = new ConnectionRoute(PairingMode.Lan, "192.168.74.42", DeviceOverviewWire.Port) { OverviewOnly = true };
+        var occupied = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        int active = 0;
+        try
+        {
+            foreach (var enrolled in blockers.Append(peer))
+                state.SavePeerEnrollment(new(enrolled.Name, enrolled.Fingerprint), client, ct.Token);
+            WindowsDeviceOverview.TestDiscoveryHints = [.. blockers.Select(p =>
+                new NearbyDevice("Clover", IPAddress.Parse("192.168.74.41"), p.Fingerprint, true, scope)),
+                new("Clover", IPAddress.Parse(route.Host), pin, true, scope)];
+            using var sender = new WindowsDeviceOverview(state, p =>
+                {
+                    if (p != peer)
+                    {
+                        if (Interlocked.Increment(ref active) == blockers.Length) occupied.TrySetResult();
+                        release.Wait(ct.Token); // Hold both slots at the probe boundary past a full job budget.
+                    }
+                    return new(state.ListPeerRoutes(p.Fingerprint), false);
+                }, () => null,
+                new(mode => mode == PairingMode.Lan ? [new(mode, "fixture", "fixture", scope)] : [],
+                    _ => true, (_, _) => true, (_, _) => true),
+                (p, cert, generation, verified, token, live) =>
+                    state.PublishPeerOverview(p.Fingerprint, cert, generation!.Value, verified, token, live));
+            sender.RoutesChanged += p =>
+            {
+                if (p == peer && sender.Health(p).Searching) queued.TrySetResult();
+            };
+            using var listener = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
+            listener.Start();
+            await sender.StartAsync(blockers);
+            await occupied.Task.WaitAsync(ct.Token);
+            await sender.StartAsync([.. blockers, peer]);
+            var round = sender.TestBackgroundWork;
+            await queued.Task.WaitAsync(ct.Token);
+            await Task.Delay(TimeSpan.FromSeconds(14.25), ct.Token);
+            Need(!listener.Pending(), "A queued peer bypassed the two occupied recovery slots.");
+            release.Set();
+            var serve = Serve();
+            await round.WaitAsync(ct.Token);
+            Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]),
+                "Queued LAN peer lost its verification budget before either recovery slot was free.");
+            await serve;
+            Console.WriteLine("PASS queued background LAN peer retains a full verification budget after both slots stall");
+
+            async Task Serve()
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+                await DeviceOverviewTls.ServeAsync(accepted, host,
+                    key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => null, write => write(), ct.Token);
+            }
+        }
+        finally
+        {
+            release.Set();
+            await ct.CancelAsync();
+            WindowsDeviceOverview.TestDiscoveryHints = null;
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static async Task RotatingBackgroundAsync(X509Certificate2 host, X509Certificate2 client, int index)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var root = Path.Combine(Path.GetTempPath(), "clover-background-rotation-" + Guid.NewGuid().ToString("N"));
+        var state = new PairingState(root, _ => new(client));
+        var pin = DeviceOverviewTls.Pin(host);
+        var peer = new PairedDevice("returning device", pin, Guid.Empty, false);
+        PairedDevice[] enrolled = [.. Enumerable.Range(1, 32).Select(i => new PairedDevice($"fixture {i}", i.ToString("X64"), Guid.Empty, false)), peer];
+        var scope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
+        var route = new ConnectionRoute(PairingMode.Lan, "192.168.74.42", DeviceOverviewWire.Port) { OverviewOnly = true };
+        try
+        {
+            foreach (var p in enrolled) state.SavePeerEnrollment(new(p.Name, p.Fingerprint), client, ct.Token);
+            WindowsDeviceOverview.TestRecoveryClock = 5_000;
+            // Earlier non-target replies fill the protocol's response cap unless the scan admits its own batch.
+            WindowsDeviceOverview.TestDiscoveryHints = [.. enrolled[..^1].Select((p, i) =>
+                new NearbyDevice("Clover", IPAddress.Parse($"192.168.74.{100 + i}"), p.Fingerprint, true, scope)),
+                new("Clover", IPAddress.Parse(route.Host), pin, true, scope)];
+            using var sender = new WindowsDeviceOverview(state, p => new(state.ListPeerRoutes(p.Fingerprint), false), () => null,
+                new(mode => mode == PairingMode.Lan ? [new(mode, "fixture", "fixture", scope)] : [],
+                    _ => true, (_, _) => true, (_, _) => true),
+                (p, cert, active, verified, token, live) => state.PublishPeerOverview(p.Fingerprint, cert, active!.Value, verified, token, live));
+            using var listener = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
+            listener.Start();
+            var server = Serve();
+            await sender.StartAsync(enrolled);
+            await sender.TestBackgroundWork.WaitAsync(ct.Token);
+            for (int round = 0; round < 2; round++)
+            {
+                Need(state.ListPeerRoutes(pin).Count == 0 && !listener.Pending(), "A recovery round exceeded the bounded enrollment batch.");
+                WindowsDeviceOverview.TestRecoveryClock += 2_000;
+                await sender.RunTestBackgroundRound().WaitAsync(ct.Token);
+            }
+            Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]),
+                "Subsequent bounded background rounds starved a currently enrolled peer beyond the startup batch.");
+            await server;
+            Console.WriteLine("PASS bounded background batches rotate to enrolled LAN peers outside the startup batch");
+
+            async Task Serve()
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+                await DeviceOverviewTls.ServeAsync(accepted, host,
+                    key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => null, write => write(), ct.Token);
+            }
+        }
+        finally
+        {
+            await ct.CancelAsync();
+            WindowsDeviceOverview.TestRecoveryClock = null;
+            WindowsDeviceOverview.TestDiscoveryHints = null;
+            Directory.Delete(root, true);
+        }
+    }
+
+    private static async Task SameAddressAsync(X509Certificate2 host, X509Certificate2 client, int index)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var root = Path.Combine(Path.GetTempPath(), "clover-background-same-ip-" + Guid.NewGuid().ToString("N"));
+        var pin = DeviceOverviewTls.Pin(host);
+        var peer = new PairedDevice("fixture", pin, Guid.Empty, false);
+        var scope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
+        var route = new ConnectionRoute(PairingMode.Lan, "192.168.74.42", DeviceOverviewWire.Port) { OverviewOnly = true };
+        var state = new PairingState(root, _ => new(client));
+        var generation = state.SavePeerEnrollment(new(peer.Name, pin), client, ct.Token);
+        var originalTrust = Directory.GetFiles(root).ToDictionary(path => path, File.ReadAllBytes);
+        int proofs = 0;
+        try
+        {
+            using var sender = new WindowsDeviceOverview(state, _ => new(state.ListPeerRoutes(pin), false), () => null,
+                new(mode => mode == PairingMode.Lan ? [new(mode, "fixture", "fixture", scope)] : [],
+                    _ => true, (_, _) => true, (_, _) => true),
+                (_, cert, active, verified, token, live) =>
+                {
+                    Need(active == generation && verified == route, "Background LAN proof crossed the enrollment or target.");
+                    state.PublishPeerOverview(pin, cert, generation, verified, token, live);
+                    Interlocked.Increment(ref proofs);
+                });
+            WindowsDeviceOverview.TestRecoveryClock = 5_000;
+            WindowsDeviceOverview.TestDiscoveryHints = [new("Clover", IPAddress.Parse(route.Host), pin, true, scope)];
+            using (var listener = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port))
+            {
+                listener.Start();
+                var first = Serve(listener);
+                await sender.StartAsync([peer]);
+                await first;
+                while (sender.Health(peer).Searching) await Task.Delay(10, ct.Token);
+            }
+            Need(proofs == 1, "The initial LAN route was not pinned and verified.");
+            await sender.RunTestBackgroundRound().WaitAsync(ct.Token);
+            Need(proofs == 1 && sender.Health(peer).Observed[(route.Mode, route.Host)] == RouteEvidence.Verified,
+                "Fresh same-address evidence should suppress immediate rechecks.");
+
+            WindowsDeviceOverview.TestRecoveryClock += 61_000;
+            using var returned = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
+            returned.Start();
+            var again = Serve(returned);
+            await sender.RunTestBackgroundRound().WaitAsync(ct.Token);
+            Need(proofs == 2, "A stale verified LAN address permanently suppressed a fresh pinned probe after the peer returned.");
+            await again;
+            Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]) &&
+                originalTrust.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)),
+                "Same-address recovery changed saved trust or duplicated the route.");
+            Console.WriteLine("PASS stale same-address LAN evidence is reverified after return without mutating trust");
+        }
+        finally
+        {
+            await ct.CancelAsync();
+            WindowsDeviceOverview.TestRecoveryClock = null;
+            WindowsDeviceOverview.TestDiscoveryHints = null;
+            Directory.Delete(root, true);
+        }
+
+        async Task Serve(TcpListener listener)
+        {
+            using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+            await DeviceOverviewTls.ServeAsync(accepted, host,
+                key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => null, write => write(), ct.Token);
+        }
+    }
+
+    private static async Task BackgroundReturnAsync(X509Certificate2 host, X509Certificate2 client, int index, bool localChange = false)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(9));
+        var root = Path.Combine(Path.GetTempPath(), "clover-background-return-" + Guid.NewGuid().ToString("N"));
+        var pin = DeviceOverviewTls.Pin(host);
+        var peer = new PairedDevice("fixture", pin, Guid.Empty, false);
+        var originalScope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
+        var changedScope = new PairingLanScope(IPAddress.Parse("127.0.76.3"), 24, index);
+        bool changed = false;
+        PairingLanScope CurrentScope() => Volatile.Read(ref changed) ? changedScope : originalScope;
+        var route = new ConnectionRoute(PairingMode.Lan, "192.168.74.42", DeviceOverviewWire.Port) { OverviewOnly = true };
+        var state = new PairingState(root, _ => new(client));
+        var generation = state.SavePeerEnrollment(new(peer.Name, pin), client, ct.Token);
+        var saved = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var sender = new WindowsDeviceOverview(state, _ => new(state.ListPeerRoutes(pin), false), () => null,
+            new(mode => mode == PairingMode.Lan ? [new(mode, "fixture", "fixture", CurrentScope())] : [],
+                _ => true, (_, _) => true, (_, _) => true),
+            (_, cert, active, verified, token, live) =>
+            {
+                Need(active == generation && verified == route, "Background LAN proof crossed the enrollment or target.");
+                state.PublishPeerOverview(pin, cert, generation, verified, token, live);
+                saved.TrySetResult();
+            });
+        WindowsDeviceOverview.TestDiscoveryHints = [];
+        using var tray = new TrayDeviceOverview(sender, () => [peer]);
+        var startupMissed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool began = false;
+        sender.RoutesChanged += p =>
+        {
+            if (p != peer) return;
+            if (sender.Health(p).Searching) began = true;
+            else if (began) startupMissed.TrySetResult();
+        };
+        var run = tray.RunAsync(ct.Token);
+        try
+        {
+            await startupMissed.Task.WaitAsync(ct.Token);
+            Need(state.ListPeerRoutes(pin).Count == 0, "Offline startup fabricated a route.");
+            using var listener = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
+            listener.Start();
+            Volatile.Write(ref changed, localChange);
+            WindowsDeviceOverview.TestDiscoveryHints = [new("Clover", IPAddress.Parse(route.Host), pin, true, CurrentScope())];
+            var serve = Serve();
+            if (localChange)
+            {
+                // Notification bursts may continue while the new source is already usable.
+                for (int i = 0; i < 18 && !saved.Task.IsCompleted; i++)
+                {
+                    sender.NotifyTestAddressChange();
+                    await Task.Delay(100, ct.Token);
+                }
+                Need(saved.Task.IsCompleted, "A local address notification burst deferred the immediate recovery round.");
+            }
+            else
+            {
+                try { await saved.Task.WaitAsync(ct.Token); }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested)
+                { throw new Exception("The tray did not recover a returning LAN peer during its quick retry window."); }
+            }
+            await serve;
+            Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]),
+                "The background-verified LAN route did not survive reopen.");
+            Console.WriteLine(localChange ? "PASS local address notification burst immediately restarts tray LAN recovery on the new source" :
+                "PASS tray-only quick LAN recovery after an offline startup (no view, request or Tailscale)");
+
+            async Task Serve()
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+                Need((accepted.Client.RemoteEndPoint as IPEndPoint)?.Address.Equals(CurrentScope().Address) == true,
+                    "Recovery connected from the retired local source.");
+                await DeviceOverviewTls.ServeAsync(accepted, host,
+                    key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => null, write => write(), ct.Token);
+            }
+        }
+        finally
+        {
+            await ct.CancelAsync();
+            try { await run; } catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            WindowsDeviceOverview.TestDiscoveryHints = null;
+            Directory.Delete(root, true);
+        }
+    }
+
     private static async Task OfferChainAsync(X509Certificate2 host, X509Certificate2 client, int index)
     {
         using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(12));
@@ -355,7 +642,10 @@ internal static class RouteRecoveryTests
     private static async Task VerifySeparateUdp(WindowsDeviceOverview surface, IPAddress target, string pin, CancellationToken ct)
     {
         using var socket = new UdpClient(new IPEndPoint(IPAddress.Parse("127.0.76.6"), 0));
-        var dest = new IPEndPoint(target, PairingDiscovery.RecoveryUdpPort);
+        bool isolated = Environment.GetEnvironmentVariable("CLOVER_TEST_ISOLATED_RECOVERY_UDP") == "1";
+        int port = surface.TestRecoveryPort;
+        Need(port > 0 && (isolated || port == PairingDiscovery.RecoveryUdpPort), "The scoped recovery responder did not bind its expected UDP port.");
+        var dest = new IPEndPoint(target, port);
         var nonce = Guid.NewGuid();
         await socket.SendAsync(PairingLanProtocol.PeerQuery(nonce), dest, ct);
         using (var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct))
@@ -370,7 +660,7 @@ internal static class RouteRecoveryTests
             PairingLanProtocol.TryReadCapabilityReply(reply.Buffer, nonce, out var name, out var leaf, out bool live) &&
             name == "Clover" && leaf == pin && live, "Recovery UDP did not report the exact live scoped service.");
         Need(surface.Health(new("fixture", pin, Guid.Empty, false)).Observed.Count == 0, "Recovery UDP advertised trust instead of a hint.");
-        Console.WriteLine("PASS real scoped recovery UDP 48557, exact source, v4 only, anonymized name");
+        Console.WriteLine($"PASS real scoped recovery UDP {(isolated ? "(isolated fixture port)" : "48557")}, exact source, v4 only, anonymized name");
     }
 
     private static void Need(bool ok, string detail) { if (!ok) throw new Exception(detail); }

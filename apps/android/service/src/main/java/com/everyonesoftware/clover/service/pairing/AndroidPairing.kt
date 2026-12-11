@@ -17,7 +17,6 @@ import java.security.MessageDigest
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.time.Instant
-import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
@@ -103,7 +102,9 @@ internal class AndroidPairing(context: Context) {
 
     @TargetApi(29)
     private fun recoverPeerOverview(peer: PairingPeer, session: ForegroundOverview, cancellation: PairingCancellation,
-        expected: PairingEnrollment?, scan: () -> Boolean, report: (OverviewRecoveryReport) -> Unit) {
+        expected: PairingEnrollment?, scan: () -> Boolean, discoveryOnly: Boolean = false,
+        cohort: Set<String> = setOf(peer.fingerprint),
+        report: (OverviewRecoveryReport) -> Unit) {
         if (Build.VERSION.SDK_INT < 29 || !session.isOpen) throw ConnectionUnavailable()
         val identity = currentIdentity()
         val enrollment = overviewEnrollment(peer, identity)
@@ -118,11 +119,13 @@ internal class AndroidPairing(context: Context) {
             if (!session.isOpen) throw ConnectionRejected()
         }
         current()
-        recoverOverview(initial, cancellation, discover = {
+        // Maintenance starts a new scoped discovery request, not a fallback from a rejected saved route.
+        // The old address may now belong to someone else. Keep the foreground saved-route chain unchanged.
+        recoverOverview(if (discoveryOnly) emptyList() else initial, cancellation, discover = {
             current()
             withOverviewEnrollment(enrollment, identity) {}
             cancellation.awaitUntil(session.lanRecovery, 700)
-            session.lanRecovery.getNow(null)?.find(peer.fingerprint, initial, cancellation, scan = scan).orEmpty()
+            session.lanRecovery.getNow(null)?.find(peer.fingerprint, initial, cancellation, cohort = cohort, scan = scan).orEmpty()
         }, probe = { route, candidate, exactLan, attempt ->
             current()
             withOverviewEnrollment(enrollment, identity) { attempt.check() }
@@ -147,7 +150,8 @@ internal class AndroidPairing(context: Context) {
                     try {
                         withOverviewEnrollment(enrollment, identity) {
                             // Do not turn a removable explicit route into an undeletable duplicate.
-                            if (candidate || route in learned()) {
+                            val explicit = overviewRoutes(enrollment).any { it.copy(port = DeviceOverview.PORT) == route }
+                            if ((candidate && !explicit) || route in learned()) {
                                 connections.recover(enrollment, route, attempt) { commit ->
                                     session.publish { check(); commit() }
                                 }
@@ -159,7 +163,7 @@ internal class AndroidPairing(context: Context) {
                         withOverviewEnrollment(enrollment, identity, ::check)
                     }
                 }
-                exchange
+                if (discoveryOnly) exchange.copy(offers = exchange.offers.filter { it.mode == PairingMode.LAN }) else exchange
             }.also { attempt.checkNetwork() }
         }, report = { current(); withOverviewEnrollment(enrollment, identity) { report(it) } })
     }
@@ -263,22 +267,30 @@ internal class AndroidPairing(context: Context) {
             }
         }
         session.lanRecovery.complete(recovery)
-        // Entry/rebind verifies existing enrollments even with no peer selected. A batch can share one LAN scan;
-        // selected work still gets its own UI report and can request another rate-limited scan.
-        val cancel = PairingCancellation()
-        val scan = AtomicBoolean(true)
-        val startup = Runnable {
-            for (enrollment in enrolled.values.take(16)) {
-                if (!session.isOpen) break
+        if (enrolled.isEmpty()) return
+        val entries = enrolled.values.toList()
+        val batchSize = minOf(entries.size, if (session.maintainRoutes) 4 else 16)
+        var position = 0
+        var first = true
+        session.startRecovery { cancel ->
+            // Preserve entry/rebind verification of saved paths. Later service rounds independently look for LAN
+            // peers, including peers that were offline or moved without a network event on this device.
+            val discoveryOnly = session.maintainRoutes && !first
+            first = false
+            val scan = AtomicBoolean(true)
+            val batch = List(batchSize) { entries[(position + it) % entries.size] }
+            position = (position + batchSize) % entries.size
+            val cohort = batch.mapTo(hashSetOf()) { it.peer.fingerprint }
+            for (enrollment in batch) {
+                if (!session.isOpen) return@startRecovery
+                cancel.check()
                 try {
-                    cancel.check()
                     if (recover != null) recover(enrollment, cancel)
-                    else recoverPeerOverview(enrollment.peer, session, cancel, enrollment, { scan.getAndSet(false) }) {}
+                    else recoverPeerOverview(enrollment.peer, session, cancel, enrollment,
+                        { session.maintainRoutes || scan.getAndSet(false) }, discoveryOnly, cohort) {}
                 } catch (_: Exception) { /* One failed peer cannot retire the others or the surface. */ }
             }
         }
-        if (!session.ownResource(AutoCloseable { cancel.cancel(); startupRecovery.remove(startup) })) return
-        try { startupRecovery.execute(startup) } catch (_: RejectedExecutionException) { cancel.cancel() }
     }
 
     @TargetApi(29)
@@ -1013,9 +1025,6 @@ internal class AndroidPairing(context: Context) {
     private companion object {
         const val REOPEN_MS = 60_000L
         val admission = Semaphore(1)
-        val startupRecovery = ThreadPoolExecutor(2, 2, 15, TimeUnit.SECONDS, ArrayBlockingQueue(2)) { work ->
-            Thread(work, "clover-overview-recovery").apply { isDaemon = true }
-        }.apply { allowCoreThreadTimeOut(true) }
         val qrTimer = ScheduledThreadPoolExecutor(1) { work -> Thread(work, "clover-peer-qr-deadline").apply { isDaemon = true } }
             .apply { removeOnCancelPolicy = true }
         // A system resolver may not respond to interrupt. Bound abandoned LAN lookups;

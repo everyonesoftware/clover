@@ -28,7 +28,6 @@ internal sealed class TrayDeviceOverview : IDisposable
             {
                 await RefreshAsync(ct).ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
-                surface.MaintainBackgroundRecovery();
                 await Task.Delay(TimeSpan.FromSeconds(10), ct).ConfigureAwait(false);
             }
         }

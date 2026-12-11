@@ -75,15 +75,17 @@ internal class BackgroundAvailabilityService : Service() {
         active = this
         // Synchronously retire any Activity-owned surfaces before queueing service-owned startup.
         observer?.availabilityChanged(this)
-        refreshOverview()
         watch = runCatching { backend.watchOverviewNetworks {
             main.post {
-                if (active === this) {
-                    main.removeCallbacks(rebind)
+                if (active === this && overview != null) {
+                    // Invalidate the old publication gate at the first event. Let the callback burst
+                    // settle before opening the new scope, without extending the delay on each event.
+                    retireOverview()
                     main.postDelayed(rebind, 160)
                 }
             }
         } }.getOrNull()
+        refreshOverview()
         val approval = IntroducedApproval({ attempt, challenge ->
             val decision = CompletableFuture<Boolean>()
             main.post { offer(attempt, challenge, decision) }
@@ -178,8 +180,9 @@ internal class BackgroundAvailabilityService : Service() {
 
     fun refreshOverview() {
         if (active !== this) return
+        main.removeCallbacks(rebind)
         retireOverview()
-        val next = ForegroundOverview()
+        val next = ForegroundOverview(maintainRoutes = true)
         overview = next
         ForegroundOverview.servingIo.execute {
             if (next.isOpen) try { backend.serveOverview(next) } catch (_: Exception) { next.retire()() }
