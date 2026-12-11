@@ -43,6 +43,7 @@ import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.everyonesoftware.clover.service.pairing.AndroidPairing
+import com.everyonesoftware.clover.service.pairing.BackgroundAvailabilityService
 import com.everyonesoftware.clover.service.pairing.LanAdapter
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryInterface
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryIssue
@@ -122,7 +123,21 @@ class PairingActivityTest {
     private val peer = PairingPeer("Fixture PC", "A".repeat(64), UUID(0, 1))
     private val challenge = PairingChallenge(peer.name, "042719")
 
-    @After fun restoreBackend() { PairingActivity.backendFactory = PairingActivity.productionBackend }
+    @After fun restoreBackend() {
+        try {
+            // A production Activity now leaves its service running after the scenario closes.
+            // Retire that owner before a different scenario installs a disposable backend.
+            val context = instrumentation.targetContext
+            context.stopService(Intent(context, BackgroundAvailabilityService::class.java))
+            waitFor {
+                var stopped = false
+                instrumentation.runOnMainSync { stopped = BackgroundAvailabilityService.active == null }
+                stopped
+            }
+        } finally {
+            PairingActivity.backendFactory = PairingActivity.productionBackend
+        }
+    }
 
     @Test fun thisDeviceOpensLocalSpecsAndReturnsKeyboardFocusToTheDeviceList() {
         fixture(PairingBackend({ listOf(peer) }))

@@ -15,7 +15,7 @@ internal sealed partial class PairingWindow : IDisposable
     private readonly PairingWindowController controller;
     private readonly Func<bool> running;
     private readonly Action quit;
-    private readonly TrayDeviceOverview? overview;
+
     private CloverUpdateSettings? updates;
     private Func<bool>? backFromSettings;
     private Window? window;
@@ -25,7 +25,7 @@ internal sealed partial class PairingWindow : IDisposable
     {
         this.running = running;
         this.quit = quit;
-        this.overview = overview;
+
         view = new DevicesView(() => window is { } owner ? WindowNative.GetWindowHandle(owner) : 0);
         controller = new(pairing, view, post, running,
             overviewFactory: overview is null ? pairing.OpenDeviceOverview : overview.OpenView, learned: pairing.PairedLan);
@@ -124,23 +124,7 @@ internal sealed partial class PairingWindow : IDisposable
         var settings = (ScrollViewer)root.FindName("SettingsSection");
         var open = (Button)root.FindName("SettingsButton");
         var back = (Button)root.FindName("BackToDevices");
-        var sharing = (ToggleSwitch)root.FindName("BackgroundHardwareSharing");
-        var sharingStatus = (TextBlock)root.FindName("BackgroundHardwareStatus");
-        sharing.IsEnabled = overview is not null;
-        if (overview is { } availability)
-        {
-            sharing.IsOn = availability.BackgroundHardware;
-            bool restoring = false;
-            sharing.Toggled += (_, _) =>
-            {
-                if (restoring) return;
-                if (availability.SetBackgroundHardware(sharing.IsOn)) { sharingStatus.Text = ""; return; }
-                restoring = true;
-                sharing.IsOn = availability.BackgroundHardware;
-                restoring = false;
-                sharingStatus.Text = "Couldn’t save the hardware sharing setting.";
-            };
-        }
+
         updates = new CloverUpdateSettings(root, running, quit);
         backFromSettings = () =>
         {

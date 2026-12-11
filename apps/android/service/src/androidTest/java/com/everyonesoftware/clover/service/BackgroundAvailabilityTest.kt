@@ -6,19 +6,22 @@ import android.content.Intent
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import androidx.lifecycle.Lifecycle
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 
+import com.everyonesoftware.clover.service.pairing.BackgroundAvailabilityService
 import com.everyonesoftware.clover.service.pairing.ui.PairingActivity
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class BackgroundAvailabilityTest {
-    @Test fun visibleOptInKeepsCloverAvailableAfterHomeAndNotificationStopRetiresIt() {
+    @Test fun openingCloverStartsBackgroundSharingDespiteOldOptOutAndSettingsHasNoSwitches() {
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
         val notifications = context.getSystemService(NotificationManager::class.java)
@@ -30,22 +33,37 @@ class BackgroundAvailabilityTest {
                 android.os.ParcelFileDescriptor.AutoCloseInputStream(it).readBytes()
             }
         }
-        ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
-            assertTrue(ongoing() == null)
-            scenario.onActivity { activity ->
-                find(activity.window.decorView) { it.contentDescription == "Settings" }
-                    .also { assertNotNull("Clover Settings", it) }!!.performClick()
-                find(activity.window.decorView) { it is TextView && it.text == "Keep Clover available" }
-                    .also { assertNotNull("Visible availability opt-in", it) }!!.performClick()
+        val preferences = context.getSharedPreferences("clover-availability", Context.MODE_PRIVATE)
+        assertTrue(preferences.edit().putBoolean("backgroundHardware", false).commit())
+        val serviceIntent = Intent(context, BackgroundAvailabilityService::class.java)
+        try {
+            ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
+                waitFor("Clover did not start from the visible Activity") { ongoing() != null }
+                scenario.onActivity { activity ->
+                    find(activity.window.decorView) { it.contentDescription == "Settings" }
+                        .also { assertNotNull("Clover Settings", it) }!!.performClick()
+                    val root = activity.window.decorView
+                    assertNotNull(find(root) { it is TextView && it.text.toString() == "Refresh paired devices" })
+                    for (label in listOf("Keep Clover available", "Keep paired devices connected",
+                        "Share hardware details in the background", "Stop")) {
+                        assertNull(label, find(root) { it is TextView && it.text.toString() == label })
+                    }
+                }
+                context.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                waitFor("Activity did not move to the background") { scenario.state == Lifecycle.State.CREATED }
+                val backgroundNotification = ongoing()?.notification
+                assertNotNull("Ongoing notification after leaving Clover", backgroundNotification)
+                assertTrue(backgroundNotification!!.actions.isNullOrEmpty())
+                instrumentation.runOnMainSync {
+                    assertNotNull("Hardware must be available with no Devices view and a legacy opt-out",
+                        BackgroundAvailabilityService.active?.overview?.hardwareGrant())
+                }
             }
-            waitFor { ongoing() != null }
-            context.startActivity(Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_HOME).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-            instrumentation.waitForIdleSync()
-            val action = ongoing()?.notification?.actions?.singleOrNull { it.title == "Stop" }
-            assertNotNull("Stop action", action)
-            action!!.actionIntent.send()
-            waitFor { ongoing() == null }
+        } finally {
+            context.stopService(serviceIntent)
+            preferences.edit().remove("backgroundHardware").commit()
         }
+        waitFor("Notification survived service stop") { ongoing() == null }
     }
 
     private fun find(view: View, matches: (View) -> Boolean): View? {
@@ -54,9 +72,9 @@ class BackgroundAvailabilityTest {
         return null
     }
 
-    private fun waitFor(condition: () -> Boolean) {
+    private fun waitFor(message: String, condition: () -> Boolean) {
         val end = android.os.SystemClock.elapsedRealtime() + 5_000
         while (!condition() && android.os.SystemClock.elapsedRealtime() < end) Thread.sleep(50)
-        assertTrue("Notification did not reach expected state", condition())
+        assertTrue(message, condition())
     }
 }

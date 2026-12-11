@@ -26,11 +26,10 @@ An unavailable peer is different from an older peer that authenticated and said
 sharing was off. Use **Retry routes** even if no route is saved. Clover does not
 poll for snapshots or keep one on disk.
 
-Directly paired devices can read this PC’s hardware overview while Devices is open,
-not minimized and not showing Settings, even if no peer is selected. To allow
-read-only hardware snapshots while Clover is only in the tray, enable **Settings →
-Share hardware details in the background**. This is off by default. Trusted route
-recovery still works without sharing any hardware details. The snapshot omits IP
+Directly paired devices can request this PC’s read-only hardware overview as long
+as Clover is running in the tray, including while Devices is closed, minimized, or
+showing Settings. **Quit Clover** ends that availability. Trusted routes can still
+be verified if hardware readings are unavailable. The snapshot omits IP
 addresses, Wi-Fi details and volume paths, and does not grant file access. Requests use TCP **48556**;
 existing routes try LAN first and fall back to a saved Tailscale route only on
 pre-authentication transport failure. New versions can exchange scoped endpoint

@@ -23,6 +23,12 @@ static class SettingsSourceTests
             FeedTests.Require(shell.Descendants().Single(e => e.Attribute(x + "Name")?.Value == name).Attribute("IsExpanded")?.Value == "False", "Native disclosure initially collapsed: " + name);
         XElement Named(string name) => shell.Descendants().Single(e => e.Attribute(x + "Name")?.Value == name);
         var viewport = Named("SettingsSection");
+        FeedTests.Require(!viewport.Descendants().Any(e => e.Name.LocalName == "ToggleSwitch" ||
+                e.Attribute(x + "Name")?.Value.StartsWith("BackgroundHardware", StringComparison.Ordinal) == true ||
+                e.Attributes().Any(a => a.Value.Contains("hardware details", StringComparison.OrdinalIgnoreCase))),
+            "Settings has no retired hardware-sharing controls or help text");
+        FeedTests.Require(Named("BackToDevices").Ancestors().Contains(viewport) && Named("ApplicationBuild").Ancestors().Contains(viewport),
+            "Settings still contains navigation back to Devices and build information");
         FeedTests.Require(viewport.Attribute("HorizontalScrollBarVisibility")?.Value == "Disabled" &&
             viewport.Attribute("HorizontalScrollMode")?.Value == "Disabled" && viewport.Attribute("HorizontalContentAlignment")?.Value == "Stretch",
             "Settings is vertically scrollable without shifting the card's horizontal origin");

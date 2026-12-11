@@ -7,7 +7,7 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
-// One foreground Devices lifetime; this does not participate in pairing.
+// One owner lifetime (the Windows tray in production); this does not participate in pairing.
 internal sealed partial class WindowsDeviceOverview(PairingState state, Func<PairedDevice, PeerRoutes> listRoutes,
     Func<DeviceHardware?> readHardware, WindowsDeviceOverview.Network? fixtureNetwork = null,
     WindowsDeviceOverview.RoutePublication? publishRoute = null) : IDeviceOverviewSurface
@@ -39,18 +39,6 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         lock (gate) ownerLifetime = ct;
     }
 
-    private bool hardwareAvailable = true;
-    private long hardwareGeneration;
-
-    internal void SetHardwareAvailable(bool available)
-    {
-        lock (gate)
-        {
-            if (hardwareAvailable == available) return;
-            hardwareAvailable = available;
-            hardwareGeneration++;
-        }
-    }
 
     private sealed record Enrollment(Guid? Generation, string LocalPin);
     private sealed record Admission(PairedDevice Peer, Enrollment Enrollment);
@@ -379,7 +367,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         }
         string localPin;
         Admission? selected = null;
-        long? collectedGeneration = null;
+
         try
         {
             RequireIngress();
@@ -388,7 +376,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             using var identity = OpenResponderIdentity(candidates.Values, ct);
             if (identity is null) return;
             localPin = DeviceOverviewTls.Pin(identity);
-            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, CollectIfAllowed,
+            await DeviceOverviewTls.ServeAsync(socket, identity, Authorize, CollectIfActive,
                 write =>
                 {
                     var admission = selected ?? throw Rejected();
@@ -399,22 +387,21 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                             if (!Owns(endpoint, listener)) throw Rejected();
                             RequireIngress();
                             ct.ThrowIfCancellationRequested();
-                            // Serialize write initiation with enrollment and Devices retirement.
+                            // Serialize write initiation with enrollment and listener retirement.
                             // Never await socket I/O under these locks.
                             return write();
                         }
                     });
-                }, ct, LiveOffers, () => hardwareAvailable && collectedGeneration == hardwareGeneration,
+                }, ct, LiveOffers,
                 () => { if (IsRetired) throw Rejected(); }).ConfigureAwait(false);
         }
         finally { lock (gate) activeClients.Remove(socket); }
 
-        DeviceHardware? CollectIfAllowed()
+        DeviceHardware? CollectIfActive()
         {
             lock (gate)
             {
-                if (!Owns(endpoint, listener) || !hardwareAvailable || ct.IsCancellationRequested) return null;
-                collectedGeneration = hardwareGeneration;
+                if (!Owns(endpoint, listener) || ct.IsCancellationRequested) return null;
             }
             return Collect();
         }
@@ -498,7 +485,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         finally { InventorySlot.Release(); }
     }
 
-    private static AuthenticationException Rejected() => new("Device overview enrollment, route or Devices surface is no longer active.");
+    private static AuthenticationException Rejected() => new("Device overview enrollment, route or listener is no longer active.");
     private static bool Expected(Exception error) => error is IOException or InvalidDataException or AuthenticationException or
         SocketException or NetworkInformationException or PairingEndpointException or UnauthorizedAccessException or CryptographicException or
         OperationCanceledException or InvalidOperationException;

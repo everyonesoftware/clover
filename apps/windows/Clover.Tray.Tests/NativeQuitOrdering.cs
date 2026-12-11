@@ -36,7 +36,7 @@ internal sealed partial class NativeQuitOrdering(string entry, string directory)
     {
         var pairing = new PairingManager(directory);
         var surface = pairing.OpenDeviceOverview();
-        using var overview = new TrayDeviceOverview(surface, () => [], directory);
+        using var overview = new TrayDeviceOverview(surface, () => []);
         var drainStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var releaseDrain = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var controller = new TrayController(async (ready, ct) =>

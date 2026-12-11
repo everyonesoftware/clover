@@ -21,7 +21,7 @@ import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
 
-/** Owns the existing scoped listeners while opted in; the visible Devices UI borrows them. */
+/** Owns the existing scoped listeners after Clover opens; the visible Devices UI borrows them. */
 internal class BackgroundAvailabilityService : Service() {
     interface Observer {
         fun availabilityChanged(service: BackgroundAvailabilityService?)
@@ -38,8 +38,6 @@ internal class BackgroundAvailabilityService : Service() {
     }
 
     private val main = Handler(Looper.getMainLooper())
-    private var stopAction: PendingIntent? = null
-    private var sessionId: String? = null
     private lateinit var backend: PairingBackend
     private var foregroundDevices = false
     private var watch: AutoCloseable? = null
@@ -60,26 +58,15 @@ internal class BackgroundAvailabilityService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (intent?.action == STOP) {
-            if (active == null || (active === this && intent.getIdentifier() == sessionId)) stopAvailability()
-            return START_NOT_STICKY
-        }
         if (active === this) return START_NOT_STICKY
         if (intent?.action != START) {
             stopSelf()
             return START_NOT_STICKY
         }
-        if (!notificationsAvailable(this)) {
-            stopSelf()
-            observer?.startFailed(R.string.availability_requires_notifications)
-            return START_NOT_STICKY
-        }
         try {
-            sessionId = UUID.randomUUID().toString()
+            createNotificationChannels()
             startForeground(ONGOING_ID, ongoingNotification(), ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         } catch (_: RuntimeException) {
-            stopAction?.cancel()
-            stopAction = null
             stopSelf()
             observer?.startFailed(R.string.availability_start_failed)
             return START_NOT_STICKY
@@ -126,7 +113,7 @@ internal class BackgroundAvailabilityService : Service() {
             return
         }
         val now = SystemClock.elapsedRealtime()
-        if (foregroundDevices || now < nextAlertAt || !notificationsAvailable(this)) {
+        if (foregroundDevices || now < nextAlertAt || !pairingAlertsAvailable()) {
             pending = null
             decision.complete(false)
             return
@@ -187,17 +174,12 @@ internal class BackgroundAvailabilityService : Service() {
 
     fun setForegroundDevices(visible: Boolean) {
         foregroundDevices = visible
-        updateHardwarePolicy()
-    }
-
-    fun updateHardwarePolicy() {
-        overview?.allowHardware(foregroundDevices || backgroundHardware(this))
     }
 
     fun refreshOverview() {
         if (active !== this) return
         retireOverview()
-        val next = ForegroundOverview().apply { allowHardware(foregroundDevices || backgroundHardware(this@BackgroundAvailabilityService)) }
+        val next = ForegroundOverview()
         overview = next
         ForegroundOverview.servingIo.execute {
             if (next.isOpen) try { backend.serveOverview(next) } catch (_: Exception) { next.retire()() }
@@ -213,9 +195,6 @@ internal class BackgroundAvailabilityService : Service() {
 
     @RequiresApi(29)
     private fun ongoingNotification(): Notification {
-        val stop = Intent(this, BackgroundAvailabilityService::class.java).setAction(STOP).setIdentifier(sessionId)
-        val stopAction = PendingIntent.getService(this, 0, stop, PendingIntent.FLAG_IMMUTABLE)
-        this.stopAction = stopAction
         val open = Intent(this, PairingActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
         return Notification.Builder(this, ONGOING_CHANNEL)
@@ -226,14 +205,20 @@ internal class BackgroundAvailabilityService : Service() {
             .setLocalOnly(true)
             .apply { if (Build.VERSION.SDK_INT >= 31) setForegroundServiceBehavior(Notification.FOREGROUND_SERVICE_IMMEDIATE) }
             .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE))
-            .addAction(Notification.Action.Builder(null, getString(R.string.availability_stop), stopAction).build())
             .build()
     }
 
-    fun stopAvailability() {
-        retire()
-        stopForeground(STOP_FOREGROUND_REMOVE)
-        stopSelf()
+    private fun createNotificationChannels() {
+        notifications(this).createNotificationChannels(listOf(
+            NotificationChannel(ONGOING_CHANNEL, getString(R.string.availability_notification_channel), NotificationManager.IMPORTANCE_LOW),
+            NotificationChannel(REQUEST_CHANNEL, getString(R.string.availability_requests_channel), NotificationManager.IMPORTANCE_DEFAULT),
+        ))
+    }
+
+    private fun pairingAlertsAvailable(): Boolean {
+        val manager = notifications(this)
+        return manager.areNotificationsEnabled() &&
+            manager.getNotificationChannel(REQUEST_CHANNEL)?.let { it.importance != NotificationManager.IMPORTANCE_NONE } == true
     }
 
     private fun retire() {
@@ -243,8 +228,6 @@ internal class BackgroundAvailabilityService : Service() {
         pairedLan = null
         retireOverview()
         active = null
-        stopAction?.cancel()
-        stopAction = null
         main.removeCallbacks(rebind)
         pending?.let {
             it.attempt.cancel()
@@ -257,19 +240,18 @@ internal class BackgroundAvailabilityService : Service() {
 
     override fun onDestroy() {
         retire()
+        stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
     companion object {
         const val OPEN_REQUEST = "com.everyonesoftware.clover.service.REVIEW_LOCAL_PAIRING_REQUEST"
         private const val START = "clover.availability.start"
-        private const val STOP = "clover.availability.stop"
         private const val ONGOING_CHANNEL = "clover-availability"
         private const val REQUEST_CHANNEL = "clover-pairing-requests"
         private const val ONGOING_ID = 48558
         private const val REQUEST_ID = 48559
         private const val ALERT_INTERVAL_MS = 30_000L
-        private const val HARDWARE = "backgroundHardware"
 
         // Service and Activity lifecycle state is only accessed on the main thread.
         var active: BackgroundAvailabilityService? = null
@@ -278,27 +260,8 @@ internal class BackgroundAvailabilityService : Service() {
 
         private fun notifications(context: Context) = context.getSystemService(NotificationManager::class.java)
 
-        fun notificationsAvailable(context: Context): Boolean {
-            val manager = notifications(context)
-            manager.createNotificationChannels(listOf(
-                NotificationChannel(ONGOING_CHANNEL, context.getString(R.string.availability_notification_channel), NotificationManager.IMPORTANCE_LOW),
-                NotificationChannel(REQUEST_CHANNEL, context.getString(R.string.availability_requests_channel), NotificationManager.IMPORTANCE_DEFAULT),
-            ))
-            return manager.areNotificationsEnabled() && listOf(ONGOING_CHANNEL, REQUEST_CHANNEL).all {
-                manager.getNotificationChannel(it)?.importance?.let { level -> level != NotificationManager.IMPORTANCE_NONE } == true
-            }
-        }
-
         fun startFromVisibleActivity(context: Context) {
             context.startForegroundService(Intent(context, BackgroundAvailabilityService::class.java).setAction(START))
         }
-
-        fun backgroundHardware(context: Context) = preferences(context).getBoolean(HARDWARE, false)
-        fun setBackgroundHardware(context: Context, enabled: Boolean) {
-            preferences(context).edit().putBoolean(HARDWARE, enabled).apply()
-            active?.updateHardwarePolicy()
-        }
-
-        private fun preferences(context: Context) = context.getSharedPreferences("clover-availability", Context.MODE_PRIVATE)
     }
 }

@@ -75,7 +75,7 @@ internal static class RouteRecoveryTests
                     beforeAdmission.TrySetResult();
                     admit.Wait(ct.Token);
                 }
-                using var tray = behavior == "tray quit" ? new TrayDeviceOverview(sender, () => [peer], root) : null;
+                using var tray = behavior == "tray quit" ? new TrayDeviceOverview(sender, () => [peer]) : null;
                 using var view = tray?.OpenView();
                 var controller = tray is null ? null : new Clover.Service.TrayController(async (ready, token) =>
                 {

@@ -3,6 +3,7 @@ package com.everyonesoftware.clover.service.pairing
 import android.app.Notification
 import android.app.NotificationManager
 import android.content.ContextWrapper
+import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -218,7 +219,7 @@ class BackgroundIntroducedPairingTest {
         val previous = PairingActivity.backendFactory
         val approval = AtomicReference<IntroducedApproval>()
         val connected = AtomicReference<PairingCancellation?>()
-        PairingActivity.backendFactory = {
+        PairingActivity.backendFactory = { appContext ->
             PairingBackend(list, serveOverview = { serve() }, showPeerQr = showQr,
                 addPeers = { _, _, _, confirm, attempt -> nearby(confirm); attempt.await(CompletableFuture<Unit>()) },
                 startPairedLan = { _, _, owner ->
@@ -230,16 +231,15 @@ class BackgroundIntroducedPairingTest {
                     override fun pair(pin: String, attempt: PairingCancellation): Unit = error("No outgoing UI operation")
                     override fun close() { connected.getAndSet(null)?.cancel() }
                 }
-            })
+            }, startBackgroundAvailability = { BackgroundAvailabilityService.startFromVisibleActivity(appContext) })
         }
         try {
+            assertNull(notice("Clover is available"))
             ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
-                assertNull(notice("Clover is available"))
+                waitFor("foreground service and its listener") { notice("Clover is available") != null && approval.get() != null }
                 scenario.onActivity { activity ->
                     find(activity.window.decorView) { it.contentDescription == "Settings" }!!.performClick()
-                    find(activity.window.decorView) { it is TextView && it.text == "Keep Clover available" }!!.performClick()
                 }
-                waitFor("foreground service and its listener") { notice("Clover is available") != null && approval.get() != null }
                 if (background) {
                     shell("input keyevent KEYCODE_HOME")
                     waitFor("Clover backgrounded") { scenario.state == Lifecycle.State.CREATED }
@@ -266,7 +266,7 @@ class BackgroundIntroducedPairingTest {
     }
 
     private fun stop() {
-        notice("Clover is available")?.actions?.single { it.title == "Stop" }?.actionIntent?.send()
+        context.stopService(Intent(context, BackgroundAvailabilityService::class.java))
         waitFor("service stopped") { notice("Clover is available") == null }
     }
 

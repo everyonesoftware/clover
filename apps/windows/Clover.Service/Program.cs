@@ -32,7 +32,7 @@ internal static class Program
             string pairingDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
                 "Everyonesoftware", "Clover", "pairing");
             var pairing = new PairingManager(pairingDirectory);
-            using var overview = new TrayDeviceOverview(pairing.OpenDeviceOverview(), () => pairing.List(out _), pairingDirectory);
+            using var overview = new TrayDeviceOverview(pairing.OpenDeviceOverview(), () => pairing.List(out _));
             var controller = new TrayController((ready, ct) => RunAvailabilityAsync(pairing.PairedLan, overview, ready, ct));
             using var tray = new NativeTrayWindow(controller, pairing, overview);
             var stopRegistration = ThreadPool.RegisterWaitForSingleObject(stopEvent, (_, _) => tray.RequestQuit(), null, Timeout.Infinite, true);

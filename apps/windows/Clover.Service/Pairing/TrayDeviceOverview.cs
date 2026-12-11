@@ -1,59 +1,20 @@
 namespace Clover.Service.Pairing;
 
 // The tray owns one listener/recovery surface. Windows borrow the request view,
-// not the sockets; closing one must not dispose the surface or broaden sharing.
+// not the sockets; window lifetime does not affect inbound overview requests.
 internal sealed class TrayDeviceOverview : IDisposable
 {
     private readonly WindowsDeviceOverview surface;
     private readonly Func<IReadOnlyList<PairedDevice>> peers;
-    private readonly string preference;
+
     private readonly object gate = new();
     private readonly SemaphoreSlim refresh = new(1, 1);
-    private bool backgroundHardware, disposed;
-    private int views;
+    private bool disposed;
 
-    internal TrayDeviceOverview(WindowsDeviceOverview surface, Func<IReadOnlyList<PairedDevice>> peers, string directory)
+    internal TrayDeviceOverview(WindowsDeviceOverview surface, Func<IReadOnlyList<PairedDevice>> peers)
     {
         this.surface = surface;
         this.peers = peers;
-        preference = Path.Combine(directory, "background-hardware-sharing.txt");
-        try
-        {
-            using var file = File.OpenRead(preference);
-            backgroundHardware = file.Length == 1 && file.ReadByte() == '1';
-        }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
-        surface.SetHardwareAvailable(backgroundHardware);
-    }
-
-    internal bool BackgroundHardware { get { lock (gate) return backgroundHardware; } }
-
-    internal bool SetBackgroundHardware(bool enabled)
-    {
-        lock (gate)
-        {
-            if (disposed) return false;
-            if (enabled == backgroundHardware) return true;
-            string staged = preference + "." + Guid.NewGuid().ToString("N") + ".tmp";
-            try
-            {
-                Directory.CreateDirectory(Path.GetDirectoryName(preference)!);
-                using (var file = new FileStream(staged, FileMode.CreateNew, FileAccess.Write, FileShare.None))
-                {
-                    file.WriteByte(enabled ? (byte)'1' : (byte)'0');
-                    file.Flush(flushToDisk: true);
-                }
-                File.Move(staged, preference, overwrite: true);
-            }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
-            {
-                try { File.Delete(staged); } catch (Exception failure) when (failure is IOException or UnauthorizedAccessException) { }
-                return false;
-            }
-            backgroundHardware = enabled;
-            surface.SetHardwareAvailable(views != 0 || enabled);
-            return true;
-        }
     }
 
     internal async Task RunAsync(CancellationToken ct)
@@ -96,8 +57,6 @@ internal sealed class TrayDeviceOverview : IDisposable
         lock (gate)
         {
             if (disposed) throw new ObjectDisposedException(nameof(TrayDeviceOverview));
-            views++;
-            surface.SetHardwareAvailable(true);
             return new View(this);
         }
     }
@@ -158,11 +117,6 @@ internal sealed class TrayDeviceOverview : IDisposable
             {
                 if (closed) return;
                 closed = true;
-            }
-            lock (owner.gate)
-            {
-                owner.views--;
-                owner.surface.SetHardwareAvailable(owner.views != 0 || owner.backgroundHardware);
             }
             owner.surface.RoutesChanged -= RouteChanged;
             owner.surface.NetworkChanged -= NetworkScopeChanged;

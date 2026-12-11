@@ -10,6 +10,11 @@ internal static class WindowsDeviceOverviewTests
 {
     internal static async Task RunAsync(X509Certificate2 host, X509Certificate2 client, Func<X509Certificate2> create, string? only = null)
     {
+        if (only is null or "tray hardware")
+        {
+            await TrayHardwareAsync(host, client, oldPreference: null);
+            await TrayHardwareAsync(host, client, oldPreference: "0");
+        }
         if (only is null or "saved route fallback") await SavedRouteFallbackAsync(host, client, create);
         foreach (string behavior in new[] { "role-free with routes", "legacy coordinator", "no reverse route" })
         {
@@ -73,18 +78,7 @@ internal static class WindowsDeviceOverviewTests
                 Need(reply.Hardware == hardware && collections == 1, $"{behavior}: paired peer did not receive a snapshot by default.");
                 Need((await Fetch(another, scope, clientAddress)).Hardware == hardware && collections == 2,
                     $"{behavior}: a second directly paired peer did not receive a snapshot by default.");
-                receiver.SetHardwareAvailable(false);
-                var background = await Fetch(client, scope, clientAddress);
-                Need(background.Status == DeviceOverviewStatus.InventoryUnavailable && background.Hardware is null && collections == 2,
-                    "Background check must authenticate and return status 02 without collecting hardware");
-                receiver.SetHardwareAvailable(true);
-                duringRead = () => { receiver.SetHardwareAvailable(false); receiver.SetHardwareAvailable(true); };
-                var retiredPermission = await Fetch(client, scope, clientAddress);
-                Need(retiredPermission.Status == DeviceOverviewStatus.InventoryUnavailable && retiredPermission.Hardware is null && collections == 3,
-                    "An in-flight snapshot cannot survive retiring and re-enabling hardware permission");
-                duringRead = null;
-                Need((await Fetch(client, scope, clientAddress)).Hardware == hardware && collections == 4,
-                    "A fresh request may collect hardware again after explicit opt-in");
+
                 Need(originals.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)) &&
                     Directory.GetFiles(clientDir).Length == originals.Count, "Overview rewrote enrollment or route state.");
                 if (legacy)
@@ -199,6 +193,66 @@ internal static class WindowsDeviceOverviewTests
                 }
             }
             finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+        }
+    }
+
+    private static async Task TrayHardwareAsync(X509Certificate2 host, X509Certificate2 client, string? oldPreference)
+    {
+        var root = Path.Combine(Path.GetTempPath(), "clover-tray-hardware-" + Guid.NewGuid().ToString("N"));
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var address = IPAddress.Parse("127.0.78.1");
+        var source = IPAddress.Parse("127.0.78.2");
+        int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+            .GetIPProperties().GetIPv4Properties().Index;
+        var endpoint = new PairingEndpoint(PairingMode.Lan, "fixture", "fixture", new(address, 24, index));
+        var peer = new PairedDevice("Paired fixture", DeviceOverviewTls.Pin(client), Guid.Empty, false);
+        var hardware = new DeviceHardware("tray fixture", null, null, null, 0, 0, 0, 0, null);
+        var preference = Path.Combine(root, "background-hardware-sharing.txt");
+        try
+        {
+            var state = new PairingState(root, createNew => Open(host, createNew));
+            state.SavePeerEnrollment(new(peer.Name, peer.Fingerprint), host, ct.Token);
+            if (oldPreference is not null) File.WriteAllText(preference, oldPreference);
+            Action? duringRead = null;
+            using var surface = new WindowsDeviceOverview(state, _ => new([], false),
+                () => { duringRead?.Invoke(); return hardware; },
+                new(mode => mode == endpoint.Mode ? [endpoint] : [], _ => true, (_, _) => true, (_, _) => true));
+            using var tray = new TrayDeviceOverview(surface, () => [peer]);
+            var worker = tray.RunAsync(ct.Token);
+            try
+            {
+                Need((await Fetch(waitForStartup: true)).Hardware == hardware,
+                    "The tray must serve hardware before opening Devices, regardless of the old preference.");
+                using var view = tray.OpenView();
+                duringRead = view.Dispose;
+                Need((await Fetch()).Hardware == hardware, "Closing the Devices view retired an in-flight tray snapshot.");
+                Need((await Fetch()).Hardware == hardware, "The tray did not serve hardware after Devices closed.");
+                Need(oldPreference is null ? !File.Exists(preference) : File.ReadAllText(preference) == oldPreference,
+                    "The tray changed the retired hardware preference file.");
+            }
+            finally
+            {
+                ct.Cancel();
+                try { await worker; }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            }
+            Console.WriteLine($"PASS tray hardware before Devices, during view retirement and after close ({(oldPreference is null ? "fresh profile" : "retired disabled preference")})");
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+
+        async Task<DeviceOverviewReply> Fetch(bool waitForStartup = false)
+        {
+            while (true)
+            {
+                using var socket = new TcpClient(new IPEndPoint(source, 0));
+                try { await socket.ConnectAsync(address, DeviceOverviewWire.Port, ct.Token); }
+                catch (SocketException e) when (waitForStartup && e.SocketErrorCode == SocketError.ConnectionRefused)
+                {
+                    await Task.Delay(20, ct.Token);
+                    continue;
+                }
+                return await DeviceOverviewTls.FetchAsync(socket, client, DeviceOverviewTls.Pin(host), Guid.Empty, () => { }, ct.Token);
+            }
         }
     }
 

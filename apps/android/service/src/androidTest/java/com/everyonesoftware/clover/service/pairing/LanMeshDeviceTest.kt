@@ -1,5 +1,6 @@
 package com.everyonesoftware.clover.service.pairing
 
+import android.content.Intent
 import android.net.ConnectivityManager
 import android.view.View
 import android.view.ViewGroup
@@ -243,13 +244,18 @@ class PairedLanScopedDeviceTest {
                 scenario.awaitView(22) { it is TextView && it.text == "Direct LAN connection verified" }
                 scenario.moveToState(Lifecycle.State.CREATED)
                 if (eligibleListener) {
+                    assertNull("The exact scoped listener port stays bound after the Activity pauses",
+                        claim()?.also { it.close() })
+                }
+                stopBackgroundAvailability()
+                if (eligibleListener) {
                     val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
                     var released = false
                     while (!released && System.nanoTime() < end) {
                         released = claim()?.let { it.close(); true } ?: false
                         if (!released) Thread.sleep(50)
                     }
-                    assertTrue("Pausing released the exact scoped listener port", released)
+                    assertTrue("Stopping background availability released the exact scoped listener port", released)
                 }
             }
             assertEquals(listOf(enrollment.peer), trust.read { identity.fingerprint })
@@ -258,11 +264,24 @@ class PairedLanScopedDeviceTest {
             assertEquals(3, stored.size)
             assertEquals(setOf(pin), stored.getValue(identity.fingerprint.hex()).neighbors)
         } finally {
+            stopBackgroundAvailability()
             routes.retirePeer(enrollment)
             trust.remove({ identity.fingerprint }, pin)
             legacy.delete()
             marker.delete()
         }
+    }
+
+    private fun stopBackgroundAvailability() {
+        context.stopService(Intent(context, BackgroundAvailabilityService::class.java))
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        do {
+            var stopped = false
+            instrumentation.runOnMainSync { stopped = BackgroundAvailabilityService.active == null }
+            if (stopped) return
+            Thread.sleep(50)
+        } while (System.nanoTime() < end)
+        throw AssertionError("Background availability did not stop")
     }
 }
 

@@ -1,16 +1,11 @@
 <resources>
-    <string name="availability_keep">Keep Clover available</string>
-    <string name="availability_stop">Stop</string>
-    <string name="availability_hardware">Share hardware details in the background</string>
-    <string name="availability_explain">Keep paired devices connected when Clover is not open. Introduced devices can request pairing, but both people still have to approve.</string>
-    <string name="availability_hardware_explain">Allow only directly paired devices to read hardware details when Devices is not open. This does not share files.</string>
     <string name="availability_active">Clover is available</string>
-    <string name="availability_notification_text">Clover can connect with paired devices.</string>
+    <string name="availability_notification_text">Paired devices can connect and request hardware details.</string>
     <string name="availability_notification_channel">Clover availability</string>
     <string name="availability_requests_channel">Clover pairing requests</string>
     <string name="availability_request_title">Clover pairing request</string>
     <string name="availability_request_text">Open Clover to review the request.</string>
-    <string name="availability_requires_notifications">Allow Clover notifications and pairing alerts to keep Clover available in the background.</string>
+
     <string name="availability_start_failed">Clover couldn’t start background availability.</string>
     <string name="pairing_show_qr">Show QR code</string>
     <string name="pairing_show_qr_help">On the other device, open Add Device and scan this code. Both devices must still confirm the same number.</string>

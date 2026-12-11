@@ -56,7 +56,7 @@ internal static class DeviceOverviewTls
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,
         Func<DeviceHardware?> collect, Func<Func<ValueTask>, ValueTask> publish,
-        CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null, Func<bool>? mayPublishHardware = null,
+        CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null,
         Action? requirePublication = null)
     {
         using var tls = new SslStream(socket.GetStream());
@@ -81,7 +81,6 @@ internal static class DeviceOverviewTls
         ct.ThrowIfCancellationRequested();
         await publish(() =>
         {
-            if (mayPublishHardware?.Invoke() == false) hardware = null;
             var status = hardware is null ? DeviceOverviewStatus.InventoryUnavailable : DeviceOverviewStatus.Snapshot;
             var reply = DeviceOverviewWire.Encode(new(status, hardware));
             if (tls.NegotiatedApplicationProtocol == V2)

@@ -120,9 +120,6 @@ class PairingActivity : ComponentActivity() {
     private var introducedApproved = false
     private var backgroundOwner: BackgroundAvailabilityService? = null
     private var requestActivation: String? = null
-    private var availabilityToggle: Button? = null
-    private var availabilityStatus: TextView? = null
-    private var startAvailabilityAfterGrant = false
     private val backgroundObserver = object : BackgroundAvailabilityService.Observer {
         override fun availabilityChanged(service: BackgroundAvailabilityService?) {
             if (backgroundOwner !== service) {
@@ -137,7 +134,6 @@ class PairingActivity : ComponentActivity() {
                 startPairedLan()
                 resumeHardware?.invoke()
             }
-            renderAvailabilitySettings()
         }
 
         override fun startFailed(message: Int) = showAvailabilityNotice(message)
@@ -180,14 +176,6 @@ class PairingActivity : ComponentActivity() {
         if (isFinishing || isDestroyed) return@registerForActivityResult
         if (page == Page.NEARBY && nearbyAttempt == null) {
             if (granted) scan() else devices(R.string.pairing_camera_denied)
-        }
-    }
-
-    private val requestAvailabilityNotifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (page == Page.SETTINGS && !isFinishing && !isDestroyed) {
-            if (granted) {
-                if (resumed) enableAvailability() else startAvailabilityAfterGrant = true
-            } else showAvailabilityNotice(R.string.availability_requires_notifications)
         }
     }
 
@@ -283,12 +271,12 @@ class PairingActivity : ComponentActivity() {
         if (Build.VERSION.SDK_INT >= 29) {
             BackgroundAvailabilityService.observer = backgroundObserver
             backgroundObserver.availabilityChanged(BackgroundAvailabilityService.active)
+            if (!isFinishing && BackgroundAvailabilityService.active == null) {
+                try { backend.startBackgroundAvailability?.invoke() }
+                catch (_: RuntimeException) { showAvailabilityNotice(R.string.availability_start_failed) }
+            }
         }
         updateView?.refresh()
-        if (startAvailabilityAfterGrant) {
-            startAvailabilityAfterGrant = false
-            enableAvailability()
-        }
         val notice = resumeNotice
         if (notice != null || refreshIntroducedOnResume) {
             resumeNotice = null
@@ -1103,55 +1091,12 @@ class PairingActivity : ComponentActivity() {
         val version = packageManager.getPackageInfo(packageName, 0).versionName
         version?.let { text(getString(R.string.pairing_current_version, it)) }
         deviceAction(R.string.pairing_refresh, R.drawable.ic_pairing_refresh) { devices() }
-        if (Build.VERSION.SDK_INT >= 29) {
-            availabilityToggle = button(R.string.availability_keep) {
-                val running = BackgroundAvailabilityService.active
-                if (running != null) running.stopAvailability()
-                else if (resumed && Build.VERSION.SDK_INT >= 33 &&
-                    ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
-                    requestAvailabilityNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-                } else enableAvailability()
-            }
-            text(getString(R.string.availability_explain))
-            availabilityStatus = status(R.string.availability_requires_notifications)
-            renderAvailabilitySettings()
-            content.addView(android.widget.Switch(this).apply {
-                setText(R.string.availability_hardware)
-                minHeight = dp(48)
-                isChecked = BackgroundAvailabilityService.backgroundHardware(this@PairingActivity)
-                setOnCheckedChangeListener { _, enabled ->
-                    BackgroundAvailabilityService.setBackgroundHardware(this@PairingActivity, enabled)
-                }
-            })
-            text(getString(R.string.availability_hardware_explain))
-        }
         updateView = ServiceUpdateView(this).also { content.addView(it) }
         button(R.string.pairing_back) { devices(visibleNotice) }
     }
 
-    private fun enableAvailability() {
-        if (Build.VERSION.SDK_INT < 29 || !resumed || page != Page.SETTINGS || isFinishing || isDestroyed) return
-        if (!BackgroundAvailabilityService.notificationsAvailable(this)) {
-            showAvailabilityNotice(R.string.availability_requires_notifications)
-            return
-        }
-        try { BackgroundAvailabilityService.startFromVisibleActivity(this) }
-        catch (_: RuntimeException) { showAvailabilityNotice(R.string.availability_start_failed) }
-    }
-
     private fun showAvailabilityNotice(message: Int) {
-        availabilityStatus?.apply { setText(message); visibility = View.VISIBLE }
-    }
-
-    private fun renderAvailabilitySettings() {
-        if (Build.VERSION.SDK_INT < 29 || page != Page.SETTINGS) return
-        val service = BackgroundAvailabilityService.active
-        availabilityToggle?.setText(if (service == null) R.string.availability_keep else R.string.availability_stop)
-        val ready = BackgroundAvailabilityService.notificationsAvailable(this)
-        availabilityStatus?.apply {
-            setText(if (ready) R.string.availability_active else R.string.availability_requires_notifications)
-            visibility = if (service != null || !ready) View.VISIBLE else View.GONE
-        }
+        if (resumed && !isFinishing && (devicesPage(page) || page == Page.SETTINGS)) status(message)
     }
 
     private fun showConnections(peer: PairingPeer, routes: List<SavedConnection>?, container: LinearLayout,
@@ -1485,8 +1430,6 @@ class PairingActivity : ComponentActivity() {
 
     private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
         updateView = null
-        availabilityToggle = null
-        availabilityStatus = null
         addDeviceView?.close()
         addDeviceView = null
         stopScanner()
@@ -1777,7 +1720,7 @@ class PairingActivity : ComponentActivity() {
                     if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context.applicationContext, overview, changed, approval) else null
                 }, serveOverview = { surface ->
                     pairing.serveOverviews(surface) { runCatching { LocalDeviceSpecs.readShareable(context) }.getOrNull() }
-                })
+                }, startBackgroundAvailability = { BackgroundAvailabilityService.startFromVisibleActivity(context) })
         }
         // Instrumentation in the same process can replace only the worker, not the UI.
         @Volatile internal var backendFactory = productionBackend
@@ -1807,6 +1750,7 @@ internal class PairingBackend(
     val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
     val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit, IntroducedApproval) -> PairedLanSurface?)? = null,
+    val startBackgroundAvailability: (() -> Unit)? = null,
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {
