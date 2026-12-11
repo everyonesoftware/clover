@@ -31,7 +31,6 @@ class TrustedConnectionTlsTest {
     private val network = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
     private val reply = "0100112233445566778899aabbccddeeff".unhex()
     private val lan = SavedConnection(PairingMode.LAN, "pc.local", 48553)
-    private val vpn = SavedConnection(PairingMode.TAILSCALE, "pc.example.ts.net", 48553)
 
     @Test fun mutualTlsVerifiesExactNetworkAndCloses() = withCoordinator(true, reply) { port ->
         probe(port, host.pin)
@@ -362,27 +361,20 @@ class TrustedConnectionTlsTest {
         }
     }
 
-    @Test fun fallbackAfterARealPreCertificateHandshakeTimeout() {
+    @Test fun realPreCertificateHandshakeTimeoutIsUnavailable() {
         ServerSocket(0, 1, loopback).use { stalled ->
-            withCoordinator(true, reply) { healthyPort ->
-                val selected = TrustedConnection.check(listOf(vpn, lan), PairingCancellation()) { route, child ->
-                    val first = route == lan
-                    probe(if (first) stalled.localPort else healthyPort, host.pin, child,
-                        timeoutMs = if (first) 400 else 2_500)
+            assertThrows(ConnectionUnavailable::class.java) {
+                TrustedConnection.check(listOf(lan), PairingCancellation()) { _, child ->
+                    probe(stalled.localPort, host.pin, child, timeoutMs = 400)
                 }
-                assertEquals(vpn, selected)
             }
         }
     }
 
     private fun rejectsWithoutFallback(action: () -> Unit) {
-        var fallback = false
         assertThrows(ConnectionRejected::class.java) {
-            TrustedConnection.check(listOf(vpn, lan), PairingCancellation()) { route, _ ->
-                if (route == lan) action() else fallback = true
-            }
+            TrustedConnection.check(listOf(lan), PairingCancellation()) { _, _ -> action() }
         }
-        assertFalse(fallback)
     }
 
     private fun probe(port: Int, pin: String, cancellation: PairingCancellation = PairingCancellation(), timeoutMs: Long = 2_500) {

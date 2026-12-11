@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Kotlin on Android. Services own device identity, discovery, approval, verified routes, device overviews and updates. Existing [peer enrollment](../contracts/peer-enrollment.md) and [route recovery](../contracts/route-recovery.md) are pairwise; discovery and shared address hints do not grant trust.
+Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Kotlin on Android. Services own device identity, LAN discovery, approval, verified LAN routes, device overviews and updates. [Peer enrollment](../contracts/peer-enrollment.md) and [route recovery](../contracts/route-recovery.md) are pairwise; discovery and shared address hints do not grant trust.
 
 The Browser, storage engines and their local application APIs are retired. Existing user data is not migrated, cleaned up or opened by the networking-only app. Installer/package identities and device pairing state remain distinct from the retired storage implementation.
 
@@ -123,7 +123,7 @@ The service is bound while clients are active, persists durable jobs, and uses a
 
 The current [enrollment](../contracts/device-pairing.md) and [trusted connections](../contracts/device-connections.md) contracts describe the legacy implementation. The new protocol must preserve existing pins and saved routes without widening trust, changing a pinned identity, or treating old enrollment as data access.
 
-1. On Windows and Android, **Add Device** starts discovery and makes the device available to receive a request while the screen stays open. Show local pairing addresses and port and a live list of other devices with their LAN and Tailscale discovery sources. Discovery never establishes trust.
+1. On Windows and Android, **Add Device** starts LAN discovery and can receive requests while the screen stays open if scoped listening is available. Show local pairing addresses and port and a live list of other devices with their observed discovery methods. Discovery never establishes trust.
 2. The device that requests pairing is the initiator; the other is the receiver. Resolve simultaneous requests to one attempt. Both Services display the same short code bound to the encrypted session and candidate identities, and both require explicit approval. Neither role survives pairing.
 3. Save peer identity pins only after both approvals. Close or expire offers and reject replays. If the final save cannot be confirmed on both peers, distinguish that outcome from both successful pairing and ordinary cancellation; do not replay it automatically.
 4. After enrollment, automatically verify available supported routes in both directions against the saved peer pins. Save only verified routes. Route failure does not imply trust failure. Pairing is not transitive and does not grant file or metadata access.

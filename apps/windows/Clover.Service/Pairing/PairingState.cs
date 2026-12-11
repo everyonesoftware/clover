@@ -97,6 +97,9 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     }
 
     internal IReadOnlyList<ConnectionRoute> ListPeerRoutes(string fingerprint) =>
+        ReadPeerRoutes(fingerprint).Where(r => r.Mode == PairingMode.Lan).ToArray();
+
+    private IReadOnlyList<ConnectionRoute> ReadPeerRoutes(string fingerprint) =>
         WithPeerEnrollment<IReadOnlyList<ConnectionRoute>>(fingerprint, (identity, generation) =>
         {
             if (generation is not { } id) return [];
@@ -128,7 +131,8 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             if (!AutomaticRouteSetup.ValidRoutes(routes)) throw new InvalidDataException("Invalid verified peer routes.");
             if (routes.Count == 0) requireScope();
             else PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
-                new SavedPeerRoutes(local, peer.Fingerprint, generation, routes.OrderBy(r => r.Mode).ToArray()), PeerJson),
+                new SavedPeerRoutes(local, peer.Fingerprint, generation,
+                    [.. routes, .. ReadPeerRoutes(peer.Fingerprint).Where(r => r.Mode == PairingMode.Retired)]), PeerJson),
                 replace: true, ct, beforePublish: requireScope);
             return true;
         });
@@ -142,7 +146,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         if (active != generation || local != identity.GetCertHashString(HashAlgorithmName.SHA256)) throw MissingPeer();
         if (!RecoveredRoutes.Valid(route)) throw new InvalidDataException("Invalid verified overview route.");
         ct.ThrowIfCancellationRequested();
-        var saved = ListPeerRoutes(fingerprint);
+        var saved = ReadPeerRoutes(fingerprint);
         var updated = RecoveredRoutes.Prefer(route, saved);
         if (!saved.SequenceEqual(updated)) PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
             new SavedPeerRoutes(local, fingerprint, generation, updated), PeerJson), replace: true, ct, beforePublish: requireScope);

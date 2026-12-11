@@ -9,9 +9,7 @@ using Clover.Service.Pairing;
     ("private IPv4 scope and broadcast boundaries", TestScope),
     ("bounded versioned discovery packets", TestPackets),
     ("peer discovery binds the candidate fingerprint and rejects legacy or stale replies", TestPeerPackets),
-    ("LAN rejects Tailscale-only discovery packets", TestTailnetWire),
-    ("Tailscale inventory accepts only unambiguous Windows node addresses", TailscaleTests.Status),
-    ("Tailscale search only probes eligible nodes and retires route-loss bindings", TailscaleTests.SearchScope),
+    ("LAN rejects retired discovery packets", TestRetiredWire),
     ("real UDP solicitation and source-address response", TestUdp),
     ("real peer UDP discovery returns the selected address and fingerprint", () => TestUdpCore(new string('A', 64))),
     ("real LAN solicitation attributes a responder failure to its live scope check", TestResponderFaultStage),
@@ -27,10 +25,10 @@ using Clover.Service.Pairing;
     ("final scoped connect rejection never dials and reports unavailable", TestFinalConnectRejection),
     ("manual clover endpoint uses the embedded TCP port", TestCustomPort),
     ("manual address validation and deadline", TestManualRejections),
-    ("Tailscale adapter is identified, isolated and revalidated", TestTailscale),
+    ("Only eligible LAN interfaces are selected", TestLanInventory),
     ("selected listener ignores wrong destination and stale adapter", TestSelectedListener),
     ("manual listener binds exactly the selected IPv4 and port", TestManualListener),
-    ("Tailscale rejects invalid endpoints before DNS, adapter selection or LAN fallback", TestNoLanFallback),
+    ("Retired mode is rejected before DNS or adapter selection", TestNoLanFallback),
     ("selected IPv4 ingress requires strong receive on other adapters", TestIngress),
 ];
 foreach (var (name, run) in tests)
@@ -38,93 +36,19 @@ foreach (var (name, run) in tests)
     await run().WaitAsync(TimeSpan.FromSeconds(8));
     Console.WriteLine($"PASS {name}");
 }
-if (OperatingSystem.IsWindows())
-{
-    await TailscaleTests.ScopedUdp().WaitAsync(TimeSpan.FromSeconds(8));
-    Console.WriteLine("PASS Windows scoped wildcard UDP reply keeps the selected address and port");
-}
-if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TEST_TAILSCALE_SELF") == "1")
-{
-    await TailscaleTests.InstalledLocalStatus().WaitAsync(TimeSpan.FromSeconds(8));
-    Console.WriteLine("PASS trusted installed Tailscale CLI and local adapter (self only, no peer probes)");
-}
 if (OperatingSystem.IsWindows() && Environment.GetEnvironmentVariable("CLOVER_TEST_NATIVE_MDNS") == "1")
 {
     await TestNativeMdns().WaitAsync(TimeSpan.FromSeconds(18));
     Console.WriteLine("PASS Windows DNS-SD scoped registration, browse, resolve and cancellation");
 }
-
-static IPAddress Ip(string text) => IPAddress.Parse(text);
-
-static async Task TestFinalConnectRejection()
-{
-    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-        .GetIPProperties().GetIPv4Properties().Index;
-    var scope = new PairingLanScope(Ip("127.0.73.1"), 24, index);
-    using var listener = new TcpListener(Ip("127.0.73.2"), 0);
-    listener.Start();
-    int checks = 0;
-    await Throws<NoScopedPairingRouteException>(() => PairingDiscovery.ConnectAsync("127.0.73.2", () => [scope],
-        ((IPEndPoint)listener.LocalEndpoint).Port, TimeSpan.FromSeconds(2), CancellationToken.None,
-        PairingMode.Lan, bound => { Check(bound == scope, "Wrong bound source"); checks++; return false; }));
-    Check(checks == 1 && !listener.Pending(), "A rejected final path must not reach TCP");
-}
-
-static async Task TestRecoveryUdp()
-{
-    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-        .GetIPProperties().GetIPv4Properties().Index;
-    var source = new PairingLanScope(Ip("127.0.73.1"), 24, index);
-    var target = Ip("127.0.73.2");
-    using var replySocket = new UdpClient(new IPEndPoint(target, 0));
-    using var wrongSource = new UdpClient(new IPEndPoint(Ip("127.0.73.3"), 0));
-    int port = ((IPEndPoint)replySocket.Client.LocalEndPoint!).Port;
-    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(3));
-    string enrolled = new('B', 64);
-    string unknown = new('C', 64);
-    int routeChecks = 0;
-    var blocked = await PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(100), ct.Token,
-        peerMode: true, acceptRecovery: (_, _, _) => throw new Exception("A denied path cannot yield a hint."),
-        sendRecovery: (binding, address) =>
-        {
-            Check(binding == source && address.Equals(target), "Recovery checked a different UDP path.");
-            routeChecks++;
-            return false;
-        });
-    Check(routeChecks == 1 && blocked.Count == 0 && replySocket.Available == 0, "Recovery sent UDP without route proof.");
-    var search = PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(900), ct.Token,
-        peerMode: true, acceptRecovery: (binding, address, pin) => binding == source && address.Equals(target) && pin == enrolled);
-    var query = await replySocket.ReceiveAsync(ct.Token);
-    Check(PairingLanProtocol.TryReadCapabilityQuery(query.Buffer, out Guid nonce), "Recovery sent a legacy probe.");
-    foreach (byte[] frame in new[]
-    {
-        PairingLanProtocol.PeerReply(nonce, "Clover", enrolled),
-        PairingLanProtocol.CapabilityReply(Guid.NewGuid(), "Clover", enrolled, true),
-        PairingLanProtocol.CapabilityReply(nonce, "Not Clover", enrolled, true),
-        PairingLanProtocol.CapabilityReply(nonce, "Clover paired LAN", enrolled, true),
-        PairingLanProtocol.CapabilityReply(nonce, "Clover", unknown, true),
-        PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, false),
-    }) await replySocket.SendAsync(frame, query.RemoteEndPoint, ct.Token);
-    var valid = PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, true);
-    await wrongSource.SendAsync(valid, query.RemoteEndPoint, ct.Token);
-    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
-    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
-    var result = await search;
-    Check(result is [var found] && found.Name == "Clover" && found.Address.Equals(target) && found.Fingerprint == enrolled &&
-        found.DiscoveryScope == source && found.AcceptsIncomingPairing == true,
-        "Recovery admitted an invalid reply or discarded the valid candidate.");
-}
-
-static Task TestTailnetWire()
+static Task TestRetiredWire()
 {
     var nonce = Guid.NewGuid();
-    var query = PairingLanProtocol.PeerQuery(nonce, tailnet: true);
-    var reply = PairingLanProtocol.PeerReply(nonce, "Clover", new string('A', 64), tailnet: true);
+    var query = PairingLanProtocol.PeerQuery(nonce);
+    var reply = PairingLanProtocol.PeerReply(nonce, "Clover", new string('A', 64));
+    query[4] = reply[4] = 3;
     Check(!PairingLanProtocol.TryReadPeerQuery(query, out _) && !PairingLanProtocol.TryReadPeerReply(reply, nonce, out _, out _),
-        "LAN accepted a Tailscale-only discovery packet");
-    Check(PairingLanProtocol.TryReadPeerQuery(query, out var read, tailnet: true) && read == nonce &&
-        PairingLanProtocol.TryReadPeerReply(reply, nonce, out _, out _, tailnet: true) &&
-        !PairingLanProtocol.TryReadPeerReply(reply, Guid.NewGuid(), out _, out _, tailnet: true), "Tailscale packet nonce correlation failed");
+        "LAN accepted a retired discovery packet");
     return Task.CompletedTask;
 }
 
@@ -548,43 +472,12 @@ static async Task TestCustomPort()
     }
 }
 
-static Task TestTailscale()
+static Task TestLanInventory()
 {
-    PairingAdapter Adapter(string id, string name, string description, string address, int index, int prefix = 32) =>
-        new(id, name, description, index, [new(Ip(address), prefix, index)]);
-    var tailscale = Adapter("tail", "Renamed", "Tailscale Tunnel", "100.86.2.3", 9);
-    var ethernet = Adapter("eth", "Ethernet", "Physical Card", "192.168.20.2", 3, 24);
-    var cgnat = Adapter("cgnat", "Not Tailscale", "Other VPN", "100.91.2.3", 4);
-    var next = Adapter("other", "Tailscale", "Wintun", "100.99.2.3", 10);
-    var adapters = new[] { ethernet, cgnat, tailscale };
-    var tail = PairingNetwork.Select(PairingMode.Tailscale, adapters);
-    Check(tail.Count == 1 && tail[0].AdapterId == "tail" && tail[0].Scope.Address.Equals(Ip("100.86.2.3")),
-        "a renamed real Tailscale adapter did not resolve uniquely");
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale with { Description = "Tailscale Tunnel #2" }]).Count == 1,
-        "the Windows duplicate-device suffix hid the real adapter");
-    var lan = PairingNetwork.Select(PairingMode.Lan, adapters);
-    Check(lan.Count == 1 && lan[0].AdapterId == "eth", "LAN selection leaked a tailnet or unrelated CGNAT adapter");
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [ethernet, cgnat]).Count == 0, "inferred Tailscale from CGNAT alone");
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale, next]).Count == 0, "ambiguous adapter selection succeeded");
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale with { Addresses = [.. tailscale.Addresses, .. next.Addresses] }]).Count == 0,
-        "multiple IPv4 addresses on the Tailscale adapter were accepted");
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [tailscale, cgnat with { Addresses = tailscale.Addresses }]).Count == 0,
-        "duplicate local address was accepted");
-    Check(PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip("100.98.1.1"), tail), "tailnet peer rejected");
-    Check(!PairingNetwork.AllowsPeer(tail[0], lan[0].Scope.Address, Ip("100.98.1.1"), tail), "wrong destination accepted");
-    Check(!PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip("100.98.1.1"), [tail[0] with { AdapterId = "replaced" }]),
-        "replaced adapter accepted");
-    foreach (var rejected in new[] { "100.63.255.255", "100.128.0.0", "100.100.0.8", "100.100.100.100", "100.101.102.103",
-        "100.115.92.10", "100.115.93.255", "100.86.2.3", "192.168.20.9", "8.8.8.8", "::ffff:100.98.1.1" })
-    {
-        Check(!PairingNetwork.AllowsPeer(tail[0], tail[0].Scope.Address, Ip(rejected), tail), $"accepted ineligible peer {rejected}");
-        Check(!PairingNetwork.AllowsPeer(lan[0], lan[0].Scope.Address, Ip(rejected), lan) || rejected == "192.168.20.9",
-            $"LAN accepted an out-of-scope peer {rejected}");
-    }
-    Check(PairingNetwork.Select(PairingMode.Tailscale, [Adapter("tail", "Tailscale", "Wintun", "100.101.102.103", 9)]).Count == 0,
-        "reserved local Tailscale address accepted");
-    Check(PairingNetwork.Advertises(PairingMode.Lan, 48553) && !PairingNetwork.Advertises(PairingMode.Lan, 48552) &&
-        !PairingNetwork.Advertises(PairingMode.Tailscale, 48553), "UDP discovery leaked into a non-legacy offer");
+    var ethernet = new PairingAdapter("eth", "Ethernet", "Fixture", 4, [new(Ip("192.168.1.5"), 24, 4)]);
+    var virtualAdapter = new PairingAdapter("virtual", "Virtual", "Fixture", 5, [new(Ip("192.168.2.5"), 24, 5)], false);
+    Check(PairingNetwork.Select(PairingMode.Lan, [ethernet, virtualAdapter]).Single().AdapterId == "eth", "LAN used an ineligible adapter");
+    Check(PairingNetwork.Select(PairingMode.Retired, [ethernet, virtualAdapter]).Count == 0, "A retired mode acquired an adapter");
     return Task.CompletedTask;
 }
 
@@ -612,29 +505,13 @@ static async Task TestSelectedListener()
 
 static async Task TestNoLanFallback()
 {
-    var source = LoopbackScope("127.0.0.2");
-    using var listener = new TcpListener(IPAddress.Loopback, 0);
-    listener.Start();
-    int port = ((IPEndPoint)listener.LocalEndpoint).Port;
-    foreach (var invalid in new[] { "pair-box", "clover://pair-box.tail.example.", "127.0.0.1", "100.100.100.100", "100.98.1.1:0", "100.98.1", "::1" })
+    try
     {
-        await Throws<ArgumentException>(async () =>
-        {
-            using var unexpected = await PairingDiscovery.ConnectAsync(invalid,
-                () => throw new InvalidOperationException("Invalid Tailscale input reached adapter selection."),
-                (_, _) => throw new InvalidOperationException("Tailscale input reached the DNS resolver."),
-                port, TimeSpan.FromSeconds(2), CancellationToken.None, PairingMode.Tailscale);
-        });
-        Check(!listener.Pending(), "Tailscale mode attempted the reachable LAN candidate");
+        using var unexpected = await PairingDiscovery.ConnectAsync("host.example", () => throw new Exception("Retired route read adapters"),
+            (_, _) => throw new Exception("Retired route reached DNS"), 48553, TimeSpan.FromSeconds(2), CancellationToken.None, PairingMode.Retired);
+        throw new Exception("A retired route reached the LAN connector");
     }
-
-    await Throws<PairingEndpointException>(async () =>
-    {
-        using var unexpected = await PairingDiscovery.ConnectAsync($"clover://100.98.1.1:{port}", () => [source],
-            (_, _) => throw new InvalidOperationException("Tailscale IPv4 literal reached the DNS resolver."),
-            port, TimeSpan.FromSeconds(2), CancellationToken.None, PairingMode.Tailscale);
-    });
-    Check(!listener.Pending(), "A valid Tailscale IPv4 literal fell back to the LAN adapter");
+    catch (PairingEndpointException) { }
 }
 
 static async Task TestManualListener()
@@ -668,3 +545,64 @@ static Task TestIngress()
     }
     return Task.CompletedTask;
 }
+
+static async Task TestRecoveryUdp()
+{
+    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+        .GetIPProperties().GetIPv4Properties().Index;
+    var source = new PairingLanScope(Ip("127.0.73.1"), 24, index);
+    var target = Ip("127.0.73.2");
+    using var replySocket = new UdpClient(new IPEndPoint(target, 0));
+    using var wrongSource = new UdpClient(new IPEndPoint(Ip("127.0.73.3"), 0));
+    int port = ((IPEndPoint)replySocket.Client.LocalEndPoint!).Port;
+    using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+    string enrolled = new('B', 64);
+    string unknown = new('C', 64);
+    int routeChecks = 0;
+    var blocked = await PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(100), ct.Token,
+        peerMode: true, acceptRecovery: (_, _, _) => throw new Exception("A denied path cannot yield a hint."),
+        sendRecovery: (binding, address) =>
+        {
+            Check(binding == source && address.Equals(target), "Recovery checked a different UDP path.");
+            routeChecks++;
+            return false;
+        });
+    Check(routeChecks == 1 && blocked.Count == 0 && replySocket.Available == 0, "Recovery sent UDP without route proof.");
+    var search = PairingDiscovery.FindAsync([source], _ => target, port, TimeSpan.FromMilliseconds(900), ct.Token,
+        peerMode: true, acceptRecovery: (binding, address, pin) => binding == source && address.Equals(target) && pin == enrolled);
+    var query = await replySocket.ReceiveAsync(ct.Token);
+    Check(PairingLanProtocol.TryReadCapabilityQuery(query.Buffer, out Guid nonce), "Recovery sent a legacy probe.");
+    foreach (byte[] frame in new[]
+    {
+        PairingLanProtocol.PeerReply(nonce, "Clover", enrolled),
+        PairingLanProtocol.CapabilityReply(Guid.NewGuid(), "Clover", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Not Clover", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover paired LAN", enrolled, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover", unknown, true),
+        PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, false),
+    }) await replySocket.SendAsync(frame, query.RemoteEndPoint, ct.Token);
+    var valid = PairingLanProtocol.CapabilityReply(nonce, "Clover", enrolled, true);
+    await wrongSource.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    await replySocket.SendAsync(valid, query.RemoteEndPoint, ct.Token);
+    var result = await search;
+    Check(result is [var found] && found.Name == "Clover" && found.Address.Equals(target) && found.Fingerprint == enrolled &&
+        found.DiscoveryScope == source && found.AcceptsIncomingPairing == true,
+        "Recovery admitted an invalid reply or discarded the valid candidate.");
+}
+
+static async Task TestFinalConnectRejection()
+{
+    int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
+        .GetIPProperties().GetIPv4Properties().Index;
+    var scope = new PairingLanScope(Ip("127.0.73.1"), 24, index);
+    using var listener = new TcpListener(Ip("127.0.73.2"), 0);
+    listener.Start();
+    int checks = 0;
+    await Throws<NoScopedPairingRouteException>(() => PairingDiscovery.ConnectAsync("127.0.73.2", () => [scope],
+        ((IPEndPoint)listener.LocalEndpoint).Port, TimeSpan.FromSeconds(2), CancellationToken.None,
+        PairingMode.Lan, bound => { Check(bound == scope, "Wrong bound source"); checks++; return false; }));
+    Check(checks == 1 && !listener.Pending(), "A rejected final path must not reach TCP");
+}
+
+static IPAddress Ip(string value) => IPAddress.Parse(value);

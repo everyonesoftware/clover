@@ -25,7 +25,6 @@ internal static partial class MeshHarness
             var bStart = b.Read();
             Check(b.Read().Revision == 1 && b.Read().Find(b.Pin)?.Address.Equals(b.Address) == true);
             await PairAsync(a, b, ct);
-            b.SaveRoute(a, PairingMode.Tailscale, "100.99.12.8", ct);
             Check(b.Mesh.Candidates(ct).Count == 0);
             b.SaveRoute(a, PairingMode.Lan, "192.168.3.25", ct);
             b.Pairing.WithPeerEnrollment(a.Pin, (cert, id) =>

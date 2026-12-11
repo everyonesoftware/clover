@@ -6,7 +6,7 @@ Clover connects devices through native Windows and Android apps.
 
 ## Current scope
 
-Windows and Android support **Add Device** over LAN, including a matching code both devices must approve. A short-lived QR invitation can offer LAN and Tailscale endpoints. Android scans with its camera; Windows opens a QR image file. Paired devices verify and save routes independently and can request a hardware overview where supported. See the [peer enrollment](contracts/peer-enrollment.md) and [route recovery](contracts/route-recovery.md) contracts.
+Windows and Android support **Add Device** over LAN, including a matching code both devices must approve. A short-lived QR invitation can list multiple LAN endpoints. Android scans with its camera; Windows opens a QR image file. Paired devices verify and save LAN routes independently and can request a hardware overview where supported. See the [peer enrollment](contracts/peer-enrollment.md) and [route recovery](contracts/route-recovery.md) contracts.
 
 While Clover is running, [paired connectivity and hardware requests](contracts/background-availability.md) are enabled even when the Devices screen is closed. Only directly paired devices can request hardware details, and pairing never grants file access.
 

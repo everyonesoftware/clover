@@ -23,20 +23,13 @@ if (args is ["--mesh-probe", .. var probe])
 
 using var hostIdentity = CreateIdentity();
 using var joinIdentity = CreateIdentity();
-if (args is ["--simultaneous-transports"])
+if (args is ["--lan-compat"])
 {
-    await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
-    return;
-}
-if (args is ["--retire-inbound-tunnel"])
-{
-    await PeerSessionTransportTests.RetireInboundAsync(hostIdentity, joinIdentity);
-    return;
-}
-if (args is ["--failed-collision-winner", var disposition])
-{
-    using var freshIdentity = CreateIdentity();
-    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: disposition == "retire");
+    await DeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
+    await PeerRoutePublicationTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
+    await PeerQrTests.RunAsync(hostIdentity, joinIdentity, Connect);
+    await AutomaticRouteTests.RunAsync(hostIdentity, joinIdentity, Connect);
+    await TrustedRouteTests.RunAsync(hostIdentity, joinIdentity);
     return;
 }
 if (args is ["--terminal-admission", "save" or "decline"])
@@ -90,17 +83,11 @@ Console.WriteLine("PASS exact-target custom UDP discovery feeds explicitly selec
 await AddDeviceSession(false, manual: true, loseManualBinding: true);
 Console.WriteLine("PASS a retired manual discovery binding does not connect, prompt or save trust");
 await LanCapabilitySession();
-await RetiredTailSelection();
-Console.WriteLine("PASS a retired Tailscale candidate cannot fall back to LAN or open approval");
-await PeerSessionTransportTests.SimultaneousAsync(hostIdentity, joinIdentity);
-await PeerSessionTransportTests.RetireInboundAsync(hostIdentity, joinIdentity);
 await PeerSessionTransportTests.DiscoveryDiagnosticsAsync(hostIdentity);
 await PeerSessionTransportTests.LiveLanResponderAsync(hostIdentity);
 await ProtocolFailures.RunAsync(hostIdentity, joinIdentity, network, Connect);
 using (var freshIdentity = CreateIdentity())
 {
-    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: true);
-    await PeerSessionTransportTests.FailedCollisionWinnerAsync(hostIdentity, joinIdentity, freshIdentity, retire: false);
     await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: true);
     await PeerSessionTransportTests.TerminalAdmissionAsync(hostIdentity, joinIdentity, freshIdentity, approve: false);
 }
@@ -110,28 +97,6 @@ await AutomaticRouteTests.RunAsync(hostIdentity, joinIdentity, Connect);
 await TrustedConnectionTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Connect);
 await TrustedRouteTests.RunAsync(hostIdentity, joinIdentity);
 
-async Task RetiredTailSelection()
-{
-    using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-    var tail = new PairingEndpoint(PairingMode.Tailscale, "fixture", "Fixture", new(IPAddress.Parse("100.82.3.4"), 32, 1));
-    var lan = new PairingEndpoint(PairingMode.Lan, "fixture-lan", "LAN", new(IPAddress.Loopback, 8, 0));
-    var candidate = new PeerCandidate("Offered PC", Fingerprint(joinIdentity), IPAddress.Parse("100.90.3.4"), DiscoveryBinding: tail,
-        Methods: PeerDiscoveryMethod.Tailscale);
-    int port;
-    using (var reserve = PairingDiscovery.ListenManual(lan, 0)) port = ((IPEndPoint)reserve.LocalEndpoint).Port;
-    var search = new PairingTailscaleSearch(() => [], _ => [], (_, _) => throw new Exception("Missing adapter must not run CLI"),
-        (_, _) => throw new Exception("A retired binding must not inspect or probe a route"));
-    try
-    {
-        await PeerPairingSession.RunAsync(hostIdentity, "Fixture", new HashSet<string>(), [lan], _ => [lan], (_, _) => { },
-            _ => Task.FromResult(candidate), (_, _) => throw new Exception("Retired binding must not prompt"),
-            (_, _) => throw new Exception("Retired binding must not save"), stop.Token, port: port,
-            advertise: (_, _, _, _, ct) => Task.Delay(Timeout.Infinite, ct), scan: (_, _) => Task.FromResult<IReadOnlyList<NearbyDevice>>([]),
-            tailSearch: search);
-        throw new Exception("Retired binding did not reject selection");
-    }
-    catch (PairingEndpointException error) when (error.Message.Contains("Tailscale path", StringComparison.Ordinal)) { }
-}
 
 async Task ReciprocalTrust()
 {
@@ -225,15 +190,14 @@ async Task PostPairingExchange(bool receiverSupports, bool initiatorSupports, bo
             Check(((System.Net.Security.SslStream)stream).NegotiatedApplicationProtocol == new System.Net.Security.SslApplicationProtocol("storage-peer-pairing/2"), "Routes need the dedicated peer v2 ALPN");
             if (host)
             {
-                Check(await AutomaticRouteSetup.ExchangePeerHintsAsync(stream, IPAddress.Parse("100.71.2.3"), token) == null,
-                    "An all-zero peer hint must represent unavailable Tailscale");
+                await AutomaticRouteSetup.ExchangeReservedHintAsync(stream, token);
             }
             else
             {
-                await stream.WriteAsync(new byte[] { malformedHint ? (byte)0x44 : (byte)0x48, 0, 0, 0, 0 }, token);
+                await stream.WriteAsync(new byte[] { malformedHint ? (byte)0x44 : (byte)0x48, 100, 71, 2, 3 }, token);
                 var hint = new byte[5];
                 await stream.ReadExactlyAsync(hint, token);
-                Check(hint.SequenceEqual(new byte[] { 0x48, 100, 71, 2, 3 }), "The hint must be five exact bytes before Ready");
+                Check(hint.SequenceEqual(new byte[] { 0x48, 0, 0, 0, 0 }), "The hint must be five exact bytes before Ready");
                 if (malformedHint) return;
             }
             await AutomaticRouteSetup.ExchangeAsync(stream, host, [], (_, _) => Task.CompletedTask, token);
@@ -487,7 +451,7 @@ async Task AddDeviceSession(bool bothClick, bool cancelRoutes = false, bool manu
                 }
                 await AutomaticRouteSetup.RunPeerAsync(((IPEndPoint)socket.Client.RemoteEndPoint!).Address,
                     endpoint, stream, receiver, localIdentity, peer,
-                    generation, state, _ => [], _ => [local], requireScope, ct, tailRoute: null,
+                    generation, state, _ => [local], _ => [local], requireScope, ct,
                     report: outcome => { if (outcome.Completed) Interlocked.Increment(ref completedRoutes); });
             }, manualReady: local == a ? probe => ready.SetResult(probe) : null);
     }

@@ -18,7 +18,6 @@ class TrustedConnectionTest {
     private val network = UUID.fromString("00112233-4455-6677-8899-aabbccddeeff")
     private val echo = "0100112233445566778899aabbccddeeff".unhex()
     private val lan = SavedConnection(PairingMode.LAN, "pc.local", 48553)
-    private val vpn = SavedConnection(PairingMode.TAILSCALE, "100.64.10.2", 48888)
 
     @Test fun exchangesOnlyTheVersionAndNetworkInNetworkByteOrder() {
         val sent = ByteArrayOutputStream()
@@ -44,33 +43,18 @@ class TrustedConnectionTest {
         }
     }
 
-    @Test fun savedLanWinsEvenWhenTailscaleWasSavedFirst() {
-        val attempts = mutableListOf<SavedConnection>()
-        assertEquals(lan, TrustedConnection.check(listOf(vpn, lan), PairingCancellation()) { route, _ -> attempts.add(route) })
-        assertEquals(listOf(lan), attempts)
-    }
-
-    @Test fun triesTailscaleAfterLanIsUnreachable() {
-        val attempts = mutableListOf<SavedConnection>()
-        assertEquals(vpn, TrustedConnection.check(listOf(vpn, lan), PairingCancellation()) { route, _ ->
-            attempts.add(route)
-            if (route == lan) throw ConnectionUnavailable()
-        })
-        assertEquals(listOf(lan, vpn), attempts)
-    }
-
     @Test fun rejectsMismatchAndCancellationWithoutTryingAnotherRoute() {
         val cancel = PairingCancellation()
         for (failure in listOf(ConnectionRejected(), IOException("Unclassified TLS error"), CancellationException())) {
             val attempts = mutableListOf<SavedConnection>()
             assertThrows(failure.javaClass) {
-                TrustedConnection.check(listOf(vpn, lan), cancel) { route, _ -> attempts.add(route); throw failure }
+                TrustedConnection.check(listOf(lan), cancel) { route, _ -> attempts.add(route); throw failure }
             }
             assertEquals(listOf(lan), attempts)
         }
         val attempts = mutableListOf<SavedConnection>()
         assertThrows(CancellationException::class.java) {
-            TrustedConnection.check(listOf(vpn, lan), cancel) { route, _ ->
+            TrustedConnection.check(listOf(lan), cancel) { route, _ ->
                 attempts.add(route)
                 cancel.cancel()
                 throw ConnectionUnavailable()
@@ -109,22 +93,27 @@ class TrustedConnectionTest {
         }
     }
 
-    @Test fun olderTailscaleHostnameRecordsRemainReadableForReplacementOrRemoval() {
+    @Test fun retiredStoredRouteIsNotReturnedAlongsideLan() {
         val coordinator = PairingPeer("Fixture", "AB".repeat(32), network)
-        val legacy = vpn.copy(host = "node.example.ts.net")
         val sent = ByteArrayOutputStream()
-        ConnectionRecord.write(sent, coordinator, listOf(lan, legacy))
-        val routes = ConnectionRecord.read(ByteArrayInputStream(sent.toByteArray()), coordinator)
-        assertEquals(listOf(lan, legacy), routes)
-        assertEquals(null, routes.last().target().address)
+        ConnectionRecord.write(sent, coordinator, listOf(lan))
+        val bytes = sent.toByteArray().also { it[52] = 2 }
+        val retired = byteArrayOf(2, 13) + "node.old.test".toByteArray() + byteArrayOf(0x12, 0x34)
+        val preserved = mutableListOf<ByteArray>()
+        assertEquals(listOf(lan), ConnectionRecord.read((bytes + retired).inputStream(), coordinator) { preserved.add(it) })
+        assertArrayEquals(retired, preserved.single())
+        val replacement = lan.copy(host = "other-pc.local")
+        val updated = ByteArrayOutputStream().apply { ConnectionRecord.write(this, coordinator, listOf(replacement), preserved) }.toByteArray()
+        assertEquals(listOf(replacement), ConnectionRecord.read(updated.inputStream(), coordinator))
+        assertArrayEquals(retired, updated.takeLast(retired.size).toByteArray())
     }
 
     @Test fun persistedRoutesAreBoundToFingerprintAndNetworkWithoutChangingTrust() {
         val coordinator = PairingPeer("Fixture", "AB".repeat(32), network)
         val sent = ByteArrayOutputStream()
-        ConnectionRecord.write(sent, coordinator, listOf(lan, vpn))
+        ConnectionRecord.write(sent, coordinator, listOf(lan))
         fun readFor(peer: PairingPeer) = ConnectionRecord.read(ByteArrayInputStream(sent.toByteArray()), peer)
-        assertEquals(listOf(lan, vpn), readFor(coordinator.copy(name = "Renamed")))
+        assertEquals(listOf(lan), readFor(coordinator.copy(name = "Renamed")))
         assertEquals(emptyList<SavedConnection>(), readFor(coordinator.copy(networkId = UUID(0, 1))))
         assertEquals(emptyList<SavedConnection>(), readFor(coordinator.copy(fingerprint = "AC".repeat(32))))
         assertThrows(IOException::class.java) {

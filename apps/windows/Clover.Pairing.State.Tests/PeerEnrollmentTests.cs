@@ -180,14 +180,20 @@ internal static class PeerEnrollmentTests
             "The legacy device must retain its existing routes.");
         var noRoutes = manager.ListRoutes(newDevice);
         Require(noRoutes.Routes.Count == 0 && !noRoutes.CanAdd, "A role-free peer must offer no legacy routes.");
-        var tail = new ConnectionRoute(PairingMode.Tailscale, "100.70.1.10", 48555);
+
         Reject(() => state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route], default,
             () => throw new IOException("Lost scope before publication")));
         Require(manager.ListRoutes(newDevice).Routes.Count == 0, "A scope failure must leave role-free routes empty.");
-        state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route, tail], default, () => { });
-        Require(new PairingManager(root).ListRoutes(newDevice) is { CanAdd: false } roleFree &&
-            roleFree.Routes.ToHashSet().SetEquals([route, tail]), "Reopening must show verified role-free routes without legacy actions.");
+        state.PublishPeerRoutes(peer, identity, originalPeerGeneration, [route], default, () => { });
         string peerRoutePath = Directory.EnumerateFiles(root, "role-free-routes-*.json").Single();
+        var legacyRoutes = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(peerRoutePath))!;
+        var retired = new ConnectionRoute(PairingMode.Retired, "old.example.test", 48555);
+        legacyRoutes["Routes"]!.AsArray().Add(System.Text.Json.JsonSerializer.SerializeToNode(retired));
+        File.WriteAllText(peerRoutePath, legacyRoutes.ToJsonString());
+        byte[] mixedBytes = File.ReadAllBytes(peerRoutePath);
+        Require(new PairingManager(root).ListRoutes(newDevice) is { CanAdd: false } roleFree &&
+            roleFree.Routes.SequenceEqual([route]) && File.ReadAllBytes(peerRoutePath).SequenceEqual(mixedBytes),
+            "Reopening must show LAN while leaving the retired record and trust intact.");
         byte[] oldPeerRoutes = File.ReadAllBytes(peerRoutePath);
         await RouteUnavailable(() => manager.AddRouteAsync(newDevice, null!, route.Host, route.Port, default));
         await RouteUnavailable(() => manager.TestRoutesAsync(newDevice, default));

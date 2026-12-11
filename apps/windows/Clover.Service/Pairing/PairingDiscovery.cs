@@ -8,15 +8,14 @@ namespace Clover.Service.Pairing;
 internal sealed record NearbyDevice(string Name, IPAddress Address, string? Fingerprint = null,
     bool? AcceptsIncomingPairing = null, PairingLanScope? DiscoveryScope = null);
 [Flags]
-internal enum PeerDiscoveryMethod { None = 0, Broadcast = 1, Mdns = 2, Manual = 4, Tailscale = 8 }
+internal enum PeerDiscoveryMethod { None = 0, Broadcast = 1, Mdns = 2, Manual = 4 }
 internal sealed record PeerCandidate(string Name, string Fingerprint, IPAddress Address, PairingEndpoint? ManualBinding = null,
     PairingEndpoint? DiscoveryBinding = null, PeerDiscoveryMethod Methods = PeerDiscoveryMethod.None, bool? AcceptsIncomingPairing = null)
 {
     internal PairingMode Mode => DiscoveryBinding?.Mode ?? PairingMode.Lan;
 }
 internal delegate Task<PeerCandidate?> ManualPeerProbe(IPAddress address, int port, CancellationToken ct);
-internal sealed record TailscaleSearchUpdate(string? Error, PairingEndpoint? Binding = null,
-    IReadOnlyList<PeerCandidate>? Peers = null, int Targets = 0);
+
 
 internal static class PairingDiscovery
 {
@@ -24,7 +23,7 @@ internal static class PairingDiscovery
     internal const int UdpPort = 48554;
     internal const int OverviewPort = 48556;
     internal const int RecoveryUdpPort = 48557;
-    private const string TailscaleAddressRequired = "Enter a Tailscale device IPv4 address. Windows Tailscale connections do not resolve hostnames.";
+
     private const int MaxProbes = 16;
     private const int MaxResults = 32;
     private const int MaxConnectAttempts = 8;
@@ -46,6 +45,8 @@ internal static class PairingDiscovery
 
     internal static PairingTcpListener ListenManual(PairingEndpoint? endpoint, int port)
     {
+        if (endpoint is { Mode: not PairingMode.Lan })
+            throw new PairingEndpointException("Only local network listeners are supported.");
         var listener = new PairingTcpListener(endpoint?.Scope.Address ?? IPAddress.Any, port) { ExclusiveAddressUse = true };
         try
         {
@@ -98,7 +99,7 @@ internal static class PairingDiscovery
 
     internal static async Task AdvertiseAsync(string name, CancellationToken ct, PairingEndpoint? endpoint = null,
         IReadOnlyList<PairingLanScope>? peerScopes = null, string? fingerprint = null, Action? ready = null,
-        Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null, Func<PairingLanScope, IPAddress, bool>? lanLive = null,
+        Func<PairingLanScope, IPAddress, bool>? lanLive = null,
         Action<string, Exception>? reportFault = null)
     {
         ct.ThrowIfCancellationRequested();
@@ -106,11 +107,11 @@ internal static class PairingDiscovery
         try
         {
             var scopes = peerScopes ?? (endpoint is null ? PairingLanScope.Current() : new[] { endpoint.Scope });
-            using var socket = OpenDiscoveryListener(UdpPort, tailQuery is not null, stageChanged: value => stage = value);
+            using var socket = OpenDiscoveryListener(UdpPort, stageChanged: value => stage = value);
             stage = "signal discovery readiness";
             ready?.Invoke();
             stage = null; // The receive loop reports its own stage.
-            await AdvertiseAsync(name, scopes, socket, ct, fingerprint, tailQuery, lanLive, reportFault).ConfigureAwait(false);
+            await AdvertiseAsync(name, scopes, socket, ct, fingerprint, lanLive, reportFault).ConfigureAwait(false);
         }
         catch (Exception error) when (stage is not null && reportFault is not null &&
             !ct.IsCancellationRequested && error is not OperationCanceledException)
@@ -120,7 +121,7 @@ internal static class PairingDiscovery
         }
     }
 
-    internal static Socket OpenDiscoveryListener(int port, bool tailReplies = false, Action<string>? stageChanged = null)
+    internal static Socket OpenDiscoveryListener(int port, Action<string>? stageChanged = null)
     {
         stageChanged?.Invoke("create discovery socket");
         var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
@@ -128,7 +129,6 @@ internal static class PairingDiscovery
         {
             stageChanged?.Invoke("configure discovery socket");
             if (OperatingSystem.IsWindows()) socket.ExclusiveAddressUse = true;
-            if (tailReplies) socket.SendTimeout = 200;
             socket.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.PacketInformation, true);
             stageChanged?.Invoke("bind discovery socket");
             socket.Bind(new IPEndPoint(IPAddress.Any, port));
@@ -138,7 +138,7 @@ internal static class PairingDiscovery
     }
 
     internal static async Task AdvertiseAsync(string name, IReadOnlyList<PairingLanScope> scopes, Socket socket,
-        CancellationToken ct, string? fingerprint = null, Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = null,
+        CancellationToken ct, string? fingerprint = null,
         Func<PairingLanScope, IPAddress, bool>? lanLive = null, Action<string, Exception>? reportFault = null,
         bool recovery = false)
     {
@@ -159,19 +159,6 @@ internal static class PairingDiscovery
                 stage = "inspect packet metadata and query";
                 if (received is not { } query || query.RemoteEndPoint is not IPEndPoint peer || peer.Port == 0 ||
                     localAddresses.Contains(peer.Address)) continue;
-                if (tailQuery is not null && fingerprint is not null &&
-                    PairingLanProtocol.TryReadPeerQuery(packet.AsSpan(0, query.ReceivedBytes), out var tailNonce, tailnet: true))
-                {
-                    stage = "Tailscale scope check";
-                    if (tailQuery(query.PacketInformation.Address, query.PacketInformation.Interface, peer.Address) is { } tail)
-                    {
-                        ct.ThrowIfCancellationRequested();
-                        stage = "Tailscale reply";
-                        try { PairingTailscaleUdp.Reply(socket, tail.Scope, peer, PairingLanProtocol.PeerReply(tailNonce, label, fingerprint, tailnet: true)); }
-                        catch (SocketException) when (!ct.IsCancellationRequested) { /* No unscoped reply. */ }
-                    }
-                    continue;
-                }
                 Guid nonce = default;
                 bool capability = fingerprint is not null &&
                     PairingLanProtocol.TryReadCapabilityQuery(packet.AsSpan(0, query.ReceivedBytes), out nonce);
@@ -252,52 +239,38 @@ internal static class PairingDiscovery
     }
 
     internal static async Task<NearbyDevice?> ProbePeerAsync(PairingLanScope scope, IPAddress target, int port,
-        TimeSpan window, CancellationToken ct) =>
-        await ProbePeerCoreAsync(scope, target, port, window, ct, null).ConfigureAwait(false);
-
-    internal static Task<NearbyDevice?> ProbeTailPeerAsync(PairingLanScope scope, IPAddress target, int port,
-        TimeSpan window, CancellationToken ct, Func<bool> live) => ProbePeerCoreAsync(scope, target, port, window, ct, live);
-
-    private static async Task<NearbyDevice?> ProbePeerCoreAsync(PairingLanScope scope, IPAddress target, int port,
-        TimeSpan window, CancellationToken ct, Func<bool>? tailLive)
+        TimeSpan window, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (port is < 1 or > 65535 || scope.Address.Equals(target) || (tailLive is null && !scope.ContainsHost(target)))
+        if (port is < 1 or > 65535 || scope.Address.Equals(target) || !scope.ContainsHost(target))
             throw new PairingEndpointException("Enter a different device’s IPv4 address on the local subnet and a valid UDP discovery port.");
 
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(window);
         var token = deadline.Token;
-        bool tailnet = tailLive is not null;
-        using var socket = OpenUdp(scope, broadcast: false, receivePackets: true, mode: tailnet ? PairingMode.Tailscale : PairingMode.Lan);
+        using var socket = OpenUdp(scope, broadcast: false, receivePackets: true);
         Guid nonce = Guid.NewGuid();
-        Guid capabilityNonce = tailnet ? default : Guid.NewGuid();
+        Guid capabilityNonce = Guid.NewGuid();
         NearbyDevice? legacy = null;
         var packet = new byte[PairingLanProtocol.PeerPacketSize + 1];
         try
         {
-            if (tailLive is not null && !tailLive()) return null;
-            await socket.SendToAsync(PairingLanProtocol.PeerQuery(nonce, tailnet), SocketFlags.None, new IPEndPoint(target, port), token)
+            await socket.SendToAsync(PairingLanProtocol.PeerQuery(nonce), SocketFlags.None, new IPEndPoint(target, port), token)
                 .ConfigureAwait(false);
-            if (!tailnet)
-                await socket.SendToAsync(PairingLanProtocol.CapabilityQuery(capabilityNonce), SocketFlags.None, new IPEndPoint(target, port), token)
-                    .ConfigureAwait(false);
+            await socket.SendToAsync(PairingLanProtocol.CapabilityQuery(capabilityNonce), SocketFlags.None, new IPEndPoint(target, port), token)
+                .ConfigureAwait(false);
             while (true)
             {
                 var received = await ReceiveAsync(socket, packet, token).ConfigureAwait(false);
                 token.ThrowIfCancellationRequested();
                 if (received is { } reply && reply.RemoteEndPoint is IPEndPoint sender && sender.Address.Equals(target) &&
-                    (!tailnet || sender.Port == port) &&
                     reply.PacketInformation.Interface == scope.InterfaceIndex && scope.Address.Equals(reply.PacketInformation.Address))
                 {
-                    if (!tailnet && PairingLanProtocol.TryReadCapabilityReply(packet.AsSpan(0, reply.ReceivedBytes), capabilityNonce,
+                    if (PairingLanProtocol.TryReadCapabilityReply(packet.AsSpan(0, reply.ReceivedBytes), capabilityNonce,
                         out var name, out var pin, out var accepts))
                         return new NearbyDevice(name, target, pin, accepts);
-                    if (PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name, out pin, tailnet))
-                    {
-                        if (tailLive is not null) return tailLive() ? new NearbyDevice(name, target, pin) : null;
+                    if (PairingLanProtocol.TryReadPeerReply(packet.AsSpan(0, reply.ReceivedBytes), nonce, out name, out pin))
                         legacy ??= new NearbyDevice(name, target, pin);
-                    }
                 }
             }
         }
@@ -389,7 +362,6 @@ internal static class PairingDiscovery
                     throw new PairingEndpointException("The selected adapter or address is no longer available.");
                 return new[] { selected.Scope };
             }
-            if (mode != PairingMode.Lan) throw new PairingEndpointException("Select the local Tailscale adapter first.");
             return current.Select(e => e.Scope).ToArray();
         }, port, ConnectTimeout, ct, mode);
 
@@ -408,20 +380,15 @@ internal static class PairingDiscovery
         deadline.CancelAfter(timeout);
         try
         {
-            var candidates = literal is not null ? [literal] : mode == PairingMode.Lan
-                ? await resolve(host, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false)
-                : throw new PairingEndpointException(TailscaleAddressRequired);
+            var candidates = literal is not null ? [literal] :
+                await resolve(host, deadline.Token).WaitAsync(deadline.Token).ConfigureAwait(false);
             deadline.Token.ThrowIfCancellationRequested();
             var local = scopes();
-            var eligible = candidates.Distinct().Select(address => (Address: address, Scope: mode == PairingMode.Lan
-                    ? FindScope(address, local) : local.Count == 1 && PairingNetwork.IsTailscaleDevice(local[0].Address) &&
-                        PairingNetwork.IsTailscaleDevice(address) && !address.Equals(local[0].Address) ? local[0] : (PairingLanScope?)null))
+            var eligible = candidates.Distinct().Select(address => (Address: address, Scope: FindScope(address, local)))
                 .Where(pair => pair.Scope.HasValue).Take(MaxConnectAttempts).ToArray();
             deadline.Token.ThrowIfCancellationRequested();
             if (eligible.Length == 0)
-                throw new NoScopedPairingRouteException(mode == PairingMode.Tailscale
-                    ? "Enter a different Tailscale device IPv4 address and check the selected adapter."
-                    : "Enter an IPv4 address or hostname on the selected local subnet.");
+                throw new NoScopedPairingRouteException("Enter an IPv4 address or hostname on the selected local subnet.");
 
             Exception? lastFailure = null;
             foreach (var (address, scope) in eligible)
@@ -466,7 +433,7 @@ internal static class PairingDiscovery
         PairingMode mode = PairingMode.Lan)
     {
         ArgumentNullException.ThrowIfNull(hostOrAddress);
-        if (!Enum.IsDefined(mode)) throw new PairingEndpointException("Choose LAN or Tailscale.");
+        if (mode != PairingMode.Lan) throw new PairingEndpointException("Only local network connections are supported.");
         var host = hostOrAddress.Trim();
         const string scheme = "clover://";
         const string oldScheme = "storage://";
@@ -484,19 +451,14 @@ internal static class PairingDiscovery
             if (IPAddress.TryParse(host, out var address) && address.AddressFamily == AddressFamily.InterNetwork &&
                 host == address.ToString())
             {
-                if (mode == PairingMode.Tailscale && !PairingNetwork.IsTailscaleDevice(address))
-                    throw new PairingEndpointException(TailscaleAddressRequired);
                 return (host, address, port);
             }
-            // A Windows system lookup is not scoped to the selected Tailscale adapter.
-            if (mode == PairingMode.Tailscale) throw new PairingEndpointException(TailscaleAddressRequired);
             var labels = (host.EndsWith('.') ? host[..^1] : host).Split('.');
             if (address is null && !host.All(c => char.IsAsciiDigit(c) || c == '.') &&
                 labels.All(label => label.Length is >= 1 and <= 63 && char.IsAsciiLetterOrDigit(label[0]) &&
                     char.IsAsciiLetterOrDigit(label[^1]) && label.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')))
                 return (host, null, port);
         }
-        if (mode == PairingMode.Tailscale) throw new PairingEndpointException(TailscaleAddressRequired);
         throw new ArgumentException("Enter a hostname or dotted IPv4 address, optionally with a port or clover:// prefix.");
     }
 

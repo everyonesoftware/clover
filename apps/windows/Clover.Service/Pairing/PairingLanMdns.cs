@@ -81,6 +81,5 @@ internal static class PairingLanMdns
         methods.HasFlag(PeerDiscoveryMethod.Broadcast) ? $"UDP broadcast ({PairingDiscovery.UdpPort})" : null,
         methods.HasFlag(PeerDiscoveryMethod.Mdns) ? "mDNS + exact-address UDP reply" : null,
         methods.HasFlag(PeerDiscoveryMethod.Manual) ? "Manual exact-address UDP reply" : null,
-        methods.HasFlag(PeerDiscoveryMethod.Tailscale) ? "Tailscale exact-address UDP reply" : null,
     }.OfType<string>());
 }

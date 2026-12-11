@@ -228,7 +228,7 @@ class PairedLanScopedDeviceTest {
         val enrollment = trust.save(identity.fingerprint, PairingPeer("Fixture introducer", pin, emptyNetwork), null)
         val route = SavedConnection(PairingMode.LAN, "10.0.2.2", AutomaticRouteSetup.PORT)
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        val path = AutomaticLanPath(cm, PairingVpn(cm))
+        val path = AutomaticLanPath(cm, LanRouteExclusions(cm))
         val scope = checkNotNull(path.select(InetAddress.getByAddress(byteArrayOf(10, 0, 2, 2))))
         fun claim() = ScopedRouteListener.openPairedLan(scope.local, scope.device, { false }, { true }) { _, _ -> }
         val eligibleListener = claim()?.let { it.close(); it.finished.get(4, TimeUnit.SECONDS); true } ?: false

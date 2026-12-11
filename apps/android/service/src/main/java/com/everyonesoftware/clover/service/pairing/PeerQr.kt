@@ -10,7 +10,7 @@ import java.security.SecureRandom
 import java.time.Instant
 
 internal data class PeerQrEndpoint(val mode: PairingMode, val address: InetAddress, val port: Int) {
-    fun encode() = "${if (mode == PairingMode.LAN) 'L' else 'T'}@${address.hostAddress}@$port"
+    fun encode() = "L@${address.hostAddress}@$port"
 }
 
 internal class PeerQr private constructor(val pin: String, private val expiry: Long, private val proofBytes: ByteArray,
@@ -38,23 +38,25 @@ internal class PeerQr private constructor(val pin: String, private val expiry: L
             val expiry = fields[1].toLongOrNull()?.takeIf { now < it && now >= it - 150 } ?: throw invalid()
             val texts = fields[3].split(',')
             if (texts.size !in 1..8 || texts.toSet().size != texts.size) throw invalid()
-            val endpoints = texts.map { text ->
+            val endpoints = texts.mapNotNull { text ->
                 val parts = text.split('@')
                 if (parts.size != 3) throw invalid()
-                val mode = when (parts[0]) { "L" -> PairingMode.LAN; "T" -> PairingMode.TAILSCALE; else -> throw invalid() }
                 val port = parts[2].toIntOrNull()?.takeIf { it in 1..65535 && it.toString() == parts[2] } ?: throw invalid()
-                val address = PairingTarget.manual(parts[1], parts[2], mode).address
-                    ?.takeIf { it.hostAddress == parts[1] } ?: throw invalid()
-                PeerQrEndpoint(mode, address, port)
+                val address = canonicalIpv4Literal(parts[1]) ?: throw invalid()
+                when (parts[0]) {
+                    "L" -> PeerQrEndpoint(PairingMode.LAN, address, port).also {
+                        if (PairingLan.minimumPrefix(address) > 31) throw invalid()
+                    }
+                    "T" -> null // Retired endpoint tag; never an address to dial.
+                    else -> throw invalid()
+                }
             }
+            if (endpoints.isEmpty()) throw invalid()
             return PeerQr(fields[0], expiry, fields[2].unhex(), endpoints)
         }
 
         fun publish(pin: String, endpoints: List<PeerQrEndpoint>, now: Long): PeerQr {
-            val ordered = endpoints.distinct().sortedWith(compareBy({ it.mode.ordinal }, { it.address.hostAddress }, { it.port }))
-            val lan = ordered.filter { it.mode == PairingMode.LAN }
-            val tailnet = ordered.filter { it.mode == PairingMode.TAILSCALE }
-            val selected = lan.take(if (tailnet.isEmpty()) 8 else 7).let { it + tailnet.take(8 - it.size) }
+            val selected = endpoints.distinct().sortedWith(compareBy({ it.address.hostAddress }, { it.port })).take(8)
             if (selected.isEmpty()) throw invalid()
             return PeerQr(pin, now + OFFER_SECONDS, ByteArray(32).also(random::nextBytes), selected)
         }
@@ -84,13 +86,15 @@ internal class PeerQrClaim(private val offer: PeerQr, private val beforeDeadline
     }
 }
 
-internal fun exchangePeerLanHint(input: InputStream, output: OutputStream, local: InetAddress?): InetAddress? {
+internal fun exchangePeerQrCompatibilityHint(input: InputStream, output: OutputStream) {
     output.write(0x4C)
-    output.write(local?.takeIf { PairingLan.minimumPrefix(it) <= 31 }?.address ?: ByteArray(4))
+    output.write(ByteArray(4))
     output.flush()
     val wire = DataInputStream(input)
     if (wire.readUnsignedByte() != 0x4C) throw PeerQr.invalid()
-    val bytes = ByteArray(4).also(wire::readFully)
-    if (bytes.all { it == 0.toByte() }) return null
-    return InetAddress.getByAddress(bytes).takeIf { PairingLan.minimumPrefix(it) <= 31 } ?: throw PeerQr.invalid()
+    val payload = ByteArray(4).also(wire::readFully)
+    if (payload.any { it != 0.toByte() } && PairingLan.minimumPrefix(InetAddress.getByAddress(payload)) > 31) {
+        throw PeerQr.invalid()
+    }
+    // The authenticated LAN control socket supplies the scope, not the validated hint.
 }

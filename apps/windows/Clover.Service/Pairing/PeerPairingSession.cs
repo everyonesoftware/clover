@@ -30,7 +30,6 @@ internal static partial class PeerPairingSession
         Func<string, IReadOnlyList<PairingLanScope>, string, Action, CancellationToken, Task>? advertise = null,
         Func<IReadOnlyList<PairingLanScope>, CancellationToken, Task<IReadOnlyList<NearbyDevice>>>? scan = null,
         ScopedPeerRouteExchange? setupRoutes = null, Action<ManualPeerProbe>? manualReady = null,
-        PairingTailscaleSearch? tailSearch = null, Action<TailscaleSearchUpdate>? tailUpdate = null,
         AddDeviceDiagnostics? diagnostics = null)
     {
         var listeners = new List<(PairingEndpoint Endpoint, PairingDiscovery.PairingTcpListener Listener)>();
@@ -73,33 +72,19 @@ internal static partial class PeerPairingSession
                 }
                 catch (Exception error) when (error is SocketException or PairingEndpointException) { }
             }
-            if (listeners.Count == 0 && tailSearch is null)
+            if (listeners.Count == 0)
                 throw new IOException("No LAN pairing address could be opened. Check the local network and whether the pairing port is in use.");
             var scopes = listeners.Select(bound => bound.Endpoint.Scope).ToArray();
             var addresses = scopes.Select(scope => scope.Address).ToArray();
             if (listeners.Count != 0) manualReady?.Invoke(StartProbe);
             update(addresses, []);
-            Func<IPAddress, int, IPAddress, PairingEndpoint?>? tailQuery = tailSearch is null ? null : tailSearch.QueryBinding;
             workers.Add(GuardAsync("LAN UDP responder", () => advertise is null
-                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: UdpReady, tailQuery: tailQuery,
+                ? PairingDiscovery.AdvertiseAsync(name, token, peerScopes: scopes, fingerprint: localPin, ready: UdpReady,
                     lanLive: (scope, peer) => listeners.Any(bound => bound.Endpoint.Scope == scope &&
                         bound.Listener.IsListening && PairingLanMdns.Allows(bound.Endpoint, peer, current)),
                     reportFault: diagnostics is null ? null : diagnostics.Stop)
                 : advertise(name, scopes, localPin, UdpReady, token)));
             if (listeners.Count != 0) workers.Add(GuardAsync("LAN UDP broadcast scan", ScanAsync));
-            if (tailSearch is not null)
-                workers.Add(GuardAsync("Tailscale search", () => tailSearch.RunAsync(udpReady.Task,
-                    (endpoint, listener, ct) => GuardAsync("Tailscale TCP listener", async () =>
-                    {
-                        try { await ReceiveAsync(endpoint, listener, ct).ConfigureAwait(false); }
-                        catch (Exception error) when (ct.IsCancellationRequested && error is not PairingUncertainException) { }
-                    }),
-                    snapshot =>
-                    {
-                        var peers = snapshot.Peers?.Where(peer => peer.Fingerprint != localPin && !known.Contains(peer.Fingerprint)).ToArray();
-                        diagnostics?.ObserveTail(snapshot.Binding is not null, snapshot.Targets, peers?.Length ?? 0);
-                        tailUpdate?.Invoke(snapshot with { Peers = peers });
-                    }, token, port, reportFault: diagnostics is null ? null : diagnostics.Stop)));
             if (OperatingSystem.IsWindows() && port == PairingDiscovery.TcpPort && scan is null && advertise is null)
             {
                 workers.Add(GuardAsync("LAN mDNS scan", ScanMdnsAsync));
@@ -244,9 +229,7 @@ internal static partial class PeerPairingSession
             {
                 while (true)
                 {
-                    using var socket = await PairingDiscovery.AcceptSelectedAsync(listener, endpoint, CurrentIngress, listenerToken).ConfigureAwait(false);
-                    if (endpoint.Mode == PairingMode.Tailscale && (socket.Client.RemoteEndPoint is not IPEndPoint remote ||
-                        tailSearch?.Allows(endpoint, remote.Address) != true)) continue;
+                    using var socket = await PairingDiscovery.AcceptSelectedAsync(listener, endpoint, () => current(endpoint), listenerToken).ConfigureAwait(false);
                     using var exchange = CancellationTokenSource.CreateLinkedTokenSource(listenerToken);
                     exchange.CancelAfter(TimeSpan.FromSeconds(5));
                     var callbacks = PrepareExchange(endpoint, socket, exchange.Token);
@@ -261,20 +244,15 @@ internal static partial class PeerPairingSession
                             shown = true;
                             exchange.CancelAfter(Timeout.InfiniteTimeSpan);
                             var approved = await confirm(challenge, approval).ConfigureAwait(false);
-                            if (approved && endpoint.Mode == PairingMode.Tailscale) CheckScope(endpoint, socket);
                             return approved;
                         }, callbacks.Save, exchange.Token, fingerprint =>
                         {
                             lock (gate)
                             {
                                 // Arbitrate by authenticated identity, not the transport each user selected.
-                                // A same-transport Tailscale request must still match the exact selected path.
                                 if (admissionClosed || listenerToken.IsCancellationRequested || inboundOwner is not null ||
                                     known.Contains(fingerprint) || (outgoing?.Candidate is { } candidate &&
-                                    (candidate.Fingerprint != fingerprint || string.CompareOrdinal(localPin, fingerprint) < 0 ||
-                                     (endpoint.Mode == PairingMode.Tailscale && candidate.Mode == PairingMode.Tailscale &&
-                                      (candidate.DiscoveryBinding is not { } selected || !PairingNetwork.SameEndpoint(selected, endpoint) ||
-                                       socket.Client.RemoteEndPoint is not IPEndPoint source || !source.Address.Equals(candidate.Address))))))
+                                    (candidate.Fingerprint != fingerprint || string.CompareOrdinal(localPin, fingerprint) < 0)))
                                     return false;
                                 inboundOwner = admission = new(TaskCreationOptions.RunContinuationsAsynchronously);
                                 outgoing?.CompetitorAdmitted.TrySetResult();
@@ -302,13 +280,7 @@ internal static partial class PeerPairingSession
                     }
                 }
 
-                IReadOnlyList<PairingEndpoint> CurrentIngress()
-                {
-                    try { return current(endpoint); }
-                    catch (Exception error) when (endpoint.Mode == PairingMode.Tailscale &&
-                        error is PairingEndpointException or System.Net.NetworkInformation.NetworkInformationException)
-                    { return []; } // The Tailscale watcher retires the listener without stopping LAN.
-                }
+
             }
 
             async Task RequestAsync()
@@ -381,7 +353,7 @@ internal static partial class PeerPairingSession
             bool CanSelect(PeerCandidate candidate)
             {
                 if (candidate.AcceptsIncomingPairing == false) return false;
-                if (candidate.Mode != PairingMode.Lan) return true;
+                if (candidate.Mode != PairingMode.Lan) return false;
                 lock (discoveryGate)
                 {
                     var proof = ProofKey(candidate);
@@ -392,23 +364,20 @@ internal static partial class PeerPairingSession
 
             async Task RequestSelectedAsync(PeerCandidate candidate)
             {
-                var tailBinding = candidate.Mode == PairingMode.Tailscale ? candidate.DiscoveryBinding : null;
                 // Use the existing scoped connector, but only from adapters actually listening in this session.
                 using var socket = await PairingDiscovery.ConnectAsync(candidate.Address.ToString(), () =>
-                    tailBinding is not null ? [RequireTailBinding(candidate.Address, tailBinding).Scope] :
                     candidate.ManualBinding is { } manual ? [RequireManualBinding(candidate.Address, manual).Scope] :
                     candidate.DiscoveryBinding is { } mdns ? [RequireMdnsBinding(candidate.Address, mdns).Scope] : listeners
                         .Where(bound => current(bound.Endpoint).Any(e => PairingNetwork.SameEndpoint(bound.Endpoint, e)))
                         .Select(bound => bound.Endpoint.Scope).ToArray(), port, TimeSpan.FromSeconds(4),
                     token, candidate.Mode).ConfigureAwait(false);
-                var endpoint = tailBinding ?? listeners.Single(bound => bound.Endpoint.Scope.Address.Equals(((IPEndPoint)socket.Client.LocalEndPoint!).Address)).Endpoint;
+                var endpoint = listeners.Single(bound => bound.Endpoint.Scope.Address.Equals(((IPEndPoint)socket.Client.LocalEndPoint!).Address)).Endpoint;
                 if (candidate.ManualBinding is { } binding)
                 {
                     RequireManualBinding(candidate.Address, binding);
                     CheckScope(binding, socket);
                 }
-                if (tailBinding is not null) CheckScope(RequireTailBinding(candidate.Address, tailBinding), socket);
-                else if (candidate.DiscoveryBinding is { } discovered)
+                if (candidate.DiscoveryBinding is { } discovered)
                     CheckScope(RequireMdnsBinding(candidate.Address, discovered), socket);
                 using var exchange = CancellationTokenSource.CreateLinkedTokenSource(token);
                 exchange.CancelAfter(TimeSpan.FromSeconds(5));
@@ -418,17 +387,10 @@ internal static partial class PeerPairingSession
                     CheckScope(endpoint, socket);
                     exchange.CancelAfter(Timeout.InfiniteTimeSpan);
                     var approved = await confirm(challenge, approval).ConfigureAwait(false);
-                    if (approved && endpoint.Mode == PairingMode.Tailscale) CheckScope(endpoint, socket);
                     return approved;
                 }, callbacks.Save, exchange.Token, callbacks.Routes, Acknowledge).ConfigureAwait(false);
             }
 
-            PairingEndpoint RequireTailBinding(IPAddress address, PairingEndpoint binding)
-            {
-                if (tailSearch?.Allows(binding, address) != true)
-                    throw new PairingEndpointException("The Tailscale path for this device is no longer available.");
-                return binding;
-            }
 
             PairingEndpoint RequireMdnsBinding(IPAddress address, PairingEndpoint binding)
             {
@@ -441,9 +403,8 @@ internal static partial class PeerPairingSession
             void CheckScope(PairingEndpoint endpoint, TcpClient socket)
             {
                 if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
-                    !PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, current(endpoint)) ||
-                    (endpoint.Mode == PairingMode.Tailscale && tailSearch?.Allows(endpoint, remote.Address) != true))
-                    throw new IOException(endpoint.Mode == PairingMode.Tailscale ? "The Tailscale pairing interface changed." : "The LAN pairing interface changed.");
+                    !PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, current(endpoint)))
+                    throw new IOException("The LAN pairing interface changed.");
             }
 
             (Action<PairingPeer> Save, PeerRouteExchange? Routes) PrepareExchange(PairingEndpoint endpoint, TcpClient socket, CancellationToken ct)

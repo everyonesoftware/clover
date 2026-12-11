@@ -13,7 +13,7 @@
     <string name="pairing_show_qr_ready">This code is valid for up to two minutes.</string>
     <string name="pairing_show_qr_failed">This QR code is no longer available. Check your network and open a new code.</string>
     <string name="pairing_peer_scan_instructions">Scan the QR code shown in Clover’s Add Device screen on the other device.</string>
-    <string name="pairing_peer_scan_failed">Couldn’t pair with this QR code. Check Wi-Fi or Tailscale and ask the other device to show a new code.</string>
+    <string name="pairing_peer_scan_failed">Couldn’t pair with this QR code. Check that both devices are on the same local network and ask the other device to show a new code.</string>
     <string name="pairing_app_name">Clover</string>
     <string name="pairing_devices">Devices</string>
     <string name="pairing_add_device">Add device</string>
@@ -96,7 +96,7 @@
     <string name="pairing_lan_readings_unavailable">No discovery readings are available.</string>
     <string name="pairing_lan_prepare_error">Couldn’t initialize the local pairing session.</string>
     <string name="pairing_lan_open_error">Couldn’t open scoped LAN sockets on one or more interfaces.</string>
-    <string name="pairing_lan_vpn_hint">Your VPN may be blocking Local Network discovery. Check its local network settings or briefly disconnect it if allowed, then reopen Add Device. To keep your VPN connected, try scanning a QR code from the other device.</string>
+    <string name="pairing_lan_vpn_hint">Your VPN may be blocking Local Network discovery. Check its local network settings or briefly disconnect it if allowed, then reopen Add Device. QR pairing also needs a reachable local network address.</string>
     <string name="pairing_lan_scan_error">Couldn’t send or receive broadcast discovery on one or more interfaces.</string>
     <string name="pairing_lan_reply_error">Couldn’t receive discovery requests or send replies on one or more interfaces.</string>
     <string name="pairing_lan_listener_error">A pairing listener stopped accepting connections.</string>
@@ -107,11 +107,11 @@
     <string name="pairing_requires_android_10">Pairing requires Android 10 or later.</string>
 
     <string name="pairing_lan">Local network (LAN)</string>
-    <string name="pairing_tailscale">Tailscale</string>
+
 
     <string name="pairing_address">PC hostname or IP address</string>
     <string name="pairing_address_error">Enter the Windows PC hostname or IP address.</string>
-    <string name="pairing_tailscale_address_error">Enter the Windows PC’s Tailscale IPv4 address.</string>
+
     <string name="pairing_port">TCP port (default 48553)</string>
     <string name="pairing_port_error">Use port 1–65535. If the address also includes a port, the two ports must match.</string>
 
@@ -140,14 +140,14 @@
     <string name="connection_test_short">Test</string>
     <string name="connection_testing">Checking connection…</string>
     <string name="connection_lan_instructions">On the PC, open the trusted connections listener for Local network. Enter its address and port. Saving a verified address replaces any saved LAN connection.</string>
-    <string name="connection_tailscale_instructions">On the PC, open the trusted connections listener for Tailscale. Enter its Tailscale IPv4 address and port. Saving a verified address replaces any saved Tailscale connection.</string>
+
     <string name="connection_route">%1$s · %2$s:%3$d</string>
     <string name="connection_endpoint">%1$s:%2$d</string>
     <string name="connection_options">%1$s connection options</string>
     <string name="connection_saved">Verified and saved %1$s.</string>
     <string name="connection_verified">Verified via %1$s.</string>
     <string name="connection_remove_lan">Remove LAN connection</string>
-    <string name="connection_remove_tailscale">Remove Tailscale connection</string>
+
     <string name="connection_removing">Removing saved connection…</string>
     <string name="connection_remove_action">Remove connection</string>
     <string name="connection_remove_description">%1$s will stay paired with this phone.</string>
@@ -164,30 +164,30 @@
 
 
     <string name="connection_listen">Open LAN listener</string>
-    <string name="connection_listen_tailscale">Open Tailscale listener</string>
+
     <string name="connection_tools">Connection tools</string>
     <string name="connection_tools_collapsed">Collapsed</string>
     <string name="connection_tools_expanded">Expanded</string>
     <string name="connection_listen_instructions">Enter the paired PC’s LAN IPv4 address. Keep this screen open and use the displayed phone endpoint for Refresh routes, or for Add connection when listening for checks only.</string>
-    <string name="connection_listen_tailscale_instructions">Connect to Tailscale and enter the paired PC’s Tailscale IPv4 address. Keep this screen open and use the displayed phone endpoint in Windows Clover Service.</string>
+
     <string name="connection_listen_address">Enter the paired PC’s LAN IPv4 address.</string>
-    <string name="connection_listen_tailscale_address">Enter the paired PC’s Tailscale IPv4 address.</string>
+
     <string name="connection_listen_lan_hint">PC LAN IPv4 address</string>
-    <string name="connection_listen_tailscale_hint">PC Tailscale IPv4 address</string>
+
     <string name="connection_listen_refresh">Listen for route refresh</string>
     <string name="connection_listen_checks">Listen for checks only</string>
     <string name="connection_listen_opening">Opening trusted listener…</string>
     <string name="connection_listen_ready">%1$s listener open at %2$s:%3$d for up to 60 seconds.</string>
     <string name="connection_listen_closed">Trusted listener closed.</string>
     <string name="connection_listen_unavailable">No verified LAN listener is available. Check the PC’s LAN address and connect both devices to the same network.</string>
-    <string name="connection_listen_tailscale_unavailable">No scoped Tailscale listener is available. Check the PC’s IPv4 address and the phone’s active Tailscale VPN.</string>
+
     <string name="connection_refresh">Refresh routes</string>
     <string name="connection_refresh_start">Start refresh</string>
     <string name="connection_refreshing">Refreshing routes…</string>
     <string name="connection_refresh_instructions">Open a trusted refresh listener for this phone in Windows Clover Service. Enter the displayed LAN endpoint. The default control port is 48553.</string>
-    <string name="connection_refresh_tailscale_instructions">Open a trusted refresh listener for this phone in Windows Clover Service. Enter the displayed Tailscale IPv4 endpoint. The default control port is 48553.</string>
+
     <string name="connection_refresh_port">Use the refresh listener port. Port 48555 is for checks only.</string>
-    <string name="connection_refresh_result">Refresh complete. LAN: %1$s. Tailscale: %2$s.</string>
+    <string name="connection_refresh_result">Refresh complete. LAN: %1$s.</string>
     <string name="connection_refresh_not_offered">not offered</string>
     <string name="connection_refresh_unavailable">unavailable</string>
     <string name="connection_refresh_rejected">authentication rejected</string>

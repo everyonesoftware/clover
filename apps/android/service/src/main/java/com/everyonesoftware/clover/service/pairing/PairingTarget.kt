@@ -3,13 +3,13 @@ package com.everyonesoftware.clover.service.pairing
 import java.io.IOException
 import java.net.Inet4Address
 import java.net.InetAddress
-import java.net.NetworkInterface
+
 import java.nio.ByteBuffer
-import java.util.Collections
+
 import java.util.UUID
 
 internal const val PAIRING_PORT = 48553
-internal enum class PairingMode { LAN, TAILSCALE }
+internal enum class PairingMode { LAN }
 private const val OFFER_PREFIX = "storage-pair-v1:"
 private const val OFFER_WINDOW_SECONDS = 180L
 private val canonicalIpv4 = Regex("(?:0|[1-9][0-9]{0,2})(?:\\.(?:0|[1-9][0-9]{0,2})){3}")
@@ -35,12 +35,8 @@ internal class PairingTarget private constructor(val host: String, val address: 
     val port: Int = PAIRING_PORT, val mode: PairingMode = PairingMode.LAN) {
     companion object {
         fun manual(input: String, separatePort: String, mode: PairingMode): PairingTarget =
-            parseEndpoint(input, separatePort, mode).also {
-                if (mode == PairingMode.TAILSCALE && it.address == null) throw invalid()
-            }
+            parseEndpoint(input, separatePort, mode)
 
-        // Older records can contain Tailscale names. Keep the record readable/removable;
-        // the Tailscale transport cannot attempt a route without an eligible literal address.
         fun saved(host: String, port: Int, mode: PairingMode): PairingTarget = parseEndpoint(host, port.toString(), mode)
 
         private fun parseEndpoint(input: String, separatePort: String, mode: PairingMode): PairingTarget {
@@ -60,11 +56,7 @@ internal class PairingTarget private constructor(val host: String, val address: 
             if (inline != null && separate != null && inline != separate) throw PairingPortError()
             val ip = canonicalIpv4Literal(host)
             if (ip != null) {
-                val allowed = when (mode) {
-                    PairingMode.LAN -> PairingLan.minimumPrefix(ip) <= 31
-                    PairingMode.TAILSCALE -> PairingTailnet.isDeviceAddress(ip)
-                }
-                if (!allowed) throw invalid()
+                if (PairingLan.minimumPrefix(ip) > 31) throw invalid()
             } else {
                 val labels = host.removeSuffix(".").split('.')
                 if (host.length > 253 || labels.any { !label.matches(it) } || labels.all { numericComponent.matches(it) }) {
@@ -105,23 +97,6 @@ internal class PairingTarget private constructor(val host: String, val address: 
 
 internal class PairingPortError : IOException("Use a TCP port from 1 through 65535; ports must match if supplied twice.")
 
-internal object PairingTailnet {
-    fun sourceFor(peer: InetAddress, sources: List<InetAddress>, hasRoute: Boolean): InetAddress? {
-        if (!hasRoute || !isDeviceAddress(peer) || peer in sources) return null
-        return sources.firstOrNull(::isDeviceAddress)
-    }
-
-    fun isDeviceAddress(ip: InetAddress): Boolean {
-        if (ip !is Inet4Address) return false
-        return when (ByteBuffer.wrap(ip.address).int.toUInt()) {
-            in 0x64640000U..0x646400ffU, in 0x64646400U..0x646464ffU,
-            in 0x64735c00U..0x64735dffU, 0x64656667U -> false
-            in 0x64400000U..0x647fffffU -> true
-            else -> false
-        }
-    }
-}
-
 internal object PairingLan {
     private fun number(ip: InetAddress) = ByteBuffer.wrap(ip.address).int.toUInt()
 
@@ -146,13 +121,5 @@ internal object PairingLan {
         return usable(number(local)) && usable(number(peer))
     }
 
-    fun permittedLocalAddress(peer: InetAddress): InetAddress? {
-        val interfaces = NetworkInterface.getNetworkInterfaces() ?: return null
-        val addresses = Collections.list(interfaces).asSequence()
-            .filter { it.isUp && !it.isLoopback && !it.isPointToPoint && !it.isVirtual }
-            .flatMap { it.interfaceAddresses.asSequence() }.toList()
-        if (addresses.any { it.address == peer }) return null
-        return addresses.filter { contains(it.address, it.networkPrefixLength.toInt(), peer) }
-            .maxByOrNull { it.networkPrefixLength }?.address
-    }
+
 }

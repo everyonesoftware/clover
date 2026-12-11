@@ -1,5 +1,11 @@
 # Android validation evidence
 
+## LAN-only device networking
+
+- The mixed-invitation test first failed because Android returned the retired endpoint alongside LAN. The isolated Gradle build then passed 233 JVM tests, lint, and debug product/test APK assembly. Compatibility tests cover ignored retired QR, Ready, overview, and saved-route records without losing LAN routes, as well as zero compatibility hints and both pairing approvals.
+- The same clean APKs passed the device wrapper on owned API 29 and 36 emulators: 64 and 65 exact method passes respectively. On each image, the separate directed LAN fixture observed v2/v4 UDP requests and exactly one TCP attempt after a capable reply. On API 29 the scoped TCP listener remained unavailable as expected. These are emulator results, not physical Android–Windows pairing or camera acceptance.
+- The clean product retained its package ID, matching debug update signer, and scoped network shim for both ABIs. The higher-version fixture matched the embedded bytes in the test APK only. The product and test APK DEX/resources contained no retired transport identifiers. Neither production signing nor a personal installation was used.
+
 ## Service-only Android build
 
 - The module/manifest test failed before removal, and the Settings updater test failed before the retained Service hosted it. Both passed after the change. The explicit Android CI Node entrypoints passed 19 tests; their two opt-in Gradle signing cases were skipped in the Node invocation. A separate real Gradle release dry run without credentials rejected signing as expected.
@@ -9,11 +15,11 @@
 
 The entries below describe the Android targets and test artifacts that existed at the time of those runs. Removed Browser and repository workflows are not current build instructions.
 
-## Role-free LAN/Tailscale QR
+## Role-free QR (historical build)
 
-- Behavioral RED: the mixed LAN/Tailscale invitation acceptance test rejected a valid invitation before the parser implementation. GREEN: 93 Service and 46 Browser JVM tests passed, including live loopback TLS proof, wrong pin, replay, ALPN isolation, LAN hint/Done ordering and real TCP refusal fallback. Service and Browser lint and native-containing debug APK assembly passed; both app IDs and the matching debug signer were verified.
-- The production C# and Kotlin JVM fixtures completed QR enrollment in both directions on Windows. They matched both approval codes, saved both identities, and completed LAN/Tailscale Hint/Ready/Done. This used public test keys and loopback, not AndroidKeyStore, camera or live Tailnet ingress.
-- The full `validate-device.sh` wrapper passed on owned API 29 `CloverPeerQrOwned` (`emulator-5584`): 73 successful method invocations across 16 groups, including 27 pairing methods and shared repository conformance. The QR window test decoded the rendered synthetic offer and checked the screenshot flag. A separate production scanner launch reached CameraX, but the emulator rejected camera open as disabled by policy. Physical camera scanning and pairing through a live Tailscale VPN remain unverified. No live offer screenshots were captured.
+- The historical build passed 93 Service and 46 Browser JVM tests, including loopback TLS proof, wrong pin, replay, ALPN isolation, and Hint/Ready/Done ordering. Service and Browser lint and native-containing debug APK assembly passed; both app IDs and the matching debug signer were verified.
+- The production C# and Kotlin JVM fixtures completed QR enrollment in both directions on Windows. They matched both approval codes, saved both identities, and completed Hint/Ready/Done. This used public test keys and loopback, not AndroidKeyStore, camera or physical ingress.
+- The full `validate-device.sh` wrapper passed on owned API 29 `CloverPeerQrOwned` (`emulator-5584`): 73 successful method invocations across 16 groups, including 27 pairing methods and shared repository conformance. The QR window test decoded the rendered synthetic offer and checked the screenshot flag. A separate production scanner launch reached CameraX, but the emulator rejected camera open as disabled by policy. Physical camera scanning was not verified. No live offer screenshots were captured.
 
 ## Folder + engine product icons — November 19, 2026
 

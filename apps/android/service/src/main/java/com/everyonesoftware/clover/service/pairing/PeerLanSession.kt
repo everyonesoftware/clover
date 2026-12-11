@@ -39,7 +39,7 @@ internal data class PeerCandidate(val name: String, val fingerprint: String, val
     fun sameEndpoint(other: PeerCandidate): Boolean = fingerprint == other.fingerprint && address == other.address &&
         sourceInterface == other.sourceInterface
 }
-internal data class PeerLanRouteControl(val receiver: Boolean, val local: InetAddress, val remote: InetAddress,
+internal data class PeerLanRouteControl(val receiver: Boolean, val binding: AutomaticLanPath.Binding, val remote: InetAddress,
     val checkScope: () -> Unit)
 
 internal class NearbyLanRequest(val peer: PeerCandidate, val rejected: () -> Unit)
@@ -121,7 +121,7 @@ internal object PeerLanSession {
         confirm: (PairingChallenge) -> Boolean, save: (PairingPeer) -> PairingEnrollment, cancellation: PairingCancellation,
         routes: (PeerLanRouteControl, PairingEnrollment) -> PeerRouteExchange) {
         val connectivity = context.getSystemService(ConnectivityManager::class.java)
-        val path = AutomaticLanPath(connectivity, PairingVpn(connectivity))
+        val path = AutomaticLanPath(connectivity, LanRouteExclusions(connectivity))
         val name = PeerLanPackets.displayName(listOf(Build.MANUFACTURER, Build.MODEL).filter { it.isNotBlank() }.distinct().joinToString(" "))
         val pin = sha256(identity.certificate.encoded).hex()
         val opened = mutableListOf<Binding>()
@@ -165,12 +165,12 @@ internal object PeerLanSession {
                 PairingLan.contains(endpoint.address, endpoint.prefix, peer) && path.select(peer)?.let {
                     it.network == endpoint.network && it.device == endpoint.device && it.local == endpoint.address && it.prefix == endpoint.prefix
                 } == true
-            fun exchange(connection: Socket, endpoint: Endpoint, receiver: Boolean, expected: String?,
+            fun exchange(connection: Socket, binding: Binding, receiver: Boolean, expected: String?,
                 session: PairingCancellation, admit: (String) -> Boolean, prompted: () -> Unit = {},
                 checkScope: () -> Unit) {
                 val remote = connection.inetAddress
                 lateinit var enrollment: PairingEnrollment
-                val control = PeerLanRouteControl(receiver, endpoint.address, remote, checkScope)
+                val control = PeerLanRouteControl(receiver, binding.routeBinding, remote, checkScope)
                 PeerExchange.run(connection, identity, name, receiver, expected, session, admit,
                     confirm = { challenge -> control.checkScope(); prompted(); confirm(challenge) },
                     save = { peer -> control.checkScope(); enrollment = save(peer) },
@@ -198,7 +198,7 @@ internal object PeerLanSession {
                         socket.connect(InetSocketAddress(choice.address, PORT), 4000)
                         checkScope()
                         outbound.withChild { session ->
-                            exchange(socket, endpoint, receiver = false, expected = choice.fingerprint,
+                            exchange(socket, binding, receiver = false, expected = choice.fingerprint,
                                 session = session, admit = { true }, prompted = prompted, checkScope = checkScope)
                         }
                     }
@@ -315,7 +315,7 @@ internal object PeerLanSession {
                                 socket.use { connection ->
                                     try {
                                         parent.withChild { session ->
-                                            exchange(connection, endpoint, receiver = true, expected = null,
+                                            exchange(connection, binding, receiver = true, expected = null,
                                                 session = session, admit = { remote ->
                                                     synchronized(gate) {
                                                         val pending = requested
@@ -514,6 +514,7 @@ internal object PeerLanSession {
                 if (it <= 0) throw IOException("LAN pairing interface is no longer available.")
             }
         }
+        val routeBinding = AutomaticLanPath.Binding(endpoint.network, endpoint.device, index, endpoint.address, endpoint.prefix)
         @Volatile private var tcp: FileDescriptor? = null
         val discovery = opening(UDP_RECEIVER_SOCKET) { DatagramSocket(null) }
         val scanner = try { opening(SCANNER_SOCKET) { DatagramSocket(null) } }

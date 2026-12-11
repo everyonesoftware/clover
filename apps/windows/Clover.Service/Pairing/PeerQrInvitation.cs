@@ -11,8 +11,7 @@ namespace Clover.Service.Pairing;
 
 internal readonly record struct PeerQrEndpoint(PairingMode Mode, IPAddress Address, int Port)
 {
-    internal bool Eligible => Port is >= 1 and <= 65535 && (Mode == PairingMode.Lan
-        ? PeerQrInvitation.EligibleLan(Address) : PairingNetwork.IsTailscaleDevice(Address));
+    internal bool Eligible => Port is >= 1 and <= 65535 && Mode == PairingMode.Lan && PeerQrInvitation.EligibleLan(Address);
 }
 
 // A disposable, in-memory credential; never expose an invitation through ToString().
@@ -42,22 +41,27 @@ internal sealed class PeerQrInvitation : IDisposable
         if (fields is not [Prefix, var pin, var expires, var proof, var addresses] || !Hex(pin) || !Hex(proof) ||
             !Decimal(expires, out long expiry) || expiry <= time || expiry - time > 150) throw Invalid();
         var endpoints = new List<PeerQrEndpoint>();
-        foreach (string entry in addresses.Split(','))
+        var records = addresses.Split(',');
+        if (records.Length > 8) throw Invalid();
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        foreach (string entry in records)
         {
             if (entry.Split('@') is not ["L" or "T", var ip, var digits] ||
                 !IPAddress.TryParse(ip, out var address) || address.ToString() != ip ||
-                !Decimal(digits, out long port) || port is < 1 or > 65535 || endpoints.Count == 8) throw Invalid();
-            var endpoint = new PeerQrEndpoint(entry[0] == 'L' ? PairingMode.Lan : PairingMode.Tailscale, address, (int)port);
-            if (!endpoint.Eligible || endpoints.Contains(endpoint)) throw Invalid();
+                !Decimal(digits, out long port) || port is < 1 or > 65535 || address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork || !seen.Add(entry)) throw Invalid();
+            if (entry[0] != 'L') continue; // Reserved legacy record; never a connection candidate.
+            var endpoint = new PeerQrEndpoint(PairingMode.Lan, address, (int)port);
+            if (!endpoint.Eligible) throw Invalid();
             endpoints.Add(endpoint);
         }
+        if (endpoints.Count == 0) throw Invalid();
         return new(pin, expiry, Convert.FromHexString(proof), endpoints);
     }
 
     internal BitMatrix Render()
     {
-        string endpoints = string.Join(',', Endpoints.Select(e => string.Create(CultureInfo.InvariantCulture,
-            $"{(e.Mode == PairingMode.Lan ? 'L' : 'T')}@{e.Address}@{e.Port}")));
+        string endpoints = string.Join(',', Endpoints.Where(e => e.Eligible).Select(e => string.Create(CultureInfo.InvariantCulture,
+            $"L@{e.Address}@{e.Port}")));
         string payload = string.Create(CultureInfo.InvariantCulture, $"{Prefix}:{Fingerprint}:{Expiry}:{Convert.ToHexString(secret)}:{endpoints}");
         return new QRCodeWriter().encode(payload, BarcodeFormat.QR_CODE, 0, 0,
             new Dictionary<EncodeHintType, object> { [EncodeHintType.MARGIN] = 4, [EncodeHintType.ERROR_CORRECTION] = ErrorCorrectionLevel.M });

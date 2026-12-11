@@ -94,7 +94,7 @@ internal sealed partial class WindowsDeviceOverview
                 if (Volatile.Read(ref activeInterfaces).Contains(index)) ScheduleRebind();
             });
         }
-        Volatile.Write(ref activeInterfaces, Current(PairingMode.Lan).Concat(Current(PairingMode.Tailscale))
+        Volatile.Write(ref activeInterfaces, Current(PairingMode.Lan)
             .Select(e => e.Scope.InterfaceIndex).Distinct().ToArray());
         BindRecoveryResponder();
         backgroundRecovery ??= new(_ => MaintainBackgroundRecovery());

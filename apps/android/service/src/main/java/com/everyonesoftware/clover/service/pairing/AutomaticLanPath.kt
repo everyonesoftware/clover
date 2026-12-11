@@ -30,9 +30,11 @@ internal fun <Scope : Any, T> withAutomaticLanPath(socket: Socket, selected: Sco
 }
 
 /** The same exact on-link proof is required for automatic egress and LAN listener ingress. */
-internal class AutomaticLanPath(private val connectivity: ConnectivityManager, private val vpn: PairingVpn) {
+internal class AutomaticLanPath(private val connectivity: ConnectivityManager, private val vpn: LanRouteExclusions) {
     data class Scope(val network: Network, val device: String, val index: Int, val local: InetAddress, val prefix: Int,
-        val routes: Set<RouteInfo>)
+        val routes: Set<RouteInfo>) {
+        fun binding() = Binding(network, device, index, local, prefix)
+    }
 
     data class Binding(val network: Network, val device: String, val index: Int, val local: InetAddress, val prefix: Int) {
         fun matches(scope: Scope?) = scope != null && scope.network == network && scope.device == device &&
@@ -92,7 +94,13 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
     @RequiresApi(29)
     fun <T> bind(remote: InetAddress, socket: Socket, cancellation: PairingCancellation,
         verification: ConnectionVerification, expected: Scope? = null,
-        exchange: (InetAddress, () -> Unit) -> T): T {
+        exchange: (InetAddress, () -> Unit) -> T): T =
+        bindScope(remote, socket, cancellation, verification, expected) { scope, check -> exchange(scope.local, check) }
+
+    @RequiresApi(29)
+    fun <T> bindScope(remote: InetAddress, socket: Socket, cancellation: PairingCancellation,
+        verification: ConnectionVerification, expected: Scope? = null,
+        exchange: (Scope, () -> Unit) -> T): T {
         val selected = select(remote)?.takeIf { expected == null || expected == it } ?: throw verification.interrupted()
         val callbackReady = CompletableFuture<Unit>()
         fun pathLost() = cancellation.networkLost(verification.interrupted())
@@ -103,7 +111,7 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
             // If the selected network cannot be observed, the probe deadline omits the route.
             cancellation.await(callbackReady)
             return withAutomaticLanPath(socket, selected, { select(remote) }, { scope, raw -> scope.network.bindSocket(raw) },
-                cancellation, verification) { check -> exchange(selected.local, check) }
+                cancellation, verification) { check -> exchange(selected, check) }
         }
     }
 
@@ -114,7 +122,7 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
             monitor(selected, remote, { ready.complete(true) }, { ready.complete(false); lost() })
         } catch (_: RuntimeException) { throw ConnectionRejected() }
         try {
-            if (!awaitInitialVpnPath(ready, 1_000) || select(remote) != selected) throw ConnectionRejected()
+            if (!ready.get(1_000, java.util.concurrent.TimeUnit.MILLISECONDS) || select(remote) != selected) throw ConnectionRejected()
             return subscription
         } catch (failure: Exception) {
             runCatching { subscription.close() }

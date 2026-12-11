@@ -34,6 +34,5 @@
     <Compile Include="../Clover.Service/Pairing/PairingDiscovery.cs" Link="PairingDiscovery.cs" />
     <Compile Include="../Clover.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Clover.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />
-    <Compile Include="../Clover.Service/Pairing/PairingTailscaleSearch.cs;../Clover.Service/Pairing/PairingTailscaleStatus.cs;../Clover.Service/Pairing/PairingTailscaleUdp.cs" Link="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

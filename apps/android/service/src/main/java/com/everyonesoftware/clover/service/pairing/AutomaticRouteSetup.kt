@@ -7,6 +7,12 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetAddress
 
+internal fun <Scope : Any> selectPeerProbeScope(route: SavedConnection, enrollmentRemote: InetAddress,
+    select: (InetAddress) -> Scope?, matchesEnrollment: (Scope) -> Boolean): Scope {
+    if (route.mode != PairingMode.LAN || route.host != enrollmentRemote.hostAddress) throw ConnectionUnavailable()
+    return select(enrollmentRemote)?.takeIf(matchesEnrollment) ?: throw ConnectionUnavailable()
+}
+
 internal interface AutomaticRouteEndpoint : AutoCloseable {
     val route: SavedConnection
     fun readyRoute(): SavedConnection? = route
@@ -16,7 +22,7 @@ internal object AutomaticRouteSetup {
     const val PORT = 48555
     private const val READY = 0x52
     private const val DONE = 0x44
-    private const val TAILNET_HINT = 0x48
+    private const val RESERVED_HINT = 0x48
 
     enum class Status { NOT_OFFERED, UNAVAILABLE, AUTHENTICATION_REJECTED, VERIFIED }
 
@@ -55,19 +61,17 @@ internal object AutomaticRouteSetup {
         run(input, output, cancellation, receiver = true, { open() }, probe)
 
     fun peer(input: InputStream, output: OutputStream, cancellation: PairingCancellation, receiver: Boolean,
-        localHint: InetAddress?, open: (InetAddress?) -> List<AutomaticRouteEndpoint>,
+        open: () -> List<AutomaticRouteEndpoint>,
         probe: (SavedConnection, PairingCancellation) -> Unit, checkControl: () -> Unit): Exchange {
         cancellation.check()
         checkControl()
-        output.write(TAILNET_HINT)
-        output.write(localHint?.takeIf(PairingTailnet::isDeviceAddress)?.address ?: ByteArray(4))
+        output.write(RESERVED_HINT)
+        output.write(ByteArray(4))
         output.flush()
         val wire = DataInputStream(input)
-        if (wire.readUnsignedByte() != TAILNET_HINT) throw invalid()
-        val bytes = ByteArray(4).also(wire::readFully)
-        val peerHint = if (bytes.all { it == 0.toByte() }) null else
-            InetAddress.getByAddress(bytes).takeIf(PairingTailnet::isDeviceAddress) ?: throw invalid()
-        return run(input, output, cancellation, receiver, { open(peerHint) }, probe, checkControl)
+        if (wire.readUnsignedByte() != RESERVED_HINT) throw invalid()
+        wire.readFully(ByteArray(4)) // Consume the former hint without using it.
+        return run(input, output, cancellation, receiver, { open() }, probe, checkControl)
     }
 
     private fun run(input: InputStream, output: OutputStream, cancellation: PairingCancellation, receiver: Boolean,
@@ -80,14 +84,14 @@ internal object AutomaticRouteSetup {
         try {
             checkControl()
             val ready = DataOutputStream(output)
-            val local = endpoints.mapNotNull { it.readyRoute() }.sortedBy { mode(it.mode) }
-            if (local.size > 2 || local.distinctBy { it.mode }.size != local.size) throw invalid()
+            val local = endpoints.mapNotNull { it.readyRoute() }
+            if (local.size > 1) throw invalid()
             ready.writeByte(READY)
             ready.writeByte(local.size)
             for (route in local) {
                 val address = route.target().address ?: throw invalid()
-                if (route.port != PORT || !eligibleAddress(route.mode, address)) throw invalid()
-                ready.writeByte(mode(route.mode))
+                if (route.port != PORT || PairingLan.minimumPrefix(address) > 31) throw invalid()
+                ready.writeByte(1)
                 ready.write(address.address)
                 ready.writeShort(PORT)
             }
@@ -139,27 +143,17 @@ internal object AutomaticRouteSetup {
         val count = input.readUnsignedByte()
         if (count > 2) throw invalid()
         var previous = 0
-        return List(count) {
+        return (0 until count).mapNotNull {
             val mode = input.readUnsignedByte()
             if (mode !in 1..2 || mode <= previous) throw invalid()
             previous = mode
             val address = InetAddress.getByAddress(ByteArray(4).also(input::readFully))
             val port = input.readUnsignedShort()
             if (port != PORT) throw invalid()
-            val transport = if (mode == 1) PairingMode.LAN else PairingMode.TAILSCALE
-            if (!eligibleAddress(transport, address)) throw invalid()
-            SavedConnection(transport, address.hostAddress ?: throw invalid(), port)
+            if (mode == 2) return@mapNotNull null
+            if (PairingLan.minimumPrefix(address) > 31) throw invalid()
+            SavedConnection(PairingMode.LAN, address.hostAddress ?: throw invalid(), port)
         }
-    }
-
-    private fun mode(transport: PairingMode) = when (transport) {
-        PairingMode.LAN -> 1
-        PairingMode.TAILSCALE -> 2
-    }
-
-    private fun eligibleAddress(transport: PairingMode, address: InetAddress) = when (transport) {
-        PairingMode.LAN -> PairingLan.minimumPrefix(address) <= 31
-        PairingMode.TAILSCALE -> PairingTailnet.isDeviceAddress(address)
     }
 
     private fun invalid() = IOException("Invalid automatic Clover route setup.")

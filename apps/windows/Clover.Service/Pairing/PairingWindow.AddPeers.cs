@@ -23,7 +23,6 @@ internal sealed partial class PairingWindowController
         var diagnostics = nearby ? new AddDeviceDiagnostics() : null;
         IPAddress[] listenerAddresses = [];
         PeerCandidate[] candidates = [];
-        TailscaleSearchUpdate? tailSearch = null;
         PairingArea? requestArea = null;
         bool searchElapsed = false, sessionEnded = false;
         string? discoveryFailure = null;
@@ -41,7 +40,6 @@ internal sealed partial class PairingWindowController
         IPairingControl? showQr = null, scanQr = null;
         IPairingControl? find = null;
         IPairingText? manualStatus = null;
-        IPairingText? tailStatus = null;
         IPairingInput? manualAddress = null, manualPort = null;
         ManualPeerProbe? manualProbe = null;
         PeerCandidate? manualCandidate = null;
@@ -59,11 +57,8 @@ internal sealed partial class PairingWindowController
                     candidates.Where(p => p.Fingerprint != manualCandidate?.Fingerprint).ToArray(), CanRequest(), Request);
                 PeerCandidate[] manualPeers = manualCandidate is { } peer ? [WithNearbyMethods(peer)] : [];
                 view.SetAddDevicePeers(PairingArea.Manual, manualPeers, CanRequest(), Request);
-                view.SetAddDevicePeers(PairingArea.Tailscale, tailSearch?.Peers ?? [], CanRequest(), Request);
                 view.SetAddDeviceSearching(CurrentAttempt() && !confirming && requestArea is null &&
                     listenerAddresses.Length != 0 && candidates.Length == 0 && manualCandidate is null);
-                view.SetAddDeviceSearching(CurrentAttempt() && !confirming && requestArea is null &&
-                    tailSearch is { Binding: not null, Targets: > 0, Peers.Count: 0 }, PairingArea.Tailscale);
                 if (find is not null) find.Enabled = CurrentAttempt() && manualProbe is not null && !probing && !confirming && requestArea is null;
             }
             if (showQr is not null) showQr.Enabled = !confirming && nextMethod is null;
@@ -72,7 +67,6 @@ internal sealed partial class PairingWindowController
 
         if (nearby)
         {
-            tailStatus = view.AddDeviceCard(PairingArea.Tailscale, "Tailscale", "Starting Tailscale search…", TailDetails, diagnostics!.Report);
             view.AddDeviceCard(PairingArea.QrCode, "QR Code", "Connect a device using a QR code.");
             showQr = Button("Show QR code", () => ChangeMethod(AddMethod.ShowCode), PairingArea.QrCode);
             scanQr = Button("Scan QR image", () => ChangeMethod(AddMethod.ScanImage), PairingArea.QrCode);
@@ -100,14 +94,12 @@ internal sealed partial class PairingWindowController
         void Request(PeerCandidate candidate)
         {
             bool manual = candidate.ManualBinding is not null;
-            bool tail = candidate.Mode == PairingMode.Tailscale;
-            bool shown = tail ? tailSearch?.Peers?.Contains(candidate) == true :
-                manual ? manualCandidate is { } peer && candidate == WithNearbyMethods(peer) :
+            bool shown = manual ? manualCandidate is { } peer && candidate == WithNearbyMethods(peer) :
                 candidate.Fingerprint != manualCandidate?.Fingerprint && candidates.Contains(candidate);
             if (candidate.AcceptsIncomingPairing == false || !CanRequest() || !shown || !selection!.TrySetResult(candidate)) return;
             selection = null;
-            requestArea = tail ? PairingArea.Tailscale : manual ? PairingArea.Manual : PairingArea.LocalNetwork;
-            (tail ? tailStatus! : manual ? manualStatus! : status).Text = "Waiting for a pairing response…";
+            requestArea = manual ? PairingArea.Manual : PairingArea.LocalNetwork;
+            (manual ? manualStatus! : status).Text = "Waiting for a pairing response…";
             UpdateRequest();
         }
 
@@ -178,27 +170,6 @@ internal sealed partial class PairingWindowController
                 (discoveryFailure is null ? "" : $"\n{discoveryFailure}");
         }
 
-        string TailDetails() => tailSearch?.Binding is { } binding
-            ? $"Adapter: {binding.Name}\nTailscale IPv4: {binding.Scope.Address}\nPairing listener: TCP {PairingDiscovery.TcpPort} · Listening\nDiscovery: UDP {PairingDiscovery.UdpPort}\nEligible Windows addresses: {tailSearch.Targets}\nClover devices with replies: {tailSearch.Peers?.Count ?? 0}"
-            : tailSearch?.Error ?? "Checking the installed Tailscale client and local adapter.";
-
-        void UpdateTail(TailscaleSearchUpdate snapshot) => post(() =>
-        {
-            if (!CurrentAttempt()) return;
-            tailSearch = snapshot;
-            ShowTailStatus();
-            UpdateRequest();
-        });
-
-        void ShowTailStatus()
-        {
-            if (requestArea is null && !confirming && tailSearch is { } snapshot)
-                tailStatus!.Text = snapshot.Error is not null ? "Tailscale search is unavailable. See details or use a QR code."
-                    : snapshot.Peers?.Count > 0 ? "A Clover device replied. Select it to request pairing."
-                    : snapshot.Targets == 0 ? "No eligible Windows addresses to search yet."
-                    : searchElapsed ? "No devices found yet. Still searching…" : "Looking for Clover devices over Tailscale…";
-        }
-
         async Task MarkSearchElapsedAsync()
         {
             try { await Task.Delay(TimeSpan.FromSeconds(30), timeProvider ?? TimeProvider.System, token).ConfigureAwait(false); }
@@ -208,8 +179,6 @@ internal sealed partial class PairingWindowController
                 if (!CurrentAttempt()) return;
                 searchElapsed = true;
                 ShowDiscoveryStatus();
-                if (requestArea is null && !confirming && tailSearch is { Binding: not null, Targets: > 0, Peers.Count: 0 })
-                    tailStatus!.Text = "No devices found yet. Still searching…";
             });
         }
 
@@ -253,7 +222,7 @@ internal sealed partial class PairingWindowController
                     if (!CurrentAttempt()) return;
                     manualProbe = probe;
                     UpdateRequest();
-                }), UpdateTail, diagnostics)).ConfigureAwait(false);
+                }), diagnostics)).ConfigureAwait(false);
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { canceled = true; }
             catch (OperationCanceledException) { errorNotice = "The pairing exchange stopped before it was confirmed."; }
@@ -297,20 +266,16 @@ internal sealed partial class PairingWindowController
                 {
                     sessionEnded = true;
                     bool startupFailed = nearby && listenerAddresses.Length == 0;
-                    bool tailRequested = requestArea == PairingArea.Tailscale;
                     const string CopyHint = "Use Copy diagnostics in Local Network details.";
                     if (unexpected && !rejected)
                         errorNotice = (requestArea is null ? "Device discovery stopped unexpectedly. " : "Pairing stopped unexpectedly. ") + CopyHint;
                     discoveryFailure = rejected || !startupFailed ? null : errorNotice;
                     listenerAddresses = [];
                     candidates = [];
-                    tailSearch = new(tailRequested ? errorNotice : "Tailscale discovery stopped.");
-                    if (tailStatus is not null) tailStatus.Text = tailRequested
-                        ? rejected ? "You didn't approve this pairing." : errorNotice : "Tailscale discovery stopped.";
                     if (manualCandidate is not null && requestArea is not null)
                         manualStatus!.Text = rejected ? "You didn't approve this pairing." : errorNotice;
                     manualCandidate = null;
-                    status.Text = tailRequested && !startupFailed ? "Local network discovery stopped." : rejected ? "You didn't approve this pairing." : startupFailed
+                    status.Text = rejected ? "You didn't approve this pairing." : startupFailed
                         ? "Local network discovery couldn’t start. Try pairing with a QR code instead." + (unexpected ? $" {CopyHint}" : "") : errorNotice;
                     UpdateRequest();
                 }
@@ -367,7 +332,6 @@ internal sealed partial class PairingWindowController
                     ShowManualReply();
                 requestArea = null;
                 ShowDiscoveryStatus();
-                ShowTailStatus();
                 UpdateRequest();
             });
             return await next.Task.WaitAsync(waiting).ConfigureAwait(false);
@@ -405,7 +369,6 @@ internal sealed partial class PairingWindowController
                 if (current)
                 {
                     ShowDiscoveryStatus();
-                    ShowTailStatus();
                     UpdateRequest();
                 }
             });

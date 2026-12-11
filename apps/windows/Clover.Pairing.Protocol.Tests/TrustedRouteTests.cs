@@ -11,7 +11,7 @@ internal static class TrustedRouteTests
         var state = new PairingState(root, _ => new X509Certificate2(join));
         var coordinator = new TrustRecord("Studio PC", host.GetCertHashString(HashAlgorithmName.SHA256), Guid.NewGuid(), true);
         var lan = new ConnectionRoute(PairingMode.Lan, "192.168.1.2", 48553);
-        var tail = new ConnectionRoute(PairingMode.Tailscale, "100.98.1.1", 49123);
+        var retired = new ConnectionRoute(PairingMode.Retired, "old.example.test", 49123);
         var checkedRoutes = new List<ConnectionRoute>();
         Action<ConnectionRoute> outcome = _ => { };
         using var cancelled = new CancellationTokenSource();
@@ -33,24 +33,24 @@ internal static class TrustedRouteTests
             string trustPath = Path.Combine(root, "peers.json");
             byte[] original = File.ReadAllBytes(trustPath);
             Assert(Reopen().List().Routes.Count == 0, "Existing enrollment has no saved routes by default.");
-            await Reject<PairingEndpointException>(() => Reopen().AddAsync(PairingMode.Tailscale,
-                "host.tailnet.ts.net", 49123, null, ct));
+            await Reject<ArgumentException>(() => Reopen().AddAsync(retired.Mode, retired.Host, retired.Port, null, ct));
             Assert(checkedRoutes.Count == 0 && Reopen().List().Routes.Count == 0,
-                "Tailscale hostname must not reach verification or storage.");
-            Console.WriteLine("PASS new Windows Tailscale hostname routes are rejected before verification or storage");
-            Assert(await Reopen().AddAsync(tail.Mode, "clover://" + tail.Host + ":49123", 48553, null, ct) == tail,
-                "Add must parse and verify a saved endpoint.");
+                "A retired route must not reach verification or storage.");
             Assert(await Reopen().AddAsync(lan.Mode, lan.Host, lan.Port, null, ct) == lan, "LAN route was not saved.");
-            Assert(checkedRoutes.SequenceEqual([tail, lan]) && Reopen().List().Routes.ToHashSet().SetEquals([lan, tail]),
-                "Both verified routes must reopen on the same coordinator.");
-            Console.WriteLine("PASS older enrollment can verify and persist LAN and Tailscale routes without rewriting trust");
+            var routePath = Path.Combine(root, "connection-routes.json");
+            var saved = System.Text.Json.Nodes.JsonNode.Parse(File.ReadAllText(routePath))!;
+            saved["Routes"]!.AsArray().Add(System.Text.Json.JsonSerializer.SerializeToNode(retired));
+            File.WriteAllText(routePath, saved.ToJsonString());
+            var legacyBytes = File.ReadAllBytes(routePath);
+            Assert(Reopen().List().Routes.SequenceEqual([lan]), "Only LAN is listed from a mixed saved route file.");
 
             checkedRoutes.Clear();
             Assert(await Reopen().TestAsync(ct) == lan && checkedRoutes.SequenceEqual([lan]), "LAN must win even when added last.");
             checkedRoutes.Clear();
             outcome = route => { if (route == lan) throw new ConnectionUnavailableException("LAN unreachable."); };
-            Assert(await Reopen().TestAsync(ct) == tail && checkedRoutes.SequenceEqual([lan, tail]), "Unavailable LAN must fall back to Tailscale.");
-            Console.WriteLine("PASS automatic route check prefers LAN and falls back on transport unavailability");
+            await Reject<ConnectionUnavailableException>(() => Reopen().TestAsync(ct));
+            Assert(checkedRoutes.SequenceEqual([lan]) && File.ReadAllBytes(routePath).SequenceEqual(legacyBytes),
+                "LAN failure cannot probe a retired route or rewrite saved paths.");
 
             checkedRoutes.Clear();
             outcome = _ => throw new AuthenticationException("Wrong certificate.");
@@ -68,29 +68,9 @@ internal static class TrustedRouteTests
             Assert(checkedRoutes.Count == 0 && Reopen().List().Routes.Contains(lan), "Cancelled or failed checks must not replace the old route.");
             Console.WriteLine("PASS trust failures and cancellation stop fallback and preserve existing routes");
 
-            // Simulate a route persisted by an earlier build; read and removal remain possible.
-            var routePath = Path.Combine(root, "connection-routes.json");
-            var legacy = tail with { Host = "host.tailnet.ts.net" };
-            string saved = File.ReadAllText(routePath);
-            File.WriteAllText(routePath, saved.Replace(tail.Host, legacy.Host, StringComparison.Ordinal));
-            Assert(Reopen().List().Routes.Contains(legacy), "Legacy hostname route must remain visible for removal or replacement.");
-            checkedRoutes.Clear();
-            var production = new TrustedRoutes(root, state, (route, selected, identity, peer, token) =>
-            {
-                checkedRoutes.Add(route);
-                if (route == lan) throw new ConnectionUnavailableException("LAN unreachable.");
-                return TrustedRouteTransport.CheckAsync(route, selected, identity, peer,
-                    _ => throw new InvalidOperationException("Invalid saved Tailscale route reached adapter selection."), token);
-            });
-            await Reject<PairingEndpointException>(() => production.TestAsync(ct));
-            Assert(checkedRoutes.SequenceEqual([lan, legacy]), "An invalid saved Tailscale route must stop the check.");
-            production.Remove(legacy, ct);
-            Assert(production.List().Routes.SequenceEqual([lan]), "The rejected legacy route must be removable.");
-            File.WriteAllText(routePath, saved);
-            Console.WriteLine("PASS legacy Tailscale hostname route fails closed before adapter selection and remains removable");
-
             Reopen().Remove(lan, ct);
-            Assert(Reopen().List().Routes.SequenceEqual([tail]), "Remove only the chosen route.");
+            Assert(Reopen().List().Routes.Count == 0 && File.ReadAllText(routePath).Contains(retired.Host, StringComparison.Ordinal),
+                "Removing LAN must not remove the historical record.");
             Assert(File.ReadAllBytes(trustPath).SequenceEqual(original), "Route changes must not rewrite trust.");
             state.Save(coordinator with { NetworkId = Guid.NewGuid() }, join);
             try { Reopen().List(); }

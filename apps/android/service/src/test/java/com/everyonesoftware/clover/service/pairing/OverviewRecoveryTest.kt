@@ -9,65 +9,65 @@ import org.junit.Test
 class OverviewRecoveryTest {
     private val lan = SavedConnection(PairingMode.LAN, "192.168.30.1", DeviceOverview.PORT)
     private val moved = lan.copy(host = "192.168.30.12")
-    private val tail = SavedConnection(PairingMode.TAILSCALE, "100.101.0.87", DeviceOverview.PORT)
+    private val alternate = lan.copy(host = "192.168.30.2")
     private val inventory = TrustedConnection.OverviewExchange(OverviewReply.InventoryUnavailable, emptyList(), true)
 
-    @Test fun savedTailSnapshotIsVisibleBeforeReprobingTheOfferedLanAddress() {
+    @Test fun savedSnapshotIsVisibleBeforeProbingTheOfferedLanAddress() {
         val attempts = mutableListOf<SavedConnection>()
         val reports = mutableListOf<OverviewRecoveryReport>()
-        recoverOverview(listOf(tail, lan), PairingCancellation(), discover = {
-            assertEquals(tail, reports.last().used)
-            assertEquals(OverviewReply.InventoryUnavailable, reports.last().reply)
-            emptyList()
-        }, probe = { route, candidate, _, _ ->
+        recoverOverview(listOf(lan, alternate), PairingCancellation(), discover = { error("Unexpected discovery") }, probe = { route, candidate, _, _ ->
             attempts += route
             when (route) {
                 lan -> throw ConnectionUnavailable()
-                tail -> { assertFalse(candidate); inventory.copy(offers = listOf(moved)) }
-                moved -> { assertTrue(candidate); inventory }
+                alternate -> { assertFalse(candidate); inventory.copy(offers = listOf(moved)) }
+                moved -> {
+                    assertTrue(candidate)
+                    assertEquals(alternate, reports.last().used)
+                    assertEquals(OverviewReply.InventoryUnavailable, reports.last().reply)
+                    inventory
+                }
                 else -> error("Unexpected route")
             }
         }, report = reports::add)
-        assertEquals(listOf(lan, tail, moved), attempts)
-        assertEquals(tail, reports.last().used)
+        assertEquals(listOf(lan, alternate, moved), attempts)
+        assertEquals(alternate, reports.last().used)
         assertFalse(reports.last().searching)
-        assertEquals(mapOf(lan to OverviewRouteHealth.UNAVAILABLE, tail to OverviewRouteHealth.VERIFIED,
+        assertEquals(mapOf(lan to OverviewRouteHealth.UNAVAILABLE, alternate to OverviewRouteHealth.VERIFIED,
             moved to OverviewRouteHealth.VERIFIED), reports.last().evidence.associate { it.route to it.health })
     }
 
-    @Test fun emptyDiscoveryStillFollowsBoundedCyclicLanAndTailOffers() {
+    @Test fun followsBoundedCyclicLanOffers() {
         val second = moved.copy(host = "192.168.30.13")
         val third = moved.copy(host = "192.168.30.14")
         val fourth = moved.copy(host = "192.168.30.15")
         val beyondLimit = moved.copy(host = "192.168.30.16")
-        val offeredTail = tail.copy(host = "100.101.0.88")
+
         val attempts = mutableListOf<SavedConnection>()
         val reports = mutableListOf<OverviewRecoveryReport>()
-        recoverOverview(listOf(tail), PairingCancellation(), discover = { emptyList() },
+        recoverOverview(listOf(lan), PairingCancellation(), discover = { error("Unexpected discovery") },
             probe = { route, candidate, _, _ ->
                 attempts += route
-                assertEquals(route != tail, candidate)
+                assertEquals(route != lan, candidate)
                 inventory.copy(offers = when (route) {
-                    tail -> listOf(moved)
-                    moved -> listOf(moved, second, second, third, offeredTail)
-                    second -> listOf(moved, offeredTail)
+                    lan -> listOf(moved)
+                    moved -> listOf(moved, second, second, third, fourth)
+                    second -> listOf(moved, fourth)
                     third -> listOf(second)
-                    offeredTail -> listOf(tail, moved, fourth, beyondLimit)
-                    fourth -> listOf(offeredTail, beyondLimit)
+                    fourth -> listOf(moved, beyondLimit)
                     else -> error("Unexpected candidate: $route")
                 })
             }, report = reports::add)
-        assertEquals(listOf(tail, moved, second, third, offeredTail, fourth), attempts)
+        assertEquals(listOf(lan, moved, second, third, fourth), attempts)
         assertEquals(attempts.toSet(), reports.last().evidence.filter {
             it.health == OverviewRouteHealth.VERIFIED
         }.map { it.route }.toSet())
-        assertEquals(tail, reports.last().used)
+        assertEquals(lan, reports.last().used)
         assertFalse(reports.last().searching)
     }
 
     @Test fun authenticatedRejectionNeverFallsBackOrLooksForLan() {
         var last: OverviewRecoveryReport? = null
-        recoverOverview(listOf(tail, lan), PairingCancellation(), discover = { error("Unexpected UDP search") },
+        recoverOverview(listOf(lan, alternate), PairingCancellation(), discover = { error("Unexpected UDP search") },
             probe = { route, _, _, _ -> assertEquals(lan, route); throw ConnectionRejected() }, report = { last = it })
         assertNull(last!!.used)
         assertEquals(OverviewRouteHealth.REJECTED, last!!.evidence.first().health)
@@ -79,9 +79,9 @@ class OverviewRecoveryTest {
         recoverOverview(listOf(lan), PairingCancellation(), discover = { error("Unexpected UDP search") },
             probe = { route, candidate, _, _ ->
                 if (candidate) {
-                    assertEquals(tail, route)
+                    assertEquals(alternate, route)
                     TrustedConnection.OverviewExchange(OverviewReply.SharingOff, emptyList(), false)
-                } else inventory.copy(offers = listOf(tail))
+                } else inventory.copy(offers = listOf(alternate))
             }, report = reports::add)
         assertEquals(lan, reports.last().used)
         assertEquals(OverviewRouteHealth.REJECTED, reports.last().evidence.last().health)
@@ -95,13 +95,13 @@ class OverviewRecoveryTest {
         recoverOverview(listOf(lan), PairingCancellation(), discover = { error("Unexpected UDP search") },
             probe = { route, candidate, _, _ ->
                 attempts += route
-                if (!candidate) inventory.copy(offers = listOf(moved, second, second, third, tail))
+                if (!candidate) inventory.copy(offers = listOf(moved, second, second, third, alternate))
                 else if (route == moved) throw ConnectionRejected()
                 else inventory
             }, report = reports::add)
-        assertEquals(listOf(lan, moved, second, third, tail), attempts)
+        assertEquals(listOf(lan, moved, second, third, alternate), attempts)
         assertEquals(OverviewRouteHealth.REJECTED, reports.last().evidence.first { it.route == moved }.health)
-        assertEquals(setOf(lan, second, third, tail), reports.last().evidence.filter {
+        assertEquals(setOf(lan, second, third, alternate), reports.last().evidence.filter {
             it.health == OverviewRouteHealth.VERIFIED
         }.map { it.route }.toSet())
         assertEquals(lan, reports.last().used)
@@ -151,7 +151,7 @@ class OverviewRecoveryTest {
 
     @Test fun routeRecordRejectsWrongGenerationLocalPinAndNetwork() {
         val enrollment = PairingEnrollment(PairingPeer("Fixture", "AA".repeat(32), UUID.randomUUID()), "BB".repeat(32), UUID.randomUUID())
-        val routes = listOf(moved, lan, tail)
+        val routes = listOf(moved, lan, alternate)
         val bytes = ByteArrayOutputStream().apply { ConnectionRecord.writeRecovery(this, enrollment, routes) }.toByteArray()
         assertEquals(routes, ConnectionRecord.readRecovery(bytes.inputStream(), enrollment))
         for (stale in listOf(enrollment.copy(generation = UUID.randomUUID()), enrollment.copy(localPin = "CC".repeat(32)),

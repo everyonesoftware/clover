@@ -139,11 +139,9 @@ internal fun runPeerQrWorkers(workers: ExecutorService, result: CompletableFutur
 /** Only a positively classified pre-certificate transport failure permits another address. */
 internal fun connectPeerQr(endpoints: List<PeerQrEndpoint>, nowMs: () -> Long, checkCurrent: () -> Unit = {},
     connect: (PeerQrEndpoint, Long) -> Unit) {
-    val tails = endpoints.filter { it.mode == PairingMode.TAILSCALE }
-    val lan = endpoints.filter { it.mode == PairingMode.LAN }
-    val lanEnd = nowMs() + if (tails.isEmpty()) 5_000 else 1_000
-    for (endpoint in lan + tails) {
-        val limit = if (endpoint.mode == PairingMode.LAN) lanEnd - nowMs() else 5_000L
+    val end = nowMs() + 5_000
+    for (endpoint in endpoints) {
+        val limit = end - nowMs()
         if (limit <= 0) continue
         checkCurrent()
         try { connect(endpoint, limit); return } catch (_: ConnectionUnavailable) { }

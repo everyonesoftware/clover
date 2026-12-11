@@ -58,33 +58,10 @@ class PairingWireTest {
         assertFalse(PairingLan.contains(local, 7, ip("10.0.2.2")))
     }
 
-    @Test fun tailscaleManualRejectsNamesInsteadOfRiskingDnsFallback() {
-        for (input in listOf("pc", "pc.example.ts.net", "clover://pc.example.ts.net.:1")) {
-            assertThrows(input, IOException::class.java) { PairingTarget.manual(input, "", PairingMode.TAILSCALE) }
+    @Test fun lanManualRejectsSharedAddressSpaceAndPublicLiterals() {
+        for (input in listOf("100.64.0.2", "clover://100.127.255.1:48553", "8.8.8.8", "[fd00::123]")) {
+            assertThrows(input, IOException::class.java) { PairingTarget.manual(input, "", PairingMode.LAN) }
         }
-        assertEquals("pc.example.ts.net", PairingTarget.manual("pc.example.ts.net", "", PairingMode.LAN).host)
-    }
-
-    @Test fun tailscaleManualAcceptsNumericCloverEndpoints() {
-        fun target(input: String, port: String = "") = PairingTarget.manual(input, port, PairingMode.TAILSCALE)
-        assertEquals(PAIRING_PORT, target("100.64.0.2").port)
-        assertEquals("100.64.0.2", target("clover://100.64.0.2:1").host)
-        assertEquals(1, target("clover://100.64.0.2:1").port)
-        assertEquals(65535, target("100.64.0.2", "65535").port)
-        assertEquals(1234, target("100.64.0.2:1234", "1234").port)
-    }
-
-    @Test fun tailscaleManualRejectsReservedPublicLanAndUrlDestinations() {
-        val bad = listOf("100.100.0.1", "100.100.100.100", "100.115.92.0", "100.115.93.255", "100.101.102.103",
-            "100.63.255.255", "100.128.0.0", "8.8.8.8", "10.0.2.2", "[fd7a:115c:a1e0::123]", "http://pc",
-            "https://pc", "clover://user@pc", "clover://pc/", "clover://pc?", "clover://pc#", "pc:", "pc:65536",
-            "pc:0", "pc:+3", invitation)
-        for (input in bad) assertThrows(IOException::class.java) { PairingTarget.manual(input, "", PairingMode.TAILSCALE) }
-        for (port in listOf("0", "65536", "-1", "a")) {
-            assertThrows(IOException::class.java) { PairingTarget.manual("pc", port, PairingMode.TAILSCALE) }
-        }
-        assertThrows(PairingPortError::class.java) { PairingTarget.manual("100.64.0.2:1234", "1235", PairingMode.TAILSCALE) }
-        assertThrows(IOException::class.java) { PairingTarget.manual("100.64.0.2", "", PairingMode.LAN) }
     }
 
     @Test fun lanManualUsesSeparatePortAndCloverUrlButDoesNotAcceptQr() {
@@ -96,18 +73,6 @@ class PairingWireTest {
         assertThrows(IOException::class.java) { PairingTarget.parseQr("10.0.2.2:1234", now) }
     }
 
-    @Test fun tailscalePeerRequiresRouteAndEligibleDistinctVpnSource() {
-        val peer = InetAddress.getByName("100.64.10.2")
-        val local = InetAddress.getByName("100.64.10.3")
-        val physical = InetAddress.getByName("192.168.1.3")
-        val reserved = InetAddress.getByName("100.101.102.103")
-        val sources = listOf(physical, reserved, local)
-        assertEquals(local, PairingTailnet.sourceFor(peer, sources, hasRoute = true))
-        assertNull(PairingTailnet.sourceFor(peer, sources, hasRoute = false))
-        assertNull(PairingTailnet.sourceFor(peer, listOf(peer, physical, reserved), hasRoute = true))
-        assertNull(PairingTailnet.sourceFor(reserved, sources, hasRoute = true))
-        assertNull(PairingTailnet.sourceFor(physical, sources, hasRoute = true))
-    }
 
     @Test fun windowsTranscriptFixtureKeepsRfc4122UuidAndUnsignedSas() {
         val host = "00112233445566778899AABBCCDDEEFF0157".unhex()

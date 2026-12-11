@@ -15,7 +15,6 @@ internal static class WindowsDeviceOverviewTests
             await TrayHardwareAsync(host, client, oldPreference: null);
             await TrayHardwareAsync(host, client, oldPreference: "0");
         }
-        if (only is null or "saved route fallback") await SavedRouteFallbackAsync(host, client, create);
         foreach (string behavior in new[] { "role-free with routes", "legacy coordinator", "no reverse route" })
         {
             if (only is not null && only != behavior) continue;
@@ -26,7 +25,7 @@ internal static class WindowsDeviceOverviewTests
         {
             using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(15));
             var legacy = behavior == "legacy coordinator";
-            var mode = legacy ? PairingMode.Lan : PairingMode.Tailscale;
+            var mode = PairingMode.Lan;
             var serverAddress = IPAddress.Parse("127.0.77.1");
             var clientAddress = IPAddress.Parse("127.0.77.2");
             var loop = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback);
@@ -48,8 +47,8 @@ internal static class WindowsDeviceOverviewTests
                 var serverTrust = new TrustRecord(peer.Name, peer.Fingerprint, scope, false);
                 var clientRoutes = new TrustedRoutes(clientDir, clientState, (_, _, _, _, _) => throw new InvalidOperationException());
                 var serverRoutes = new TrustedRoutes(hostDir, serverState, (_, _, _, _, _) => throw new InvalidOperationException());
-                var forward = new ConnectionRoute(mode, serverAddress.ToString(), 48555);
-                var reverse = new ConnectionRoute(mode, clientAddress.ToString(), 48555);
+                var forward = new ConnectionRoute(mode, legacy ? serverAddress.ToString() : "192.168.77.1", 48555);
+                var reverse = new ConnectionRoute(mode, legacy ? clientAddress.ToString() : "192.168.77.2", 48555);
                 Enroll();
                 var originals = Directory.GetFiles(clientDir).ToDictionary(path => path, File.ReadAllBytes);
                 bool reachable = true;
@@ -165,8 +164,7 @@ internal static class WindowsDeviceOverviewTests
                 WindowsDeviceOverview.Network Network(PairingEndpoint ep) => new(
                     requested => requested == mode && bound ? [ep] : [], i => i == index && isolated &&
                         (!ingressChecksSinceRead.HasValue || ++ingressChecksSinceRead == 1),
-                    // A broader route through the same interface can remain after the exact tail route disappears.
-                    (i, _) => i == index && (!legacy || reachable), (s, _) => s.InterfaceIndex == index && reachable);
+                    (i, _) => i == index && reachable, (s, _) => s.InterfaceIndex == index && reachable);
 
                 async Task<DeviceOverviewReply> Fetch(X509Certificate2 identity, Guid id, IPAddress source)
                 {
@@ -254,136 +252,6 @@ internal static class WindowsDeviceOverviewTests
                 return await DeviceOverviewTls.FetchAsync(socket, client, DeviceOverviewTls.Pin(host), Guid.Empty, () => { }, ct.Token);
             }
         }
-    }
-
-    private static async Task SavedRouteFallbackAsync(X509Certificate2 host, X509Certificate2 client, Func<X509Certificate2> create)
-    {
-        int index = NetworkInterface.GetAllNetworkInterfaces().First(n => n.NetworkInterfaceType == NetworkInterfaceType.Loopback)
-            .GetIPProperties().GetIPv4Properties().Index;
-        var lan = Endpoint(PairingMode.Lan, "127.0.76.1", 24);
-        var tail = Endpoint(PairingMode.Tailscale, "127.0.77.1", 32);
-        var lanSource = Endpoint(PairingMode.Lan, "127.0.76.2", 24);
-        var tailSource = Endpoint(PairingMode.Tailscale, "127.0.77.2", 32);
-        var scope = PairingState.HostedNetworkId(host);
-        var peer = new PairedDevice("Server", DeviceOverviewTls.Pin(host), scope, true);
-        var requester = new PairedDevice("Client", DeviceOverviewTls.Pin(client), scope, false);
-        var knownPeer = new TrustRecord(peer.Name, peer.Fingerprint, scope, true);
-        ConnectionRoute[] routes = [Route(tail), Route(lan)];
-        using var wrongLeaf = create();
-        foreach (var (behavior, expected) in new (string, Type?)[]
-        {
-            ("pre-TLS LAN loss", null), ("revoked enrollment with LAN loss", typeof(IOException)),
-            ("replaced enrollment with LAN loss", typeof(IOException)), ("general IO", typeof(IOException)),
-            ("wrong leaf", typeof(AuthenticationException)), ("authenticated EOF", typeof(EndOfStreamException)),
-            ("invalid reply", typeof(InvalidDataException)), ("post-auth LAN loss", typeof(IOException)),
-        })
-        {
-            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(10));
-            var root = Path.Combine(Path.GetTempPath(), "clover-overview-fallback-" + Guid.NewGuid().ToString("N"));
-            try
-            {
-                var clientDir = Path.Combine(root, "client");
-                var clientState = new PairingState(clientDir, createNew => Open(client, createNew));
-                var savedRoutes = new TrustedRoutes(clientDir, clientState, (_, _, _, _, _) => throw new InvalidOperationException());
-                var hostState = new PairingState(Path.Combine(root, "host"), createNew => Open(host, createNew));
-                SaveRoutes();
-                hostState.Save(new(requester.Name, requester.Fingerprint, scope, false), host);
-                using var receiver = new WindowsDeviceOverview(hostState, _ => throw new InvalidOperationException(), () => null,
-                    new(mode => mode == PairingMode.Tailscale ? [tail] : [], _ => true, (_, _) => true, (_, _) => true));
-                await receiver.StartAsync([requester]);
-
-                using var lanListener = new TcpListener(lan.Scope.Address, DeviceOverviewWire.Port);
-                lanListener.Start();
-                var probeError = new IOException("Fixture inventory read failed.");
-                int lanReads = 0, tailReads = 0;
-                bool beforeTls = behavior is "pre-TLS LAN loss" or "revoked enrollment with LAN loss" or
-                    "replaced enrollment with LAN loss" or "general IO";
-                var lanTask = ServeLan();
-                using var sender = new WindowsDeviceOverview(clientState, _ => savedRoutes.ListForPeer(knownPeer),
-                    () => throw new InvalidOperationException(), new(Current, _ => true, (_, _) => true, (_, _) => true));
-                DeviceOverviewReply? reply = null;
-                Exception? failure = null;
-                try { reply = await sender.RequestAsync(peer, ct.Token); }
-                catch (Exception error) when (error is IOException or AuthenticationException or InvalidDataException) { failure = error; }
-                await lanTask;
-                Need(lanReads >= (behavior == "post-auth LAN loss" ? 4 : 3), $"{behavior}: did not reach the intended scope check.");
-                if (expected is null)
-                {
-                    Need(failure is null && reply?.Status == DeviceOverviewStatus.InventoryUnavailable && tailReads > 0,
-                        $"{behavior}: did not fall back to the saved, pinned Tailscale route. {failure}");
-                    Need(reply?.RouteUsed?.Mode == PairingMode.Tailscale && reply.Unavailable?.Single().Mode == PairingMode.Lan,
-                        "Fallback must distinguish the Tailscale result from the unavailable saved LAN route.");
-                }
-                else
-                {
-                    Need(reply is null && failure?.GetType() == expected && tailReads == 0 &&
-                        (behavior != "general IO" || ReferenceEquals(failure, probeError)),
-                        $"{behavior}: must fail closed without trying Tailscale. {failure}");
-                }
-                Console.WriteLine($"PASS saved overview route fallback: {behavior}");
-
-                IReadOnlyList<PairingEndpoint> Current(PairingMode mode)
-                {
-                    if (mode == PairingMode.Tailscale) { tailReads++; return [tailSource]; }
-                    // A literal LAN route reads inventory twice before connect. The third read
-                    // checks the connected socket before TLS, the fourth follows mutual TLS.
-                    if (++lanReads == 3 && beforeTls)
-                    {
-                        if (behavior == "general IO") throw probeError;
-                        if (behavior is "revoked enrollment with LAN loss" or "replaced enrollment with LAN loss")
-                        {
-                            clientState.Remove(knownPeer, ct.Token);
-                            if (behavior == "replaced enrollment with LAN loss") SaveRoutes();
-                        }
-                        return [];
-                    }
-                    return lanReads == 4 && behavior == "post-auth LAN loss" ? [] : [lanSource];
-                }
-
-                async Task ServeLan()
-                {
-                    using var socket = await lanListener.AcceptTcpClientAsync(ct.Token);
-                    if (beforeTls)
-                    {
-                        Need(await socket.GetStream().ReadAsync(new byte[1], ct.Token) == 0,
-                            $"{behavior}: sent TLS bytes on a rejected LAN route.");
-                        return;
-                    }
-                    using var tls = new SslStream(socket.GetStream());
-                    try
-                    {
-                        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-                        {
-                            ServerCertificateContext = SslStreamCertificateContext.Create(behavior == "wrong leaf" ? wrongLeaf : host, null, offline: true),
-                            ClientCertificateRequired = true,
-                            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && DeviceOverviewTls.Pin(cert) == requester.Fingerprint,
-                            ApplicationProtocols = [new("clover-device-overview/1")],
-                            EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                        }, ct.Token);
-                        if (behavior is "wrong leaf" or "post-auth LAN loss")
-                        {
-                            Need(await tls.ReadAsync(new byte[1], ct.Token) == 0, $"{behavior}: sent an overview request.");
-                            return;
-                        }
-                        byte[] request = new byte[17];
-                        await tls.ReadExactlyAsync(request, ct.Token);
-                        Need(request.SequenceEqual(DeviceOverviewWire.Request(scope)), "Wrong overview request scope.");
-                        if (behavior == "invalid reply") await tls.WriteAsync((byte[])[0xff, 0, 0], ct.Token);
-                        await tls.ShutdownAsync().WaitAsync(ct.Token);
-                    }
-                    catch (Exception error) when ((behavior is "wrong leaf" or "post-auth LAN loss") &&
-                        error is IOException or AuthenticationException) { }
-                }
-
-                void SaveRoutes() => savedRoutes.PublishVerified(routes, client, knownPeer,
-                    clientState.Save(knownPeer, client), ct.Token);
-            }
-            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-        }
-
-        PairingEndpoint Endpoint(PairingMode mode, string address, int prefix) =>
-            new(mode, "fixture", "fixture", new(IPAddress.Parse(address), prefix, index));
-        static ConnectionRoute Route(PairingEndpoint endpoint) => new(endpoint.Mode, endpoint.Scope.Address.ToString(), 48555);
     }
 
     private static X509Certificate2 Open(X509Certificate2 identity, bool create)

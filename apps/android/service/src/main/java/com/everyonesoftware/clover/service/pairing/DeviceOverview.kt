@@ -44,7 +44,7 @@ internal object DeviceOverview {
     fun encodeRecovery(frame: ByteArray, routes: List<SavedConnection>): ByteArray {
         val offers = routes.map { route ->
             val address = recoveryAddress(route) ?: throw ConnectionRejected()
-            val mode = if (route.mode == PairingMode.LAN) 1 else 2
+            val mode = 1
             offerKey(mode, address.address) to (byteArrayOf(mode.toByte()) + address.address)
         }.distinctBy { it.first }.sortedBy { it.first }.take(MAX_OFFERS)
         return ByteArrayOutputStream(frame.size + 1 + 5 * offers.size).apply {
@@ -55,10 +55,7 @@ internal object DeviceOverview {
     }
 
     fun recoveryAddress(route: SavedConnection): InetAddress? = canonicalIpv4Literal(route.host)?.takeIf {
-        route.port == PORT && when (route.mode) {
-            PairingMode.LAN -> PairingLan.minimumPrefix(it) <= 31
-            PairingMode.TAILSCALE -> PairingTailnet.isDeviceAddress(it)
-        }
+        route.port == PORT && PairingLan.minimumPrefix(it) <= 31
     }
 
     private fun offerKey(mode: Int, bytes: ByteArray) =
@@ -131,13 +128,14 @@ internal object DeviceOverview {
         val offers = if (!recovery) emptyList() else {
             val count = data.readUnsignedByte()
             if (count > MAX_OFFERS) throw ConnectionRejected()
-            List(count) {
+            (0 until count).mapNotNull {
                 val mode = data.readUnsignedByte()
                 val bytes = ByteArray(4).also(data::readFully)
                 val key = offerKey(mode, bytes)
                 if (key <= previous || mode !in 1..2) throw ConnectionRejected()
                 previous = key
-                SavedConnection(if (mode == 1) PairingMode.LAN else PairingMode.TAILSCALE,
+                if (mode == 2) return@mapNotNull null
+                SavedConnection(PairingMode.LAN,
                     checkNotNull(InetAddress.getByAddress(bytes).hostAddress), PORT).also {
                     if (recoveryAddress(it) == null) throw ConnectionRejected()
                 }

@@ -17,10 +17,8 @@ internal static class TrustedListener
         ct.ThrowIfCancellationRequested();
         if (refresh is not null && (target is null || port == AutomaticRouteSetup.Port))
             throw new PairingEndpointException("Route refresh requires a selected paired device and a separate listener port.");
-        if (endpoints.Count is < 1 or > 2 || endpoints.Any(e => !Enum.IsDefined(e.Mode)) ||
-            endpoints.Select(e => e.Mode).Distinct().Count() != endpoints.Count ||
-            endpoints.Select(e => e.Scope.Address).Distinct().Count() != endpoints.Count || port is < 1 or > 65535)
-            throw new PairingEndpointException("Choose one address per selected transport and a valid TCP port.");
+        if (endpoints.Count != 1 || endpoints[0].Mode != PairingMode.Lan || port is < 1 or > 65535)
+            throw new PairingEndpointException("Choose one local network address and a valid TCP port.");
         using var identity = state.OpenIdentity(out var enrolled, requireEnrollment: true);
         if (target is null && enrolled.Any(peer => peer.IsCoordinator))
             throw new IOException("Open the trusted listener on your Clover network’s coordinator.");

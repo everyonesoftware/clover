@@ -11,8 +11,7 @@
       <SolidColorBrush x:Key="AddDeviceMuted" Color="#B9C7BE" />
       <SolidColorBrush x:Key="AddDeviceGlyphFill" Color="#35473B" />
       <SolidColorBrush x:Key="AddDeviceAccent" Color="#ACE0BA" />
-      <SolidColorBrush x:Key="AddDeviceTailOn" Color="#FFFFFF" />
-      <SolidColorBrush x:Key="AddDeviceTailOff" Color="#929292" />
+
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="#2B372E" />
       <StaticResource x:Key="SubtleButtonForeground" ResourceKey="TrayText" />
@@ -64,8 +63,7 @@
       <StaticResource x:Key="AddDeviceMuted" ResourceKey="TrayText" />
       <StaticResource x:Key="AddDeviceGlyphFill" ResourceKey="TrayBackground" />
       <StaticResource x:Key="AddDeviceAccent" ResourceKey="TrayText" />
-      <StaticResource x:Key="AddDeviceTailOn" ResourceKey="TrayText" />
-      <StaticResource x:Key="AddDeviceTailOff" ResourceKey="TrayText" />
+
 
       <SolidColorBrush x:Key="SubtleButtonBackgroundPointerOver" Color="{ThemeResource SystemColorHighlightColor}" />
       <StaticResource x:Key="SubtleButtonBackgroundPressed" ResourceKey="SubtleButtonBackgroundPointerOver" />
@@ -132,14 +130,7 @@
     <Setter Property="Foreground" Value="{ThemeResource AddDeviceMuted}" />
     <Setter Property="FontSize" Value="13" />
   </Style>
-  <Style x:Key="AddDeviceTailDotOn" TargetType="Ellipse">
-    <Setter Property="Width" Value="4" />
-    <Setter Property="Height" Value="4" />
-    <Setter Property="Fill" Value="{ThemeResource AddDeviceTailOn}" />
-  </Style>
-  <Style x:Key="AddDeviceTailDotOff" TargetType="Ellipse" BasedOn="{StaticResource AddDeviceTailDotOn}">
-    <Setter Property="Fill" Value="{ThemeResource AddDeviceTailOff}" />
-  </Style>
+
   <Style x:Key="ServicePrimaryButton" TargetType="Button" BasedOn="{StaticResource AccentButtonStyle}">
     <Setter Property="BorderThickness" Value="1" />
     <Setter Property="CornerRadius" Value="5" />

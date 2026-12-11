@@ -34,11 +34,10 @@ internal sealed partial class PairingWindow
             Func<string>? diagnostics)
         {
             var header = Columns(GridLength.Auto, new GridLength(1, GridUnitType.Star), GridLength.Auto);
-            var glyph = new Border { Style = ServiceStyle("AddDeviceGlyph"), Child = area == PairingArea.Tailscale
-                ? TailscaleGlyph() : Icon(area == PairingArea.QrCode ? "\uED14" : "\uE839") };
+            var glyph = new Border { Style = ServiceStyle("AddDeviceGlyph"), Child = Icon(area == PairingArea.QrCode ? "\uED14" : "\uE839") };
             var icon = new Grid { VerticalAlignment = VerticalAlignment.Top };
             icon.Children.Add(glyph);
-            if (area is PairingArea.LocalNetwork or PairingArea.Tailscale)
+            if (area is PairingArea.LocalNetwork)
             {
                 searchOutlines.Add(area, new SearchOutline(icon, ServiceStyle("AddDeviceSearchOutline")));
                 if (searchMotionSettings is null)
@@ -54,7 +53,7 @@ internal sealed partial class PairingWindow
             AutomationProperties.SetHeadingLevel(heading, AutomationHeadingLevel.Level2);
             labels.Children.Add(heading);
             var subtitle = new TextBlock { Style = ServiceStyle("AddDeviceStatus"), TextWrapping = TextWrapping.Wrap };
-            if (area is PairingArea.LocalNetwork or PairingArea.Manual or PairingArea.Tailscale) AutomationProperties.SetLiveSetting(subtitle, AutomationLiveSetting.Polite);
+            if (area is PairingArea.LocalNetwork or PairingArea.Manual) AutomationProperties.SetLiveSetting(subtitle, AutomationLiveSetting.Polite);
             labels.Children.Add(subtitle);
             Grid.SetColumn(labels, 1);
             header.Children.Add(labels);
@@ -81,8 +80,7 @@ internal sealed partial class PairingWindow
             var active = candidates.ToHashSet();
             bool restoreFocus = false;
             foreach (var peer in addDevicePeers.Keys.Where(candidate => !active.Contains(candidate) &&
-                (candidate.Mode == PairingMode.Tailscale ? PairingArea.Tailscale :
-                    candidate.ManualBinding is null ? PairingArea.LocalNetwork : PairingArea.Manual) == area).ToArray())
+                (candidate.ManualBinding is null ? PairingArea.LocalNetwork : PairingArea.Manual) == area).ToArray())
             {
                 var (row, button, info) = addDevicePeers[peer];
                 restoreFocus |= (button is not null && button.FocusState != FocusState.Unfocused) || ReferenceEquals(addDeviceInfo, info) ||
@@ -232,25 +230,6 @@ internal sealed partial class PairingWindow
             return grid;
         }
 
-        private static FrameworkElement TailscaleGlyph()
-        {
-            var mark = new Grid { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
-            for (int index = 0; index < 3; index++)
-            {
-                mark.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(7) });
-                mark.RowDefinitions.Add(new RowDefinition { Height = new GridLength(7) });
-            }
-            for (int row = 0; row < 3; row++)
-            for (int column = 0; column < 3; column++)
-            {
-                var dot = new Microsoft.UI.Xaml.Shapes.Ellipse { Style = ServiceStyle(row == 1 || row == 2 && column == 1
-                    ? "AddDeviceTailDotOn" : "AddDeviceTailDotOff") };
-                Grid.SetRow(dot, row);
-                Grid.SetColumn(dot, column);
-                mark.Children.Add(dot);
-            }
-            AutomationProperties.SetAccessibilityView(mark, AccessibilityView.Raw);
-            return mark;
-        }
+
     }
 }

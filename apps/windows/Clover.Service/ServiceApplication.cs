@@ -10,20 +10,23 @@ namespace Clover.Service;
 public sealed partial class ServiceApplication : Application, IXamlMetadataProvider
 {
     private readonly Microsoft.UI.Xaml.XamlTypeInfo.XamlControlsXamlMetaDataProvider metadata = new();
-    private readonly NativeTrayWindow tray;
+
     private readonly Action<Exception> startupFailed;
+    private readonly Action initializeTray;
     private ResourceDictionary normalTheme = null!;
 
     internal static Color NormalBrushColor(string key) =>
         ((SolidColorBrush)((ServiceApplication)Current).normalTheme[key]).Color;
 
-    private ServiceApplication(NativeTrayWindow tray, Action<Exception> startupFailed)
+    private ServiceApplication(Action initializeTray, Action<Exception> startupFailed)
     {
-        this.tray = tray;
+        this.initializeTray = initializeTray;
         this.startupFailed = startupFailed;
     }
 
-    internal static int Run(NativeTrayWindow tray)
+    internal static int Run(NativeTrayWindow tray) => Run(tray.Initialize);
+
+    internal static int Run(Action initializeTray)
     {
         Exception? failure = null;
         TrayWin32.SetThreadDpiAwarenessContext((nint)(-4)); // per-monitor v2, before creating either window
@@ -31,7 +34,7 @@ public sealed partial class ServiceApplication : Application, IXamlMetadataProvi
         Application.Start(callback =>
         {
             SynchronizationContext.SetSynchronizationContext(new DispatcherQueueSynchronizationContext(DispatcherQueue.GetForCurrentThread()));
-            _ = new ServiceApplication(tray, error => failure = error);
+            _ = new ServiceApplication(initializeTray, error => failure = error);
         });
         if (failure is not null) throw new InvalidOperationException("Couldn't start the Clover Service tray.", failure);
         return 0;
@@ -52,7 +55,7 @@ public sealed partial class ServiceApplication : Application, IXamlMetadataProvi
             var serviceTheme = (ResourceDictionary)XamlReader.Load(reader.ReadToEnd());
             Resources.MergedDictionaries.Add(serviceTheme);
             normalTheme = (ResourceDictionary)serviceTheme.ThemeDictionaries["Default"];
-            tray.Initialize();
+            initializeTray();
         }
         catch (Exception error)
         {

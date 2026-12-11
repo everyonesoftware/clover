@@ -9,12 +9,7 @@ internal sealed record DeviceHardware(string? Model, string? Os, string? Archite
     ushort LogicalProcessors, long StorageTotal, long StorageFree, long Ram, IReadOnlyList<string>? Sensors);
 internal sealed record DeviceRouteOffer(PairingMode Mode, IPAddress Address)
 {
-    internal bool Eligible => Mode switch
-    {
-        PairingMode.Lan => PairingLanScope.TryCreate(Address, 31, 1, out _),
-        PairingMode.Tailscale => PairingNetwork.IsTailscaleDevice(Address),
-        _ => false,
-    };
+    internal bool Eligible => Mode == PairingMode.Lan && PairingLanScope.TryCreate(Address, 31, 1, out _);
 
     internal static IOrderedEnumerable<DeviceRouteOffer> Ordered(IEnumerable<DeviceRouteOffer> items) =>
         items.OrderBy(x => x.Mode == PairingMode.Lan ? 1 : 2)
@@ -57,12 +52,13 @@ internal static class DeviceOverviewWire
             for (int i = 0; i < count; i++)
             {
                 await stream.ReadExactlyAsync(bytes, ct).ConfigureAwait(false);
-                var mode = bytes[0] switch { 1 => PairingMode.Lan, 2 => PairingMode.Tailscale, _ => throw Invalid() };
+                var mode = bytes[0] switch { 1 => PairingMode.Lan, 2 => PairingMode.Retired, _ => throw Invalid() };
                 var option = new DeviceRouteOffer(mode, new IPAddress(bytes.AsSpan(1)));
-                if (!option.Eligible) throw Invalid();
+                if (mode == PairingMode.Lan && !option.Eligible) throw Invalid();
                 offers[i] = option;
             }
             if (offers.Distinct().Count() != count || !offers.SequenceEqual(DeviceRouteOffer.Ordered(offers))) throw Invalid();
+            offers = offers.Where(offer => offer.Mode == PairingMode.Lan).ToArray();
         }
         if (await stream.ReadAsync(header.AsMemory(0, 1), ct).ConfigureAwait(false) != 0) throw Invalid();
         return new(status, status == DeviceOverviewStatus.Snapshot ? Decode(payload) : null, offers);

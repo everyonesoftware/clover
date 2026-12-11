@@ -87,7 +87,7 @@ internal fun receiveRecoveryDatagram(socket: DatagramSocket, bytes: ByteArray, i
 /** One bounded LAN scanner per overview owner. Hints never trigger a TCP dial by themselves. */
 @RequiresApi(29)
 internal class LanRecovery(private val session: ForegroundOverview, private val path: AutomaticLanPath,
-    private val vpn: PairingVpn, private val localPin: String, private val allowedNetwork: (Network) -> Boolean,
+    private val vpn: LanRouteExclusions, private val localPin: String, private val allowedNetwork: (Network) -> Boolean,
     private val collectHints: ((List<SavedConnection>, PairingCancellation, RecoveryHintBatch<Endpoint>) -> Unit)? = null,
     private val allowed: (String) -> Boolean) : AutoCloseable {
     private val sockets = mutableSetOf<DatagramSocket>()

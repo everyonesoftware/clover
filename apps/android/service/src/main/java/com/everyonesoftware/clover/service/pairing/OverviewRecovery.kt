@@ -71,7 +71,7 @@ internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancel
         follow(primary)
         while (true) {
             val (route, scope) = pending.getValue(PairingMode.LAN).removeFirstOrNull()
-                ?: pending.getValue(PairingMode.TAILSCALE).removeFirstOrNull() ?: break
+                ?: break
             val exchange = attempt(route, route !in ordered, scope, independent = true) ?: continue
             if (used == null) {
                 used = route

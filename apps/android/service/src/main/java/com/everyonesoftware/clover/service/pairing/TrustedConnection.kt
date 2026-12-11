@@ -224,7 +224,7 @@ internal object TrustedConnection {
         attempt: (SavedConnection, PairingCancellation) -> Unit): SavedConnection {
         cancellation.check()
         // There is at most one endpoint of each kind in the persisted record.
-        for (mode in listOf(PairingMode.LAN, PairingMode.TAILSCALE)) {
+        for (mode in PairingMode.entries) {
             val route = routes.singleOrNull { it.mode == mode } ?: continue
             try {
                 cancellation.withChild { child -> attempt(route, child) }

@@ -72,7 +72,7 @@ internal static class TrustedConnectionTests
             using (outgoing)
             {
                 int verified = 0;
-                ConnectionRoute offer = new(PairingMode.Tailscale, "100.64.1.8", AutomaticRouteSetup.Port);
+                ConnectionRoute offer = new(PairingMode.Lan, "192.168.1.8", AutomaticRouteSetup.Port);
                 var listening = TrustedConnectionProtocol.ReplyAsync(incoming, host, Network, fp => fp == Fp(join), ct,
                     (stream, token) => AutomaticRouteSetup.ExchangeAsync(stream, true, [offer], (_, _) => Task.CompletedTask, token));
                 var refreshing = TrustedConnectionProtocol.CheckAsync(outgoing, join, Network, Fp(host), ct, refresh:
@@ -145,122 +145,14 @@ internal static class TrustedConnectionTests
 
     private static async Task DualListenersAsync(X509Certificate2 host, X509Certificate2 join, X509Certificate2 stranger)
     {
-        string root = Path.Combine(Path.GetTempPath(), "clover-dual-listener-" + Guid.NewGuid().ToString("N"));
+        string root = Path.Combine(Path.GetTempPath(), "clover-retired-listener-" + Guid.NewGuid().ToString("N"));
         var hostState = new PairingState(root, _ => new X509Certificate2(host));
-        var joinRoot = Path.Combine(root, "joiner");
-        var joinState = new PairingState(joinRoot, _ => new X509Certificate2(join));
-        var network = PairingState.HostedNetworkId(host);
-        var coordinator = new TrustRecord("Coordinator", Fp(host), network, true);
         int index = NetworkInterface.LoopbackInterfaceIndex;
         var lan = new PairingEndpoint(PairingMode.Lan, "fixture-lan", "LAN", new(IPAddress.Parse("127.0.0.2"), 8, index));
-        var tail = new PairingEndpoint(PairingMode.Tailscale, "fixture-tail", "Tailscale", new(IPAddress.Parse("127.0.0.3"), 8, index));
-        using var blocker = new TcpListener(tail.Scope.Address, 0) { ExclusiveAddressUse = true };
-        blocker.Start();
-        int port = ((IPEndPoint)blocker.LocalEndpoint).Port;
-        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(35));
-        var ct = deadline.Token;
-        PairingEndpoint Source(PairingMode mode) => (mode == PairingMode.Lan ? lan : tail) with { Scope = new(IPAddress.Loopback, 8, index) };
-        var lanRoute = new ConnectionRoute(lan.Mode, lan.Scope.Address.ToString(), port);
-        var tailRoute = new ConnectionRoute(tail.Mode, "100.98.1.1", port);
-        var tried = new List<PairingMode>();
-        bool lanAvailable = true;
-        TrustedRoutes Reopen() => new(joinRoot, joinState, (route, selected, identity, peer, token) =>
-        {
-            tried.Add(route.Mode);
-            // Portable loopback fixture: use the real transport, exact-address binding,
-            // scope and TLS with LAN's loopback admission in place of tailnet addressing.
-            var loopbackRoute = route.Mode == PairingMode.Tailscale ? route with { Mode = PairingMode.Lan, Host = tail.Scope.Address.ToString() } : route;
-            return TrustedRouteTransport.CheckAsync(loopbackRoute, selected is null ? null : AsLoopback(selected),
-                identity, peer, _ => route.Mode == PairingMode.Lan && !lanAvailable ? [] : [AsLoopback(Source(route.Mode))], token);
-        });
-        static PairingEndpoint AsLoopback(PairingEndpoint endpoint) => endpoint with { Mode = PairingMode.Lan };
-        static Task<TcpClient> Accept(TcpListener listener, PairingEndpoint endpoint, Func<IReadOnlyList<PairingEndpoint>> current,
-            CancellationToken token) => PairingDiscovery.AcceptSelectedAsync(listener, AsLoopback(endpoint),
-                () => current().Select(AsLoopback).ToArray(), token);
-        Task Host(IReadOnlyList<PairingEndpoint> endpoints, Action ready, CancellationToken token) =>
-            TrustedListener.RunAsync(hostState, endpoints, port, _ => [lan, tail], ready, token, Accept);
-
-        try
-        {
-            hostState.Save(new("Joined PC", Fp(join), network, false), host);
-            joinState.Save(coordinator, join);
-            bool partiallyReady = false;
-            using (var startup = CancellationTokenSource.CreateLinkedTokenSource(ct))
-            {
-                startup.CancelAfter(TimeSpan.FromSeconds(2));
-                await Expect<SocketException>(Host([lan, tail], () => partiallyReady = true, startup.Token));
-            }
-            if (partiallyReady) throw new InvalidOperationException("Must not report Ready if the second listener cannot bind.");
-            await Expect<SocketException>(Connect(lan));
-            blocker.Stop();
-            Console.WriteLine("PASS dual listener startup rolls back the first bind if the second port is occupied");
-
-            await WithHost([lan, tail], async () =>
-            {
-                using (var first = await Connect(lan))
-                {
-                    // A stalled LAN TLS session must not serialize work on the Tailscale listener.
-                    using var fast = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                    fast.CancelAfter(TimeSpan.FromSeconds(4));
-                    if (await Reopen().AddAsync(tail.Mode, tailRoute.Host, port, Source(tail.Mode), fast.Token) != tailRoute)
-                        throw new InvalidOperationException("Tailscale must verify while LAN is stalled.");
-                    // Let the stalled handshake expire before checking that LAN still answers.
-                    byte[] end = new byte[1];
-                    if (await first.GetStream().ReadAsync(end, ct) != 0)
-                        throw new InvalidOperationException("Stalled LAN peer did not expire.");
-                }
-                using (var rejected = await Connect(lan))
-                    await Reject(TrustedConnectionProtocol.CheckAsync(rejected, stranger, network, Fp(host), ct));
-                if (await Reopen().AddAsync(lan.Mode, lanRoute.Host, port, Source(lan.Mode), ct) != lanRoute ||
-                    !Reopen().List().Routes.ToHashSet().SetEquals([lanRoute, tailRoute]))
-                    throw new InvalidOperationException("Both authenticated routes must save and reopen after peer failures.");
-                tried.Clear();
-                if (await Reopen().TestAsync(ct) != lanRoute || !tried.SequenceEqual([PairingMode.Lan]))
-                    throw new InvalidOperationException("LAN must win when both stored routes are reachable.");
-                tried.Clear();
-                lanAvailable = false;
-                if (await Reopen().TestAsync(ct) != tailRoute || !tried.SequenceEqual([PairingMode.Lan, PairingMode.Tailscale]))
-                    throw new InvalidOperationException("A paired device that loses its LAN adapter must reach the same dual host on its second route.");
-                lanAvailable = true;
-            });
-            await Expect<SocketException>(Connect(lan));
-            await Expect<SocketException>(Connect(tail));
-            Console.WriteLine("PASS both exact-address listeners answer on the same port; a stalled or rejected peer does not close the offer; cancellation closes both");
-
-            await WithHost([tail], async () =>
-            {
-                tried.Clear();
-                if (await Reopen().TestAsync(ct) != tailRoute || !tried.SequenceEqual([PairingMode.Lan, PairingMode.Tailscale]))
-                    throw new InvalidOperationException("Stored routes must fall back automatically after real LAN socket refusal.");
-            });
-            Console.WriteLine("PASS reopened saved routes fall back from real LAN socket refusal to authenticated Tailscale fixture");
-        }
-        finally { if (Directory.Exists(root)) Directory.Delete(root, recursive: true); }
-
-        async Task<TcpClient> Connect(PairingEndpoint endpoint)
-        {
-            var client = new TcpClient(new IPEndPoint(IPAddress.Loopback, 0));
-            try { await client.ConnectAsync(endpoint.Scope.Address, port, ct); return client; }
-            catch { client.Dispose(); throw; }
-        }
-
-        async Task WithHost(IReadOnlyList<PairingEndpoint> endpoints, Func<Task> probe)
-        {
-            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var task = Host(endpoints, () => ready.SetResult(), lifetime.Token);
-            try
-            {
-                await await Task.WhenAny(task, ready.Task).WaitAsync(ct);
-                await probe();
-            }
-            finally
-            {
-                await lifetime.CancelAsync();
-                try { await task; }
-                catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
-            }
-        }
+        await Expect<ArgumentException>(TrustedListener.RunAsync(hostState, [lan with { Mode = PairingMode.Retired }], 48553,
+            _ => throw new InvalidOperationException("Unsupported mode consulted the adapter inventory."),
+            () => throw new InvalidOperationException("Unsupported mode reported an open listener."), default));
+        Console.WriteLine("PASS a retired mode cannot open a trusted listener");
     }
 
     private static async Task ListenerAsync(X509Certificate2 host, X509Certificate2 join, X509Certificate2 stranger)

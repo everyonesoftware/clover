@@ -22,16 +22,14 @@ class PeerExchangeTest {
     @Test fun compatiblePeersExchangeRoutesOnlyAfterBothSaves() {
         val saved = CountDownLatch(2)
         val completed = CountDownLatch(2)
-        val hint = InetAddress.getByName("100.64.1.7")
+
         val (receiverError, initiatorError) = exchange(
             receiverConfirm = { true }, initiatorConfirm = { true },
             receiverSave = { saved.countDown() }, initiatorSave = { saved.countDown() },
             receiverRoutes = { input, output, phase ->
                 assertEquals(0L, saved.count)
-                AutomaticRouteSetup.peer(input, output, phase, receiver = true, localHint = null, open = {
-                    assertEquals(hint, it)
-                    emptyList()
-                }, probe = { _, _ -> error("Hint is not a route offer") }, checkControl = {})
+                AutomaticRouteSetup.peer(input, output, phase, receiver = true, open = { emptyList() },
+                    probe = { _, _ -> error("Hint is not a route offer") }, checkControl = {})
                 completed.countDown()
             },
             initiatorRoutes = { input, output, phase ->
@@ -80,15 +78,14 @@ class PeerExchangeTest {
                 receiverSave = { assertEquals(emptyNetwork, it.networkId); saves.countDown() },
                 initiatorSave = { assertEquals(emptyNetwork, it.networkId); saves.countDown() },
                 receiverRoutes = { input, output, phase ->
-                    val hint = InetAddress.getByName("192.168.1.10")
                     assertEquals(0L, saves.count)
-                    assertNull(exchangePeerLanHint(input, output, hint))
-                    AutomaticRouteSetup.peer(input, output, phase, true, null, { emptyList() }, { _, _ -> error("No probe") }, {})
+                    exchangePeerQrCompatibilityHint(input, output)
+                    AutomaticRouteSetup.peer(input, output, phase, true, { emptyList() }, { _, _ -> error("No probe") }, {})
                     done.countDown()
                 }, initiatorRoutes = { input, output, _ ->
-                    output.write("4C00000000".unhex())
+                    output.write("4CC0A8010A".unhex())
                     output.flush()
-                    assertArrayEquals("4CC0A8010A".unhex(), input.readNBytes(5))
+                    assertArrayEquals("4C00000000".unhex(), input.readNBytes(5))
                     output.write("4800000000".unhex()); output.flush()
                     assertArrayEquals("48000000005200".unhex(), input.readNBytes(7))
                     output.write("5200".unhex()); output.flush()
@@ -189,14 +186,14 @@ class PeerExchangeTest {
                 val (receiverError, initiatorError) = exchange(
                     receiverConfirm = { true }, initiatorConfirm = { true }, receiverSave = {}, initiatorSave = {},
                     receiverRoutes = { input, output, phase ->
-                        val result = AutomaticRouteSetup.peer(input, output, phase, receiver = true, localHint = null,
+                        val result = AutomaticRouteSetup.peer(input, output, phase, receiver = true,
                             open = { listOf(receive) }, probe = { route, cancel ->
                                 assertEquals(initiatorRoute, route)
                                 request.verify(receiver, peer(initiator), cancel)
                             }, checkControl = {})
                         assertEquals(listOf(initiatorRoute), result.verified)
                     }, initiatorRoutes = { input, output, phase ->
-                        val result = AutomaticRouteSetup.peer(input, output, phase, receiver = false, localHint = null,
+                        val result = AutomaticRouteSetup.peer(input, output, phase, receiver = false,
                             open = { listOf(request) }, probe = { route, cancel ->
                                 assertEquals(receiverRoute, route)
                                 receive.verify(initiator, peer(receiver), cancel)

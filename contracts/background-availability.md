@@ -13,7 +13,7 @@ Background availability changes who owns existing scoped networking, not what a 
 
 - The background owner starts a recovery round on startup and after a material local network change, without waiting for Devices to open. Retire the old scope at the first change notification, then coalesce the burst before reopening scoped listeners and recovery.
 - Continue bounded recovery rounds even when only the remote peer changed networks. Start with a two-second retry delay and back off to a sixty-second delay between rounds; these delays are scheduling policy, not a reconnection deadline. Rotate bounded batches across enrolled peers. A new scope starts at the quick cadence again; retiring the owner cancels pending work.
-- A LAN discovery response is only an address hint. Verify new routes with the current pairing identity and exact LAN scope before publishing. Do not treat the old address, a discovery response, or a previously saved route as proof of current reachability. A working Tailscale path is optional and must not be required for LAN rediscovery. This does not change introduced-peer protocols or authorize any new pairing.
+- A LAN discovery response is only an address hint. Verify new routes with the current pairing identity and exact LAN scope before publishing. Do not treat the old address, a discovery response, or a previously saved route as proof of current reachability. LAN rediscovery does not rely on another transport, change introduced-peer protocols, or authorize any new pairing.
 
 ## Incoming introduced requests
 

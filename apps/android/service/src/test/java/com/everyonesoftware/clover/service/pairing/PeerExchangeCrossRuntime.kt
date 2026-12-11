@@ -28,8 +28,8 @@ internal object PeerExchangeCrossRuntime {
             val cancellation = PairingCancellation()
             val routes: PeerRouteExchange? = if (args.size == 4) ({ source, sink, phase ->
                 check(saved != null)
-                if (qr) exchangePeerLanHint(source, sink, null)
-                val result = AutomaticRouteSetup.peer(source, sink, phase, receiver, localHint = null,
+                if (qr) exchangePeerQrCompatibilityHint(source, sink)
+                val result = AutomaticRouteSetup.peer(source, sink, phase, receiver,
                     open = { emptyList() }, probe = { _, _ -> throw ConnectionUnavailable() }, checkControl = {})
                 check(result.verified.isEmpty())
                 completed = true

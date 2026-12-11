@@ -104,7 +104,7 @@ internal sealed partial class PairingManager
     {
         var candidates = new List<PairingEndpoint>(2);
         Add(PairingMode.Lan);
-        Add(PairingMode.Tailscale);
+
         return candidates;
 
         void Add(PairingMode mode)

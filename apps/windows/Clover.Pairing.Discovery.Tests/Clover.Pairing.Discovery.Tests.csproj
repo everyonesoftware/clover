@@ -12,6 +12,5 @@
     <Compile Include="../Clover.Service/Pairing/PairingLan*.cs" Link="%(Filename)%(Extension)" />
     <Compile Include="../Clover.Service/Pairing/PairingNetwork.cs" Link="PairingNetwork.cs" />
     <Compile Include="../Clover.Service/Pairing/WindowsPairingIngress.cs" Link="WindowsPairingIngress.cs" />
-    <Compile Include="../Clover.Service/Pairing/PairingTailscale*.cs" Link="%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

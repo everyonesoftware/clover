@@ -43,7 +43,6 @@ internal static partial class MeshHarness
             await PairAsync(other, admin, ct);
             admin.SaveRoute(member, PairingMode.Lan, member.Address.ToString(), ct);
             admin.SaveRoute(other, PairingMode.Lan, other.Address.ToString(), ct);
-            member.SaveRoute(admin, PairingMode.Tailscale, "100.99.12.8", ct);
             Check(memberMesh.JoinChoices(ct).Count == 0);
             member.SaveRoute(admin, PairingMode.Lan, admin.Address.ToString(), ct);
             other.SaveRoute(admin, PairingMode.Lan, admin.Address.ToString(), ct);

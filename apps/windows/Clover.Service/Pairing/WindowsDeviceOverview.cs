@@ -90,7 +90,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     {
         bool changed = false;
         PairingEndpoint[] desired = admissions.Count == 0 ? [] :
-            Current(PairingMode.Tailscale).Concat(Current(PairingMode.Lan)).Where(Isolated).Take(MaxListeners).ToArray();
+            Current(PairingMode.Lan).Where(Isolated).Take(MaxListeners).ToArray();
         foreach (var (endpoint, listener) in listeners.ToArray())
         {
             if (listener.IsListening && desired.Any(e => PairingNetwork.SameEndpoint(e, endpoint))) continue;
@@ -188,7 +188,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         async Task<DeviceOverviewReply?> ReadSaved(IReadOnlyList<ConnectionRoute> candidates, bool allowReverified = false)
         {
             var phase = new HashSet<(PairingMode, string)>();
-            foreach (var route in candidates.OrderBy(r => r.Mode).ThenByDescending(r => r.OverviewOnly))
+            foreach (var route in candidates.Where(r => r.Mode == PairingMode.Lan).OrderByDescending(r => r.OverviewOnly))
             {
                 ct.ThrowIfCancellationRequested();
                 var target = (route.Mode, route.Host);
@@ -283,8 +283,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             IReadOnlyList<PairingLanScope> Scopes()
             {
                 var current = network.Current(route.Mode).Where(e => candidates.Any(o => PairingNetwork.SameEndpoint(o, e))).ToArray();
-                if (route.Mode == PairingMode.Tailscale && current.Length != 1) return [];
-                if (strict || route.Mode == PairingMode.Tailscale)
+                if (strict)
                     return IPAddress.TryParse(route.Host, out var target)
                         ? current.Where(e => InScope(e, target, current, strict)).Select(e => e.Scope).ToArray() : [];
                 return current.Select(e => e.Scope).ToArray();
@@ -475,7 +474,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     private bool InScope(PairingEndpoint endpoint, IPAddress peer, IReadOnlyList<PairingEndpoint> current, bool strict = false) =>
         PairingNetwork.AllowsPeer(endpoint, endpoint.Scope.Address, peer, current) &&
         network.UsesBestInterface(endpoint.Scope.InterfaceIndex, peer) &&
-        (!strict && endpoint.Mode != PairingMode.Tailscale || network.UsesExactRoute(endpoint.Scope, peer));
+        (!strict || network.UsesExactRoute(endpoint.Scope, peer));
 
     private DeviceHardware? Collect()
     {

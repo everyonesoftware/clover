@@ -170,7 +170,8 @@ test('the parsed tray contains only the Clover launcher, divider and Quit action
   `);
   assert.match(output, /TRAY_APPEARANCE_PARSED/);
   const app = read('apps/windows/Clover.Service/ServiceApplication.cs');
-  assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Clover\.Service\.ServiceTheme\.xaml[\s\S]*?var serviceTheme = \(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\);\s*Resources\.MergedDictionaries\.Add\(serviceTheme\);[\s\S]*?tray\.Initialize\(\)/);
+  assert.match(app, /Run\(NativeTrayWindow tray\) => Run\(tray\.Initialize\)/);
+  assert.match(app, /Resources\.MergedDictionaries\.Add\(new XamlControlsResources\(\)\);[\s\S]*?Clover\.Service\.ServiceTheme\.xaml[\s\S]*?var serviceTheme = \(ResourceDictionary\)XamlReader\.Load\(reader\.ReadToEnd\(\)\);\s*Resources\.MergedDictionaries\.Add\(serviceTheme\);[\s\S]*?initializeTray\(\)/);
 });
 
 test('OS session shutdown drains within its handler rather than posting an asynchronous quit', () => {
@@ -222,8 +223,9 @@ test('tray registration and Explorer retry are gated by readiness; lifecycle err
 
 test('Devices routes through the native tray and closes when the service stops', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  assert.match(tray, /view\.OpenClover\.Click[^\n]+OpenClover\(anchor\)/);
-  assert.match(tray, /private void OpenClover\(Point point\)[\s\S]*?popup \?\?= CreatePopup\(\);\s*pairingWindow\.Show\(point\);\s*Hide\(\);/);
+  assert.match(tray, /view\.OpenClover\.Click[^\n]+QueueOpenClover\(anchor\)/);
+  assert.match(tray, /private void QueueOpenClover\(Point point\)[\s\S]*?devicesActivationPending[^\n]*return;\s*(?:\/\/[^\n]*\n\s*)*devicesActivationPending = true;\s*if \(DispatcherQueue\.GetForCurrentThread\(\)\.TryEnqueue\(\(\) =>\s*\{\s*try \{ if \(!disposed\) OpenClover\(point\); \}\s*finally \{ devicesActivationPending = false; \}/);
+  assert.match(tray, /private void OpenClover\(Point point\)[\s\S]*?popup \?\?= CreatePopup\(\);\s*Hide\(\);\s*pairingWindow\.Show\(point\);/);
   assert.match(tray, /if \(!CanShowTray\)[\s\S]*?pairingWindow\.Close\(\)/);
   assert.match(tray, /quitting = true;\s*try \{ Refresh\(\); \}/);
 });
@@ -232,7 +234,7 @@ test('the native tray opens Devices and the context menu through distinct action
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
   assert.match(tray, /TrayPolicy\.Activate\(wParam, lParam,/);
   assert.match(tray, /case TrayActivation\.Show:[\s\S]*?Show\(point\.X, point\.Y\);\s*break;/);
-  assert.match(tray, /case TrayActivation\.OpenClover:\s*OpenClover\(/);
+  assert.match(tray, /case TrayActivation\.OpenClover:\s*QueueOpenClover\(/);
   assert.match(tray, /GetForegroundWindow\(\) != target\) \{ Hide\(\); return; \}/);
   assert.doesNotMatch(tray, /x\s*=\s*rect\.Right|y\s*=\s*rect\.Bottom|callback\.Code\s*[!=]=\s*WM_CONTEXTMENU/);
 });

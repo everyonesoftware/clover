@@ -100,32 +100,32 @@ class OverviewRouteTest {
         val store = ConnectionStore(context)
         val first = SavedConnection(PairingMode.LAN, "192.168.40.2", DeviceOverview.PORT)
         val second = first.copy(host = "192.168.40.3")
-        val tail = SavedConnection(PairingMode.TAILSCALE, "100.101.0.87", DeviceOverview.PORT)
+        val third = first.copy(host = "192.168.40.5")
         fun save(session: ForegroundOverview, route: SavedConnection) = trust.withCurrent(enrollment, identify) {
             store.recover(enrollment, route, PairingCancellation(), session::publish)
         }
         val surface = ForegroundOverview()
         try {
             save(surface, first)
-            save(surface, tail)
+            save(surface, third)
             save(surface, second)
             val reopened = ConnectionStore(context)
-            assertEquals(listOf(second, first, tail), reopened.readRecovery(enrollment))
+            assertEquals(listOf(second, third, first), reopened.readRecovery(enrollment))
             assertTrue(reopened.readRecovery(otherEnrollment).isEmpty())
             // Rechecking a learned fallback must re-read the published routes at the final gate
             // without discarding the staged promotion.
             trust.withCurrent(enrollment, identify) {
                 reopened.recover(enrollment, first, PairingCancellation()) { commit ->
                     surface.publish {
-                        assertEquals(listOf(second, first, tail), reopened.readRecovery(enrollment))
+                        assertEquals(listOf(second, third, first), reopened.readRecovery(enrollment))
                         commit()
                     }
                 }
             }
-            assertEquals(listOf(first, second, tail), ConnectionStore(context).readRecovery(enrollment))
+            assertEquals(listOf(first, second, third), ConnectionStore(context).readRecovery(enrollment))
             surface.retire()()
             assertThrows(ConnectionRejected::class.java) { save(surface, first.copy(host = "192.168.40.4")) }
-            assertEquals(listOf(first, second, tail), ConnectionStore(context).readRecovery(enrollment))
+            assertEquals(listOf(first, second, third), ConnectionStore(context).readRecovery(enrollment))
             // Leave the old route bytes on disk intentionally and enrol the same leaf again.
             trust.remove(identify, peer.fingerprint)
             val renewed = trust.save(identify(), peer, null)
@@ -200,7 +200,7 @@ class OverviewRouteTest {
 
     @Test fun disjointRecoveryCohortsShareTheRateLimitButNotTheirCoverage() = withFixture { context ->
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        val vpn = PairingVpn(cm)
+        val vpn = LanRouteExclusions(cm)
         val lan = AutomaticLanPath(cm, vpn)
         val (remote, scope) = onLinkGateway(context)
         val binding = lan.bindings().single { it.matches(scope) }
@@ -255,14 +255,13 @@ class OverviewRouteTest {
         assertFalse(context.noBackupFilesDir.listFiles().orEmpty().any { it.name.endsWith(".stage") })
     }
 
-    @Test fun savedLanHostnameTargetsOverviewPortWithoutEnablingTailnetNames() = withFixture { context ->
+    @Test fun savedLanHostnameUsesOnlyScopedOverviewDns() = withFixture { context ->
         val pairing = AndroidPairing(context)
         val route = SavedConnection(PairingMode.LAN, "peer.example.test", 48553)
         val target = requireNotNull(pairing.overviewTarget(route))
         assertEquals(route.host, target.host)
         assertEquals(DeviceOverview.PORT, target.port)
         assertNull(target.address)
-        assertNull(pairing.overviewTarget(route.copy(mode = PairingMode.TAILSCALE)))
         val (remote, scope) = onLinkGateway(context)
         val result = pairing.resolveOverviewLan(target, PairingCancellation()) { network, host ->
             assertEquals(route.host, host)
@@ -270,16 +269,11 @@ class OverviewRouteTest {
             if (network == scope.network) arrayOf(offLink, remote) else arrayOf(offLink)
         }
         assertEquals(remote to scope, result)
-        assertThrows(ConnectionUnavailable::class.java) {
-            pairing.resolveOverviewLan(route.copy(mode = PairingMode.TAILSCALE).target(), PairingCancellation()) { _, _ ->
-                error("A saved Tailscale hostname must not reach DNS")
-            }
-        }
     }
 
     private fun onLinkGateway(context: Context): Pair<InetAddress, AutomaticLanPath.Scope> {
         val cm = context.getSystemService(ConnectivityManager::class.java)
-        val lan = AutomaticLanPath(cm, PairingVpn(cm))
+        val lan = AutomaticLanPath(cm, LanRouteExclusions(cm))
         // The emulator gate provisions Wi-Fi. Use its actual gateway, not a hard-coded subnet or interface.
         return cm.activeNetwork?.let(cm::getLinkProperties)?.routes.orEmpty()
             .mapNotNull { route -> route.gateway?.let { address -> lan.select(address)?.let { address to it } } }

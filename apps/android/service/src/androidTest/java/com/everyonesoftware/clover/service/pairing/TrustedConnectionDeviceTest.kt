@@ -25,17 +25,15 @@ class TrustedConnectionDeviceTest {
                 val cancelled = PairingCancellation().apply { cancel() }
                 assertThrows(CancellationException::class.java) { pairing.addConnection(peer, lan, cancelled) }
                 assertEquals(previous, pairing.routes(peer))
-                args.getString("trustedTailscale")?.let {
-                    pairing.addConnection(peer, target("trustedTailscale", PairingMode.TAILSCALE), PairingCancellation())
-                }
+
                 val saved = pairing.addConnection(peer, lan, PairingCancellation())
                 assertEquals(SavedConnection(PairingMode.LAN, lan.host, lan.port), saved)
                 assertEquals(saved, pairing.checkConnection(peer, PairingCancellation()))
                 assertEquals(saved, AndroidPairing(context).routes(peer).single { it.mode == PairingMode.LAN })
             }
-            "fallback" -> {
-                assertEquals(setOf(PairingMode.LAN, PairingMode.TAILSCALE), previous.map { it.mode }.toSet())
-                assertEquals(previous.single { it.mode == PairingMode.TAILSCALE }, pairing.checkConnection(peer, PairingCancellation()))
+            "unavailable" -> {
+                assertThrows(ConnectionUnavailable::class.java) { pairing.checkConnection(peer, PairingCancellation()) }
+                assertEquals(previous, pairing.routes(peer))
             }
             "reject" -> {
                 assertThrows(ConnectionRejected::class.java) { pairing.checkConnection(peer, PairingCancellation()) }

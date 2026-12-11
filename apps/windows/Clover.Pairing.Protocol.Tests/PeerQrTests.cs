@@ -16,7 +16,8 @@ internal static partial class PeerQrTests
             $"clover-peer-qr-v1:{fingerprint ?? pin}:{expiry ?? now.ToUnixTimeSeconds() + 120}:{secret}:{endpoints}";
         const string valid = "L@192.168.1.10@48553,T@100.64.1.2@48553";
         using var qr = PeerQrInvitation.Parse(Code(valid), now);
-        Check(qr.Fingerprint == pin && qr.Endpoints.Count == 2, "canonical invitation did not round trip");
+        Check(qr.Fingerprint == pin && qr.Endpoints is [{ Mode: PairingMode.Lan } endpoint] && endpoint.Address.Equals(IPAddress.Parse("192.168.1.10")),
+            "Mixed invitation must retain the LAN record and no retired record.");
         foreach (var bad in new[] { "", "L@127.0.0.1@1", "L@8.8.8.8@1", "T@192.168.1.1@1", "L@100.64.1.2@1",
             "T@100.100.100.100@1", "L@192.168.01.1@1", "L@192.168.1.1@01", "L@192.168.1.1@65536",
             "T@host@1", "L@192.168.1.1@1,L@192.168.1.1@1", "L@192.168.1.1@1\n" })
@@ -64,7 +65,7 @@ internal static partial class PeerQrTests
     private static void ScopeChangesBetweenPolls()
     {
         PairingEndpoint accepting = new(PairingMode.Lan, "lan", "LAN", new(IPAddress.Parse("192.168.1.10"), 24, 1));
-        PairingEndpoint other = new(PairingMode.Tailscale, "tail", "Tailscale", new(IPAddress.Parse("100.64.1.2"), 32, 2));
+        PairingEndpoint other = new(PairingMode.Lan, "other", "Ethernet", new(IPAddress.Parse("192.168.2.2"), 24, 2));
         PairingEndpoint[] advertised = [accepting, other];
         var offer = new TaskCompletionSource<Task>(TaskCreationOptions.RunContinuationsAsynchronously);
         bool otherLive = true;

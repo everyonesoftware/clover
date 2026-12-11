@@ -30,9 +30,9 @@ PeerEnrollmentWindowTests.Run();
 
 foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
 {
-    (new(1, 2, true, RouteVerification.Verified, RouteVerification.AuthenticationRejected), "LAN: verified and saved. Tailscale: authentication rejected."),
-    (new(0, 1, true, RouteVerification.Unavailable), "LAN: unavailable. Tailscale: not offered."),
-    (new(2, 2, true, RouteVerification.Verified, RouteVerification.Verified), null),
+    (new(0, 1, true, RouteVerification.AuthenticationRejected), "LAN: authentication rejected."),
+    (new(0, 1, true, RouteVerification.Unavailable), "LAN: unavailable."),
+    (new(1, 1, true, RouteVerification.Verified), null),
 })
 {
     var peer = new PairedDevice("Studio PC", true);
@@ -51,17 +51,16 @@ foreach (var (outcome, notice) in new (PairingRouteOutcome, string?)[]
     view.Select(TestPairingView.PeersName, 1);
     Dispatch();
     view.Click("Refresh routes");
-    view.Click("Manual LAN");
     Dispatch();
     view.EnterText("Host name, IPv4 or Clover endpoint", "192.168.1.50");
     view.Click("Refresh routes");
     Dispatch();
     Dispatch();
-    if (notice is not null ? !view.HasText(notice) || !view.HasText("Existing routes for other modes were kept.")
+    if (notice is not null ? !view.HasText(notice) || !view.HasText("Existing routes were kept.")
         : view.HasText("verified and saved") || view.HasText("Refresh complete"))
-        throw new Exception($"Explicit refresh must show mixed outcomes without a routine success banner (expected {notice}).");
+        throw new Exception($"Explicit refresh must show LAN outcomes without a routine success banner (expected {notice}).");
 }
-Console.WriteLine("Refresh shows mixed per-transport outcomes and no routine success banner.");
+Console.WriteLine("Refresh shows LAN verification outcomes and no routine success banner.");
 
 {
     var manager = new PairingManager();
@@ -243,10 +242,9 @@ foreach (bool host in new[] { true, false })
     var manager = new PairingManager { Devices = [new("Studio PC", !host)] };
     var lan = new PairingEndpoint(PairingMode.Lan, "fixture", "LAN", new(IPAddress.Parse("192.168.1.100"), 24, 1));
     var ethernet = new PairingEndpoint(PairingMode.Lan, "ethernet", "Ethernet", new(IPAddress.Parse("192.168.2.100"), 24, 2));
-    var tail = new PairingEndpoint(PairingMode.Tailscale, "tail", "Tailscale", new(IPAddress.Parse("100.123.7.2"), 32, 9));
     using var queue = new BlockingCollection<Action>();
     var view = new TestPairingView();
-    using var window = new PairingWindowController(manager, view, queue.Add, () => true, mode => mode == PairingMode.Lan ? [lan, ethernet] : [tail]);
+    using var window = new PairingWindowController(manager, view, queue.Add, () => true, mode => mode == PairingMode.Lan ? [lan, ethernet] : []);
     void Dispatch()
     {
         if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing trusted UI callback");
@@ -259,7 +257,6 @@ foreach (bool host in new[] { true, false })
     if (host)
     {
         view.Click("Open trusted listener");
-        view.Click("Manual LAN");
         Dispatch();
         view.EnterText("TCP port", "50453");
         view.Click("Open listener");
@@ -278,17 +275,9 @@ foreach (bool host in new[] { true, false })
         if (!view.HasText("Studio PC") || !view.Disabled("Test connections") || !view.HasText("Add Device"))
             throw new Exception("No routes on joined coordinator yet");
         view.Click("Add connection");
-        if (!view.HasText("Manual LAN") || !view.HasText("Tailscale"))
-            throw new Exception("Adding a route must require an explicit transport choice.");
-        view.Click("Tailscale");
         Dispatch();
-        view.EnterText("Tailscale IPv4 or Clover endpoint", "clover-peer.example.test");
-        view.Click("Verify and save");
-        if (manager.RouteRequest is not null || !view.HasText("Tailscale connections do not resolve hostnames."))
-            throw new Exception("A name entered in Tailscale mode must be rejected without starting a check.");
-        view.Click("Back");
-        view.Click("Manual LAN");
-        Dispatch();
+        if (!view.HasText("Add LAN connection") || !view.HasText("Host name, IPv4 or Clover endpoint"))
+            throw new Exception("Add connection must open the scoped LAN endpoint form.");
         view.Select(TestPairingView.Adapters, 1);
         view.EnterText("Host name, IPv4 or Clover endpoint", "clover://clover-peer.example.test:50453");
         view.Click("Verify and save");
@@ -316,14 +305,13 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
     var manager = new PairingManager { Devices = [new("Paired laptop", false)], HoldListenerReady = true };
     var lan = new PairingEndpoint(PairingMode.Lan, "wifi", "Wi-Fi", new(IPAddress.Parse("192.168.1.100"), 24, 1));
     var otherLan = lan with { AdapterId = "ethernet", Name = "Ethernet", Scope = new(IPAddress.Parse("192.168.2.100"), 24, 2) };
-    var tail = new PairingEndpoint(PairingMode.Tailscale, "tail", "Tailscale", new(IPAddress.Parse("100.123.7.2"), 32, 9));
     using var queue = new BlockingCollection<Action>();
     var view = new TestPairingView();
     using var window = new PairingWindowController(manager, view, queue.Add, () => true,
-        mode => mode == PairingMode.Lan ? [lan, otherLan] : outcome != "missing adapter" ? [tail] : []);
+        mode => mode == PairingMode.Lan && outcome != "missing adapter" ? [lan, otherLan] : []);
     void Dispatch()
     {
-        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing dual listener UI callback");
+        if (!queue.TryTake(out var next, TimeSpan.FromSeconds(5))) throw new Exception("Missing LAN listener UI callback");
         next();
     }
     window.Open();
@@ -331,100 +319,41 @@ foreach (string outcome in new[] { "cancel", "expire", "bind failure", "missing 
     view.Select(TestPairingView.PeersName, 1);
     Dispatch(); // Read the selected device's routes before opening the listener picker.
     view.Click("Open trusted listener");
-    view.Click("LAN and Tailscale");
     Dispatch();
     if (outcome == "missing adapter")
     {
-        if (!view.Disabled("Open listener") || !view.HasText("No unique Tailscale") || manager.ListenerBatch is not null)
-            throw new Exception("Dual mode must not silently open only LAN.");
+        if (!view.Disabled("Open listener") || !view.HasText("No eligible LAN adapter") || manager.ListenerBatch is not null)
+            throw new Exception("Missing LAN scope must not open a listener.");
         continue;
     }
-    view.Select("LAN adapter and IPv4 address", 1);
+    view.Select(TestPairingView.Adapters, 1);
     view.EnterText("TCP port", "70000");
     view.Click("Open listener");
     if (manager.ListenerBatch is not null || !view.HasText("Enter a TCP port"))
-        throw new Exception("Invalid dual listener port must not start either listener.");
+        throw new Exception("Invalid LAN listener port must not start either listener.");
     view.EnterText("TCP port", "50455");
     view.Click("Open listener");
-    if (manager.ListenerBatch is not { } opened || !opened.Endpoints.SequenceEqual([otherLan, tail]) || opened.Port != 50455 ||
-        !view.HasText("192.168.2.100") || !view.HasText("100.123.7.2") || !view.HasText("TCP port: 50455") ||
-        view.HasText("Listeners are open") || manager.UpdatePeers is not null)
+    if (manager.ListenerBatch is not { } opened || !opened.Endpoints.SequenceEqual([otherLan]) || opened.Port != 50455 ||
+        !view.HasText("192.168.2.100") || !view.HasText("TCP port: 50455") ||
+        view.HasText("Listener is open") || manager.UpdatePeers is not null)
         throw new Exception("Only the selected adapter per transport and the shared port should open; wait for Ready.");
     if (outcome == "bind failure") manager.ListenerReady.SetException(new System.Net.Sockets.SocketException());
     else
     {
         manager.ListenerReady.SetResult();
         Dispatch();
-        if (!view.HasText("Listeners are open")) throw new Exception("Dual listener did not show Ready.");
-        if (outcome == "cancel") view.Click("Close listeners");
+        if (!view.HasText("Listener is open")) throw new Exception("LAN listener did not show Ready.");
+        if (outcome == "cancel") view.Click("Close listener");
         else manager.ListenerCompletion.SetException(new TimeoutException());
     }
     Dispatch();
     Dispatch();
-    if (outcome == "cancel" && (!manager.ConnectionToken.IsCancellationRequested || !view.HasText("Trusted listeners closed")) ||
-        outcome == "expire" && !view.HasText("Trusted listeners expired") ||
-        outcome == "bind failure" && (!view.HasText("Neither is open") || view.HasText("Listeners are open")))
-        throw new Exception($"The window must report the outcome for both listeners: {outcome}.");
+    if (outcome == "cancel" && (!manager.ConnectionToken.IsCancellationRequested || !view.HasText("Trusted listener closed")) ||
+        outcome == "expire" && !view.HasText("Trusted listener expired") ||
+        outcome == "bind failure" && (!view.HasText("Couldn't open") || view.HasText("Listener is open")))
+        throw new Exception($"The window must report the listener outcome: {outcome}.");
 }
-Console.WriteLine("PASS controller handlers select one endpoint of each mode, require both, and report bind failure, closure and expiration");
-foreach (bool host in new[] { false, true })
-{
-    var peer = new PairedDevice("Paired Tailnet PC", !host);
-    var manager = new PairingManager { Devices = [peer] };
-    var tailscale = new PairingEndpoint(PairingMode.Tailscale, "fixture", "Tailscale", new(IPAddress.Parse("100.123.7.2"), 32, 9));
-    using var queue = new BlockingCollection<Action>();
-    var view = new TestPairingView();
-    using var window = new PairingWindowController(manager, view, queue.Add, () => true, mode => mode == PairingMode.Tailscale ? [tailscale] : []);
-    void Dispatch()
-    {
-        if (!queue.TryTake(out var loaded, TimeSpan.FromSeconds(5))) throw new Exception("Missing window callback");
-        loaded();
-    }
-    window.Open();
-    Dispatch();
-    view.Select(TestPairingView.PeersName, 1);
-    Dispatch();
-    view.Click(host ? "Open trusted listener" : "Add connection");
-    if (!view.HasText("Tailscale") || manager.UpdatePeers is not null)
-        throw new Exception("Saved connection modes must offer explicit Tailscale without triggering enrollment discovery");
-    view.Click("Tailscale");
-    Dispatch();
-    if (view.HasText("Scan again") || !view.HasText("Tailscale IPv4") || view.HasText("MagicDNS"))
-        throw new Exception("Tailscale should have only manual entry and no nearby scan");
-    string start = host ? "Open listener" : "Verify and save";
-    view.EnterText("TCP port", "123456");
-    view.Click(start);
-    if (manager.ListenerBatch is not null || manager.RouteRequest is not null || !view.HasText("Enter a TCP port"))
-        throw new Exception("Invalid separate port must not start a trusted operation");
-    view.EnterText("TCP port", "50000");
-    string? input = host ? null : "clover://100.98.1.1:51000";
-    if (input is not null)
-    {
-        view.EnterText("Tailscale IPv4 or Clover endpoint", "host.tail.example");
-        view.Click(start);
-        if (manager.RouteRequest is not null || !view.HasText("Tailscale device IPv4"))
-            throw new Exception("Tailscale hostname must be rejected before starting a trusted route check");
-        view.EnterText("Tailscale IPv4 or Clover endpoint", input);
-        view.Click(start);
-        if (manager.RouteRequest is not null || !view.HasText("ports must match"))
-            throw new Exception("Conflicting ports must not start a trusted route check");
-        view.EnterText("TCP port", "");
-    }
-    view.Click(start);
-    Dispatch();
-    if (host)
-    {
-        if (manager.ListenerBatch is not { Port: 50000 } batch || !batch.Endpoints.SequenceEqual([tailscale]) ||
-            !view.HasText("100.123.7.2") || !view.HasText("TCP port: 50000"))
-            throw new Exception("The trusted listener must show the actual selected address and custom port");
-        view.Click("Close listener");
-        Dispatch();
-    }
-    else if (manager.RouteRequest != (peer, tailscale) ||
-        manager.Routes.Single() != new ConnectionRoute(PairingMode.Tailscale, "100.98.1.1", 51000))
-        throw new Exception("Saved route must use the selected adapter and port for the existing peer");
-}
-Console.WriteLine("Trusted Tailscale adapter selection and endpoint validation passed without starting enrollment.");
+Console.WriteLine("PASS controller handlers select one LAN endpoint and report bind failure, closure and expiration");
 var failures = new List<string>();
 foreach (string path in new[] { "Cancel", "close before completion", "close and reopen before completion" })
 {

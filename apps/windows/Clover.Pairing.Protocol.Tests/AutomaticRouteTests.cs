@@ -19,6 +19,7 @@ internal static class AutomaticRouteTests
         await InitiatorScopeLossAsync();
         await RefreshOutcomesAsync();
         await WireRejectionsAsync();
+        await RejectWrongReservedPortAsync();
         Console.WriteLine("PASS v2 pairing: reciprocal and one-way authenticated route saves, gated replay, pin isolation, port closure and malformed Ready rejection");
 
         async Task RefreshPublicationAsync()
@@ -194,19 +195,18 @@ internal static class AutomaticRouteTests
             var generation = state.Save(target, joinIdentity);
             var oldLan = new ConnectionRoute(PairingMode.Lan, "192.168.99.3", AutomaticRouteSetup.Port);
             var newLan = oldLan with { Host = "192.168.99.2" };
-            var oldTail = new ConnectionRoute(PairingMode.Tailscale, "100.64.1.3", AutomaticRouteSetup.Port);
-            var newTail = oldTail with { Host = "100.64.1.2" };
+
             try
             {
-                foreach (var (lan, tail, ready) in new[]
+                foreach (var (lan, ready) in new[]
                 {
-                    (RouteVerification.Verified, RouteVerification.AuthenticationRejected, "520201C0A86302BDAB0264400102BDAB"),
-                    (RouteVerification.Unavailable, RouteVerification.Verified, "520201C0A86302BDAB0264400102BDAB"),
-                    (RouteVerification.NotOffered, RouteVerification.NotOffered, "5200"),
+                    (RouteVerification.Verified, "520201C0A86302BDAB0264400102BDAB"),
+                    (RouteVerification.Unavailable, "520201C0A86302BDAB0264400102BDAB"),
+                    (RouteVerification.NotOffered, "5200"),
                 })
                 {
                     var store = new TrustedRoutes(root, state, (route, _, _, _, _) =>
-                        (route == newLan ? lan : route == newTail ? tail : RouteVerification.Verified) switch
+                        (route == newLan ? lan : route == oldLan ? RouteVerification.Verified : RouteVerification.NotOffered) switch
                         {
                             RouteVerification.Verified => Task.CompletedTask,
                             RouteVerification.Unavailable => Task.FromException(new ConnectionUnavailableException("Fixture missing path")),
@@ -214,7 +214,7 @@ internal static class AutomaticRouteTests
                             _ => throw new InvalidOperationException("An unoffered transport started a check.")
                         });
                     await store.CheckAndSaveAsync(oldLan, joinIdentity, target, generation, ct);
-                    await store.CheckAndSaveAsync(oldTail, joinIdentity, target, generation, ct);
+
                     var (host, join) = await connect(ct);
                     using (host)
                     using (join)
@@ -229,12 +229,11 @@ internal static class AutomaticRouteTests
                         Need(response.SequenceEqual(Convert.FromHexString("520044")), "Expected refresh Ready and Done.");
                         await stream.WriteAsync(new byte[] { 0x44 }, ct);
                         await work;
-                        Need(outcome is { Completed: true } && outcome.Lan == lan && outcome.Tailscale == tail,
-                            $"Refresh lost per-mode verification outcomes: expected {lan} / {tail}, got {outcome}.");
+                        Need(outcome is { Completed: true } && outcome.Lan == lan,
+                            $"Refresh lost the LAN verification outcome: expected {lan}, got {outcome}.");
                     }
                     var saved = new TrustedRoutes(root, state, (_, _, _, _, _) => throw new InvalidOperationException()).List(target);
-                    Need(saved.Count == 2 && saved.Contains(lan == RouteVerification.Verified ? newLan : oldLan) &&
-                        saved.Contains(tail == RouteVerification.Verified ? newTail : oldTail), "Only verified modes may replace saved routes.");
+                    Need(saved.SequenceEqual([lan == RouteVerification.Verified ? newLan : oldLan]), "Only a verified route may replace a saved LAN route.");
                 }
             }
             finally { Directory.Delete(root, recursive: true); }
@@ -362,27 +361,29 @@ internal static class AutomaticRouteTests
         using (join)
         {
             ConnectionRoute lan = new(PairingMode.Lan, "192.168.99.2", AutomaticRouteSetup.Port);
-            ConnectionRoute tail = new(PairingMode.Tailscale, "100.64.16.2", AutomaticRouteSetup.Port);
-            var tailChecked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var hosting = AutomaticRouteSetup.ExchangeAsync(host.GetStream(), true, [lan, tail],
-                (_, _) => throw new InvalidOperationException("The joiner did not offer any routes."), ct);
-            var joining = AutomaticRouteSetup.ExchangeAsync(join.GetStream(), false, [], async (route, token) =>
+
+            bool lanChecked = false;
+            var hosting = SimulateOlderPeerAsync();
+            var joining = AutomaticRouteSetup.ExchangeAsync(join.GetStream(), false, [], (route, _) =>
             {
-                if (route == lan)
-                {
-                    await tailChecked.Task.WaitAsync(token);
-                    throw new ConnectionUnavailableException("Simulated stalled LAN.");
-                }
-                Need(route == tail, "Unexpected candidate.");
-                tailChecked.SetResult();
+                Need(route == lan, "A retired Ready record triggered network action.");
+                lanChecked = true;
+                return Task.CompletedTask;
             }, ct);
-            try { await Task.WhenAll(hosting, joining); }
-            catch (OperationCanceledException) when (!tailChecked.Task.IsCompleted)
+            await Task.WhenAll(hosting, joining);
+            Need(lanChecked, "The mixed-version Ready discarded the viable LAN record.");
+
+            async Task SimulateOlderPeerAsync()
             {
-                throw new InvalidOperationException("A stalled LAN check blocked the independent Tailscale check.");
+                using var stream = host.GetStream();
+                await stream.WriteAsync(new byte[] { 0x52, 2, 1, 192, 168, 99, 2, 0xbd, 0xab, 2, 100, 64, 16, 2, 0xbd, 0xab }, ct);
+                byte[] reply = new byte[3];
+                await stream.ReadExactlyAsync(reply, ct);
+                Need(reply.SequenceEqual(new byte[] { 0x52, 0, 0x44 }), "Unexpected LAN-only Ready/Done reply.");
+                await stream.WriteAsync(new byte[] { 0x44 }, ct);
             }
         }
-        Console.WriteLine("PASS stalled LAN does not block independent Tailscale verification");
+        Console.WriteLine("PASS mixed-version Ready keeps LAN and ignores the retired record");
     }
 
     private static async Task WireRejectionsAsync()
@@ -393,7 +394,7 @@ internal static class AutomaticRouteTests
             [0x52, 3], // count
             [0x52, 1, 3, 192, 168, 99, 2, 0xbd, 0xab], // mode
             [0x52, 1, 1, 8, 8, 8, 8, 0xbd, 0xab], // public
-            [0x52, 1, 2, 100, 100, 100, 100, 0xbd, 0xab], // reserved tailnet address
+
             [0x52, 1, 1, 192, 168, 99, 2, 0xbd, 0xaa], // wrong port
             [0x52, 1, 1, 192, 168], // truncated
             [0x52, 2, 1, 192, 168, 99, 2, 0xbd, 0xab, 1, 192, 168, 99, 3, 0xbd, 0xab], // duplicate
@@ -410,6 +411,32 @@ internal static class AutomaticRouteTests
             }
             catch (Exception error) when (error is InvalidDataException or EndOfStreamException) { }
         }
+    }
+
+    private static async Task RejectWrongReservedPortAsync()
+    {
+        byte[][] frames =
+        [
+            [0x52, 1, 2, 100, 64, 16, 2, 0xbd, 0xaa, 0x44],
+            [0x52, 2, 1, 192, 168, 99, 2, 0xbd, 0xab, 2, 100, 64, 16, 2, 0xbd, 0xaa, 0x44],
+        ];
+        foreach (var frame in frames)
+        {
+            using var stream = new MemoryStream();
+            stream.Write(frame);
+            stream.Position = 0;
+            try
+            {
+                await AutomaticRouteSetup.ExchangeAsync(stream, false, [], (_, _) =>
+                    throw new InvalidOperationException("Malformed reserved Ready started a LAN route check."), CancellationToken.None);
+                throw new InvalidOperationException("A reserved Ready port other than 48555 was accepted.");
+            }
+            catch (InvalidDataException)
+            {
+                Need(stream.ToArray().SequenceEqual(frame), "Malformed reserved Ready elicited a reply.");
+            }
+        }
+        Console.WriteLine("PASS reserved-only and mixed Ready with a wrong port are rejected before reply or probe");
     }
 
     private static PairingEndpoint Endpoint(IPAddress address) =>

@@ -13,9 +13,9 @@ import org.junit.Test
  * Opt-in: select this class with -e pairingContract true -e expectedHost 'Fixture PC'.
  * Supply -e pairingEndpoint 10.0.2.2:48553 for the synthetic manual host, or stream the
  * synthetic QR payload into files/pairing-fixture-input using run-as on the disposable Service APK.
- * Add -e pairingTailscale true only for a manual endpoint on an explicitly configured test VPN.
+
  * Use -e pairingReadOnly true after a force-stop to verify the same durable trust in a new process.
- * Use -e pairingExpectedAutoLan <IPv4> and/or -e pairingExpectedAutoTailnet <IPv4> to require
+ * Use -e pairingExpectedAutoLan <IPv4> to require
  * exact automatic route records; -e pairingExpectedAutoNone true requires a completed v2
  * Ready/Done exchange with no saved routes (negotiation alone is insufficient).
  */
@@ -28,8 +28,7 @@ class PairingCrossRuntimeTest {
         val expectedName = args.getString("expectedHost") ?: error("Supply the synthetic host display name.")
         val pairing = AndroidPairing(context)
         val expectedRoutes = listOfNotNull(
-            args.getString("pairingExpectedAutoLan")?.let { SavedConnection(PairingMode.LAN, it, 48555) },
-            args.getString("pairingExpectedAutoTailnet")?.let { SavedConnection(PairingMode.TAILSCALE, it, 48555) })
+            args.getString("pairingExpectedAutoLan")?.let { SavedConnection(PairingMode.LAN, it, 48555) })
         val checkRoutes = expectedRoutes.isNotEmpty() || args.getString("pairingExpectedAutoNone") == "true"
         if (args.getString("pairingReadOnly") == "true") {
             val durable = pairing.list()
@@ -62,8 +61,7 @@ class PairingCrossRuntimeTest {
         }
         val challengeCount = AtomicInteger()
         val target = if (manual == null) PairingTarget.parseQr(input, Instant.now().epochSecond) else {
-            val mode = if (args.getString("pairingTailscale") == "true") PairingMode.TAILSCALE else PairingMode.LAN
-            PairingTarget.manual(input, "", mode)
+            PairingTarget.manual(input, "", PairingMode.LAN)
         }
         val outcome = pairing.joinWithOutcome(target, { challenge ->
             assertTrue("Received multiple confirmation prompts.", challengeCount.incrementAndGet() == 1)

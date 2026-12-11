@@ -17,10 +17,10 @@ internal static class PairingLanProtocol
 
     internal static byte[] Query(Guid nonce) => Packet(1, nonce);
 
-    internal static byte[] PeerQuery(Guid nonce, bool tailnet = false) => Packet(1, nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static byte[] PeerQuery(Guid nonce) => Packet(1, nonce, version: (byte)2);
     internal static byte[] CapabilityQuery(Guid nonce) => Packet(1, nonce, CapabilityVersion);
-    internal static byte[] PeerReply(Guid nonce, string name, string fingerprint, bool tailnet = false)
-        => PeerReply(nonce, name, fingerprint, tailnet ? (byte)3 : (byte)2);
+    internal static byte[] PeerReply(Guid nonce, string name, string fingerprint)
+        => PeerReply(nonce, name, fingerprint, (byte)2);
 
     internal static byte[] CapabilityReply(Guid nonce, string name, string fingerprint, bool acceptsIncomingPairing)
     {
@@ -37,12 +37,12 @@ internal static class PairingLanProtocol
             System.Buffers.OperationStatus.Done || written != 32) throw new ArgumentException("Invalid peer digest.", nameof(fingerprint));
         return packet;
     }
-    internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce, bool tailnet = false) =>
-        TryReadQuery(packet, out nonce, version: tailnet ? (byte)3 : (byte)2);
+    internal static bool TryReadPeerQuery(ReadOnlySpan<byte> packet, out Guid nonce) =>
+        TryReadQuery(packet, out nonce, version: (byte)2);
     internal static bool TryReadCapabilityQuery(ReadOnlySpan<byte> packet, out Guid nonce) =>
         TryReadQuery(packet, out nonce, CapabilityVersion);
-    internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint, bool tailnet = false)
-        => TryReadPeerReply(packet, nonce, out name, out fingerprint, tailnet ? (byte)3 : (byte)2);
+    internal static bool TryReadPeerReply(ReadOnlySpan<byte> packet, Guid nonce, out string name, out string fingerprint)
+        => TryReadPeerReply(packet, nonce, out name, out fingerprint, (byte)2);
 
     internal static bool TryReadCapabilityReply(ReadOnlySpan<byte> packet, Guid nonce, out string name,
         out string fingerprint, out bool acceptsIncomingPairing)

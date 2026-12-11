@@ -13,7 +13,7 @@ internal static class PeerQrSession
 {
     internal static async Task ShowAsync(X509Certificate2 identity, string name, IReadOnlySet<string> known,
         Func<PairingMode, IReadOnlyList<PairingEndpoint>> inventory, Func<PairingEndpoint, bool> liveIngress,
-        Func<PairingEndpoint, IPAddress, bool> tailRoute, Action<BitMatrix?> display,
+        Action<BitMatrix?> display,
         Func<PairingChallenge, CancellationToken, Task<bool>> confirm, Func<PairingPeer, CancellationToken, Guid> save,
         ScopedPeerRouteExchange routes, CancellationToken ct, int port = PairingDiscovery.TcpPort)
     {
@@ -27,9 +27,8 @@ internal static class PeerQrSession
         PeerQrInvitation? offer = null;
         try
         {
-            Bind(PairingMode.Tailscale, 1);
             Bind(PairingMode.Lan, 8);
-            if (listeners.Count == 0) throw new PairingEndpointException("No eligible LAN or Tailscale pairing listener could be opened.");
+            if (listeners.Count == 0) throw new PairingEndpointException("No eligible LAN pairing listener could be opened.");
             offer = PeerQrInvitation.Issue(identity.GetCertHashString(HashAlgorithmName.SHA256), listeners
                 .OrderBy(entry => entry.Endpoint.Mode).ThenBy(entry => entry.Endpoint.Scope.Address.ToString(), StringComparer.Ordinal)
                 .Select(entry => new PeerQrEndpoint(entry.Endpoint.Mode, entry.Endpoint.Scope.Address, port)).ToArray(), DateTimeOffset.UtcNow);
@@ -117,8 +116,7 @@ internal static class PeerQrSession
                     if (claimed) return;
 
                     bool Valid() => socket.Client.LocalEndPoint is IPEndPoint local && liveIngress(endpoint) &&
-                        PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, inventory(endpoint.Mode)) &&
-                        (endpoint.Mode != PairingMode.Tailscale || tailRoute(endpoint, remote.Address));
+                        PairingNetwork.AllowsPeer(endpoint, local.Address, remote.Address, inventory(endpoint.Mode));
                     void RequireScope() => Require(Valid());
                 }
             }
@@ -159,21 +157,18 @@ internal static class PeerQrSession
         Func<PairingEndpoint, PeerQrEndpoint, CancellationToken, Task<TcpClient>>? connect = null)
     {
         connect ??= ConnectAsync;
-        var candidates = invitation.Endpoints.Select(remote => (Remote: remote, Local: select(remote)))
+        var candidates = invitation.Endpoints.Where(remote => remote.Eligible).Select(remote => (Remote: remote, Local: select(remote)))
             .Where(pair => pair.Local is not null).OrderBy(pair => pair.Remote.Mode)
             .ThenByDescending(pair => pair.Local!.Scope.PrefixLength).ToArray();
-        bool hasTail = candidates.Any(pair => pair.Remote.Mode == PairingMode.Tailscale);
         using var lan = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        lan.CancelAfter(TimeSpan.FromSeconds(hasTail ? 1 : 5));
-        int lanCount = candidates.Count(pair => pair.Remote.Mode == PairingMode.Lan);
+        lan.CancelAfter(TimeSpan.FromSeconds(5));
         foreach (var (remote, local) in candidates)
         {
             ct.ThrowIfCancellationRequested();
             if (!invitation.Live(DateTimeOffset.UtcNow)) throw new AuthenticationException("The pairing QR code expired.");
-            if (!liveEgress(local!, remote) || remote.Mode == PairingMode.Lan && lan.IsCancellationRequested) continue;
-            using var prePin = CancellationTokenSource.CreateLinkedTokenSource(remote.Mode == PairingMode.Lan ? lan.Token : ct);
-            prePin.CancelAfter(remote.Mode == PairingMode.Lan && hasTail
-                ? TimeSpan.FromSeconds(1d / lanCount) : TimeSpan.FromSeconds(4));
+            if (!liveEgress(local!, remote) || lan.IsCancellationRequested) continue;
+            using var prePin = CancellationTokenSource.CreateLinkedTokenSource(lan.Token);
+            prePin.CancelAfter(TimeSpan.FromSeconds(4));
             TcpClient socket;
             try { socket = await connect(local!, remote, prePin.Token).ConfigureAwait(false); }
             catch (Exception error) when (!ct.IsCancellationRequested && error is SocketException or TimeoutException or OperationCanceledException)
@@ -197,7 +192,7 @@ internal static class PeerQrSession
             }
         }
         ct.ThrowIfCancellationRequested();
-        throw new PairingEndpointException("Neither an eligible local-network nor Tailscale endpoint answered. Check both devices’ connections.");
+        throw new PairingEndpointException("No eligible local-network endpoint answered. Check both devices’ connections.");
     }
 
     private static async Task<TcpClient> ConnectAsync(PairingEndpoint local, PeerQrEndpoint remote, CancellationToken ct)
@@ -205,7 +200,7 @@ internal static class PeerQrSession
         var socket = new TcpClient(AddressFamily.InterNetwork);
         try
         {
-            if (remote.Mode == PairingMode.Lan) socket.Client.Ttl = 1;
+            socket.Client.Ttl = 1;
             PairingDiscovery.SetOutgoingInterface(socket.Client, local.Scope.InterfaceIndex);
             socket.Client.Bind(new IPEndPoint(local.Scope.Address, 0));
             await socket.ConnectAsync(remote.Address, remote.Port, ct).ConfigureAwait(false);

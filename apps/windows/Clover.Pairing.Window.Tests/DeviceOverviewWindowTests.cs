@@ -8,10 +8,12 @@ internal static class DeviceOverviewWindowTests
         var a = new PairedDevice("A", false);
         var b = new PairedDevice("B", false);
         var manager = new PairingManager { Devices = [a, b] };
-        var tail = new ConnectionRoute(PairingMode.Tailscale, "100.101.40.20", 48556);
+        var tail = new ConnectionRoute(PairingMode.Lan, "192.168.75.20", 48556);
         manager.Routes.Add(tail);
         using var queue = new BlockingCollection<Action>();
-        var surface = new Surface();
+        int uiThread = Environment.CurrentManagedThreadId;
+        var surface = new Surface { RequireBackgroundHealth = () =>
+            Need(Environment.CurrentManagedThreadId != uiThread, "Reading route health that may wait on network reconciliation blocked the UI dispatcher.") };
         var restored = new Surface();
         var afterSettings = new Surface();
         var surfaces = new Queue<Surface>([surface, restored, afterSettings]);
@@ -51,7 +53,7 @@ internal static class DeviceOverviewWindowTests
         Until(() => view.HasText("FRESH B"));
         surface.ChangeObservation(b, RouteEvidence.Unavailable);
         Until(() => view.RouteRows.Any(row => row.Address == tail.Host && row.Status == "Unavailable at last check"));
-        Need(!view.HasText("STALE B") && view.HasText("Snapshot read just now over Tailscale"), "Only the current snapshot and actual route should render.");
+        Need(!view.HasText("STALE B") && view.HasText("Snapshot read just now over LAN"), "Only the current snapshot and actual route should render.");
         view.Click("Retry routes");
         var minimized = surface.Take();
         window.SetMinimized(true);
@@ -106,6 +108,7 @@ internal static class DeviceOverviewWindowTests
         private readonly BlockingCollection<Request> requests = new();
 
         internal bool Disposed { get; private set; }
+        internal Action? RequireBackgroundHealth { get; init; }
         internal RouteEvidence Observation { get; set; }
         internal IReadOnlyList<PairedDevice> Peers { get; private set; } = [];
         public event Action<PairedDevice>? RoutesChanged;
@@ -115,8 +118,11 @@ internal static class DeviceOverviewWindowTests
             RoutesChanged?.Invoke(peer);
         }
         public Task StartAsync(IReadOnlyList<PairedDevice> peers) { Peers = peers; return Task.CompletedTask; }
-        public RouteHealth Health(PairedDevice peer) => new(false,
-            new Dictionary<(PairingMode, string), RouteEvidence> { [(PairingMode.Tailscale, "100.101.40.20")] = Observation });
+        public RouteHealth Health(PairedDevice peer)
+        {
+            RequireBackgroundHealth?.Invoke();
+            return new(false, new Dictionary<(PairingMode, string), RouteEvidence> { [(PairingMode.Lan, "192.168.75.20")] = Observation });
+        }
         public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken ct)
         {
             var request = new Request(peer, ct, new(TaskCreationOptions.RunContinuationsAsynchronously));

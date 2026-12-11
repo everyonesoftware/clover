@@ -15,43 +15,10 @@ internal static class PeerEnrollmentWindowTests
             Require(test.View.InputText("UDP discovery port") == PairingDiscovery.UdpPort.ToString(),
                 "Manual discovery must show the editable UDP default.");
             Require(test.Manager.UpdatePeers is not null && test.View.HasText("Local Network") &&
-                test.View.HasText("Tailscale") && test.View.HasText("QR Code") && test.View.HasText("Manual") &&
+                test.View.HasText("QR Code") && test.View.HasText("Manual") &&
                 test.View.Focused("Back to devices") && !test.View.HasText("TCP port:") &&
                 !test.Manager.QrReady.Task.IsCompleted,
                 "Add Device opens expanded transport cards with Back focused, without showing an unobserved listener.");
-        }
-
-        using (var tail = new Session([]))
-        {
-            tail.Start();
-            var manager = tail.Manager;
-            var selected = manager.SelectPeer!(manager.PeerToken);
-            tail.Dispatch();
-            manager.UpdateTail!(new("No supported adapter"));
-            tail.Dispatch();
-            Require(tail.View.HasText("Tailscale search is unavailable") && tail.View.Details(PairingArea.Tailscale).Contains("No supported adapter"),
-                "Tailscale startup failure must be disclosed, not shown as an empty search.");
-            var binding = new PairingEndpoint(PairingMode.Tailscale, "tail-fixture", "Fixture", new(IPAddress.Parse("100.77.1.1"), 32, 9));
-            var peer = new PeerCandidate("Tail device", new('D', 64), IPAddress.Parse("100.77.1.2"),
-                DiscoveryBinding: binding, Methods: PeerDiscoveryMethod.Tailscale);
-            manager.UpdateTail(new(null, binding, [peer], 1));
-            tail.Dispatch();
-            Require(!selected.IsCompleted && tail.View.Details(PairingArea.Tailscale).Contains("TCP 48553 · Listening"),
-                "A live Tailscale reply still needs explicit selection.");
-            var departed = tail.View.Capture("Request pairing with Tail device");
-            manager.UpdateTail(new("Path lost"));
-            tail.Dispatch();
-            departed();
-            Require(!selected.IsCompleted, "A retired Tailscale row may not start an exchange.");
-            manager.UpdateTail(new(null, binding, [peer], 1));
-            tail.Dispatch();
-            tail.View.Click("Request pairing with Tail device");
-            Require(selected.WaitAsync(TimeSpan.FromSeconds(5)).GetAwaiter().GetResult() == peer && peer.Mode == PairingMode.Tailscale,
-                "The selected peer retains its exact binding, transport, address and pin.");
-            tail.View.Click("Back to devices");
-            Require(manager.PeerToken.IsCancellationRequested, "Back cancels Tailscale discovery.");
-            manager.PeerCompletion.SetCanceled(manager.PeerToken);
-            tail.Dispatch();
         }
 
         using (var passive = new Session([]))
@@ -230,7 +197,6 @@ internal static class PeerEnrollmentWindowTests
                 !report.Contains("private peer") && !test.View.HasText("Firewall") &&
                 test.View.HasText("Copy diagnostics in Local Network details"),
                 "An unexpected discovery failure must be actionable without copying raw values or blaming the firewall.");
-            Require(report == test.View.CopyDiagnostics(PairingArea.Tailscale), "Both search details copy the same report.");
             Require(test.View.Details(PairingArea.LocalNetwork).Contains("Pairing listener: Not open"),
                 "Visible search details should still show the listener is closed after teardown.");
             test.View.Click("Back to devices");
@@ -289,11 +255,10 @@ internal static class PeerEnrollmentWindowTests
         using (var test = new Session([new("New peer", new('A', 64), Guid.Empty, false)]))
         {
             test.Manager.Routes.Add(new(PairingMode.Lan, "192.168.1.25", 48555));
-            test.Manager.Routes.Add(new(PairingMode.Tailscale, "100.70.1.25", 48555));
             test.View.Select(TestPairingView.PeersName, 1);
             Require(test.View.HasText("Reading routes"), "Coordinator-free detail must load saved routes.");
             test.Dispatch();
-            Require(test.View.HasText("192.168.1.25:48555") && test.View.HasText("100.70.1.25:48555") &&
+            Require(test.View.HasText("192.168.1.25:48555") &&
                 !test.View.HasText("Open trusted listener") && !test.View.HasText("Add connection") &&
                 !test.View.HasText("Test connections") && !test.View.HasText("Refresh routes") && !test.View.HasText("Remove route"),
                 "Coordinator-free peers show saved endpoints but no legacy route tools.");

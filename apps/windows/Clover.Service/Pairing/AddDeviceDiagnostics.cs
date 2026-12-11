@@ -14,8 +14,7 @@ internal sealed class AddDeviceDiagnostics
         .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?.InformationalVersion ?? "Unknown";
     private readonly object gate = new();
     private int? eligibleLan, listeningLan;
-    private int lanReplies, tailTargets, tailReplies;
-    private string tailState = "Checking";
+    private int lanReplies;
     private bool udpOpen, stopped;
     private PeerDiscoveryMethod methods;
     private string? failure;
@@ -36,16 +35,6 @@ internal sealed class AddDeviceDiagnostics
         lock (gate) if (!stopped) { lanReplies = replies; methods |= observed; }
     }
 
-
-    internal void ObserveTail(bool listening, int targets, int replies)
-    {
-        lock (gate)
-        {
-            if (stopped) return;
-            (tailState, tailTargets, tailReplies) = (listening ? "Listening" : "Unavailable", targets, replies);
-            if (replies > 0) methods |= PeerDiscoveryMethod.Tailscale;
-        }
-    }
 
     internal void Stop(string worker, Exception error)
     {
@@ -92,8 +81,6 @@ internal sealed class AddDeviceDiagnostics
             string lan = eligibleLan is { } eligible
                 ? FormattableString.Invariant($"{eligible} eligible binding(s), {listeningLan} listening, {lanReplies} current replies")
                 : "Not checked yet";
-            string tail = tailState == "Checking" ? tailState : FormattableString.Invariant(
-                $"{tailState}, {(tailState == "Listening" ? 1 : 0)} listener(s), {tailTargets} eligible targets, {tailReplies} current replies");
             return string.Join(Environment.NewLine,
                 "Clover Add Device diagnostics",
                 $"Clover build: {CloverBuild}",
@@ -102,7 +89,6 @@ internal sealed class AddDeviceDiagnostics
                 $"State: {(stopped ? "Before session stopped" : "Current session")}",
                 $"LAN: {lan}",
                 $"UDP discovery socket: {(udpOpen ? "Open (1)" : "Not reported open (0)")}",
-                $"Tailscale: {tail}",
                 $"Methods with replies seen: {(methods == PeerDiscoveryMethod.None ? "None yet" : methods)}",
                 $"First session failure: {failure ?? "None recorded"}" + (failureStack is null ? "" :
                     $"{Environment.NewLine}Managed stack (no file paths):{Environment.NewLine}{failureStack}"));

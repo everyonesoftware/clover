@@ -6,15 +6,13 @@ There is no Clover Browser, local repository engine, logical SDK, application-gr
 
 ## Pair devices
 
-Open **Clover Service → Devices → +** on both devices. On the same LAN, select the other device and choose **Request pairing**. If nearby pairing cannot reach the other device (for example on isolated guest Wi-Fi), choose **Show QR code** on either device. Scan with Android's Clover scanner or choose **Scan QR image** in Windows Clover and select a current image of the code. Windows does not use a camera. Treat the image as private and delete it after use; Clover does not save or copy the code. The invitation expires within two minutes and can only be used once.
+Open **Clover Service → Devices → +** on both devices. On the same LAN, select the other device and choose **Request pairing**. If automatic discovery cannot find an otherwise reachable peer, choose **Show QR code** on either device. Scan with Android's Clover scanner or choose **Scan QR image** in Windows Clover and select a current image of the code. Windows does not use a camera. Treat the image as private and delete it after use; Clover does not save or copy the code. The invitation expires within two minutes and can only be used once.
 
-Confirm the same six-digit code on both devices. QR tries scoped LAN first, then a reachable Tailscale endpoint when LAN is unavailable before authentication. Both devices need an active, mutually reachable tailnet for that path. Clover does not change firewall rules. Pairing saves device identities without a coordinator, then verifies available routes independently from each device. It does not grant file access or enable replication.
+Confirm the same six-digit code on both devices. QR uses scoped LAN and does not bypass a network that isolates devices from each other. Clover does not change firewall rules. Pairing saves device identities without a coordinator, then verifies LAN routes independently on each device. It does not grant file access or enable replication.
 
 **Local Network** searches with UDP broadcast and Windows DNS-SD (mDNS) on eligible LAN adapters. mDNS only supplies an address for an exact UDP probe; neither a DNS-SD record nor a UDP reply establishes trust. Search and device details list methods with observed replies. If automatic discovery gets no reply, use **Manual** to enter the other device's local IPv4 address while **Add Device** remains open there. **Find device** sends a discovery request to UDP port **48554** by default. A matching device can be selected for pairing; the UDP port does not change the TCP pairing port or bypass the code confirmation.
 
 If a LAN device reports that it cannot receive pairing requests, its row says **Start pairing on this device** instead of offering **Request pairing**. Select this PC on that other device while **Add Device** remains open here. Older devices that do not report this capability remain selectable. The capability is only a discovery hint; it does not change the device identity check or the two confirmations.
-
-**Tailscale** searches for other Windows Clover Services with **Add Device** open. Both PCs must be connected through Tailscale and permit Clover’s UDP **48554** and TCP **48553** on that path. Clover checks the installed Tailscale client and daemon, then probes only known Windows node IPv4 addresses with exact routes on the selected tunnel. No DNS, subnet sweep, firewall changes, or LAN fallback is used by the Tailscale card. A reply is only a hint: select the device and confirm the same six-digit code on both PCs. For Android, or if search is unavailable, use the existing QR workflow.
 
 ## Check a saved connection after enrollment
 
@@ -31,8 +29,7 @@ as Clover is running in the tray, including while Devices is closed, minimized, 
 showing Settings. **Quit Clover** ends that availability. Trusted routes can still
 be verified if hardware readings are unavailable. The snapshot omits IP
 addresses, Wi-Fi details and volume paths, and does not grant file access. Requests use TCP **48556**;
-existing routes try LAN first and fall back to a saved Tailscale route only on
-pre-authentication transport failure. New versions can exchange scoped endpoint
+only eligible LAN routes are used. Earlier unsupported route records are ignored without removing existing pairings. New versions can exchange scoped endpoint
 hints over overview v2 or find a paired peer on LAN through recovery UDP **48557**.
 Every hint needs its own pinned overview check before Clover saves it. Those
 checks do not enroll a device or prove that a temporary listener at TCP **48555**
@@ -44,15 +41,15 @@ changed adapter scope fails closed. The tray reconciles listeners after network 
 Legacy scoped requests still require
 their original network UUID and both enrolled certificates.
 
-1. On the coordinator, open **Devices → Trusted listener**. Choose **Manual LAN**, **Tailscale**, or **LAN and Tailscale**, select one adapter/address per chosen transport and enter a shared TCP port (default **48553**), then choose **Open listener**. In dual mode neither listener stays open if either address fails to bind. Once the screen shows that the listeners are open, use the displayed addresses and port on the already paired device. This is separate from **Add device** and does not advertise nearby, show pairing codes or enroll devices. Both listeners expire together after three minutes, or close together when you close them, close Devices or stop Service.
-2. On a joined Windows PC, open **Devices → Saved connections → Add connection**. Choose the same transport, then select the local adapter and enter the coordinator's address and port. **Verify and save** authenticates against the existing pairing and saves one endpoint per transport. Replacing an endpoint requires a successful check; **Remove route** only removes the selected local preference.
-3. **Test connections** prefers LAN and tries a saved Tailscale route only after LAN transport unavailability or a timeout before the peer certificate is received. It stops on cancellation, invalid Tailscale input, identity/network mismatch, or an invalid authenticated reply. If a saved Tailscale route uses a hostname, remove it or verify and save the coordinator's Tailscale IPv4 address to replace it. The reported transport is a check result, not live status. Saved routes are local and do not enable replication.
+1. On the coordinator, open **Devices → Open trusted listener**. Select a LAN adapter/address and enter a TCP port (default **48553**), then choose **Open listener**. Use the displayed address and port on the already paired device. This listener does not advertise, show pairing codes or enroll devices. It expires after three minutes, and closes when you close it, close Devices or quit Clover.
+2. On a joined Windows PC, open **Devices → Add connection**. Select the local LAN adapter and enter the coordinator’s address and port. **Verify and save** checks the existing pairing before replacing a saved route. **Remove route** only removes the selected local preference.
+3. **Test connections** uses saved LAN routes. The reported route is a check result, not live status. Saved routes do not enable replication.
 
 ## Devices learned through pairing
 
 Pair devices normally through **Add Device**, approving the matching code on both devices. Existing role-free pairings also participate. **Devices** automatically learns peers connected by a chain of mutual pairing statements. Learned rows are not direct pairings and do not grant hardware details, saved-route actions, or file access. Legacy coordinator pairings and retired mesh rosters do not grant this trust; existing data is not migrated or deleted.
 
-A learned row can appear before Clover verifies a **direct LAN** connection. Clover continues checking authorized peers while running in the tray. Once the statements have propagated, the intermediate device need not be online for the two endpoints to verify each other. The Windows listener uses scoped TCP **48558** and stops when you quit. It makes no firewall changes and does not use Tailscale or relay traffic. Verification is directional and not a promise that a device is still online.
+A learned row can appear before Clover verifies a **direct LAN** connection. Clover continues checking authorized peers while running in the tray. Once the statements have propagated, the intermediate device need not be online for the two endpoints to verify each other. The Windows listener uses scoped TCP **48558** and stops when you quit. It makes no firewall changes and does not relay traffic. Verification is directional and not a promise that a device is still online.
 
 An introduced device can request pairing while Devices is closed or minimized. Clover’s notification does not show the peer or its code. Click the live notification to open the matching-code confirmation; both people still have to approve. Expired notifications cannot reopen a session. If Windows notifications are unavailable, open Devices before retrying. New, unintroduced devices still require **Add Device**.
 
@@ -75,19 +72,34 @@ Run each executable harness using `dotnet run --project apps/windows/<suite> -c 
 - `Clover.Update.Tests`: production controller/backend, verified manifests and package bytes, updater notes and real Devices XAML. Optional `-- --live` does a read-only production inventory check without installing anything.
 - `Clover.Pairing.Protocol.Tests`, `Clover.Pairing.Discovery.Tests`, `Clover.Pairing.State.Tests` and `Clover.Pairing.Window.Tests`: dedicated peer, native Windows and UI-controller harnesses.
 
-To run the Quit ordering regression in a scratch-only WinUI process (no installation, Explorer registration, or live peers), use a fresh `$scratch` directory:
+To run Devices activation and Quit ordering regressions in a scratch-only WinUI process (no installation, Explorer registration, or live peers), use a fresh `$scratch` directory:
 
 ```powershell
 $fixture = (Resolve-Path apps/windows/Clover.Tray.Tests/native-quit-ordering.targets).Path
 dotnet publish apps/windows/Clover.Service -c Release -r win-x64 -warnaserror --artifacts-path "$scratch/build" -o "$scratch/publish" "-p:CustomAfterMicrosoftCommonTargets=$fixture"
 if ($LASTEXITCODE -ne 0) { throw 'Native Quit fixture publish failed' }
-foreach ($entry in 'confirmed-quit','stop-request','session-end') {
-    & "$scratch/publish/Clover.Service.exe" $entry "$scratch/$entry" | Write-Output
-    if ($LASTEXITCODE -ne 0) { throw "Native Quit fixture failed: $entry" }
+foreach ($entry in 'devices-dispatch','confirmed-quit','stop-request','session-end') {
+    $stdout = "$scratch/$entry.stdout.log"
+    $stderr = "$scratch/$entry.stderr.log"
+    $fixtureArgs = @($entry, ('"' + "$scratch/$entry" + '"'))
+    $process = Start-Process "$scratch/publish/Clover.Service.exe" -ArgumentList $fixtureArgs `
+        -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    if (!$process.WaitForExit(30000)) { Stop-Process -Id $process.Id; throw "Native fixture timed out: $entry" }
+    $output = Get-Content $stdout
+    $output | Write-Output
+    Get-Content $stderr | Write-Output
+    $expected = if ($entry -eq 'devices-dispatch') {
+        'PASS native Devices dispatcher activation, same-window restore, and close/reopen'
+    } else {
+        "PASS native $entry retired overview publication before pairing cleanup"
+    }
+    if ($process.ExitCode -ne 0 -or $output -cnotcontains $expected) { throw "Native fixture failed: $entry" }
 }
 ```
 
 Run `dotnet run --project apps/windows/Clover.Pairing.Protocol.Tests -c Release -- --paired-lan` for ordinary pairing, the shared CLP1 vectors, replay, and A→C and C→A without B. On Windows this uses disposable DPAPI identities and Schannel over loopback. It does not verify host firewall behavior or physical network paths.
+
+Set `CLOVER_TEST_ISOLATED_RECOVERY_UDP=1` to use an ephemeral UDP responder port in the Windows protocol fixtures if an existing Clover process owns the fixed recovery port. With approval to test the host LAN, `CLOVER_TEST_LAN_QR_BIND=1` also enables the real adapter QR bind/cancel check. Neither fixture proves pairing with a physical peer.
 
 The same test executable keeps the **retired mesh** probes for compatibility testing only. They are not compiled into the Service. Only pass disposable fixture keys. Set `CLOVER_MESH_PROBE_PASSWORD` to the fixture PKCS#12 password (unset for a passwordless fixture):
 

@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.ComponentModel;
 using System.Runtime.InteropServices;
 using Microsoft.UI.Windowing;
+using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
@@ -35,6 +36,7 @@ internal sealed class NativeTrayWindow : IDisposable
     private Point anchor;
     private ContentDialog? quitDialog;
     private bool registered, iconAdded, quitting, disposed, iconRetryPending;
+    private bool devicesActivationPending;
     private string? loggedError;
     private bool CanShowTray => !quitting && controller.Status == TrayStatus.Running;
 
@@ -139,7 +141,7 @@ internal sealed class NativeTrayWindow : IDisposable
         };
         view.Root.KeyboardAccelerators.Add(escape);
         view.Root.Loaded += (_, _) => { if (IsWindowVisible(view.Handle)) FocusPrimary(view); };
-        view.OpenClover.Click += (_, _) => OpenClover(anchor);
+        view.OpenClover.Click += (_, _) => QueueOpenClover(anchor);
         view.Quit.Click += async (_, _) => await ConfirmQuitAsync(view);
         return view;
     }
@@ -230,7 +232,7 @@ internal sealed class NativeTrayWindow : IDisposable
 
     private void Show(int x, int y)
     {
-        if (!CanShowTray) return;
+        if (!CanShowTray || devicesActivationPending) return;
         var view = popup ??= CreatePopup();
         anchor = new Point { X = x, Y = y };
         PlacePopup(view, moveToMonitor: true);
@@ -243,6 +245,20 @@ internal sealed class NativeTrayWindow : IDisposable
         FocusPrimary(view);
     }
 
+    private void QueueOpenClover(Point point)
+    {
+        if (!CanShowTray || disposed || devicesActivationPending || quitDialog is not null) return;
+        // Shell callbacks can reenter while WinUI is creating an HWND or activating it.
+        // Own the entire activation (including the hidden tray popup) until it completes.
+        devicesActivationPending = true;
+        if (DispatcherQueue.GetForCurrentThread().TryEnqueue(() =>
+        {
+            try { if (!disposed) OpenClover(point); }
+            finally { devicesActivationPending = false; }
+        })) return;
+        devicesActivationPending = false;
+    }
+
     private void OpenClover(Point point)
     {
         if (!CanShowTray || quitDialog is not null) return;
@@ -252,8 +268,8 @@ internal sealed class NativeTrayWindow : IDisposable
             // A hidden WinUI window keeps the STA alive after Devices closes, even
             // when the user has never opened the tray menu.
             popup ??= CreatePopup();
-            pairingWindow.Show(point);
             Hide();
+            pairingWindow.Show(point);
         }
         catch (Exception error) { Console.Error.WriteLine($"Couldn't open Clover: {error}"); }
     }
@@ -383,7 +399,7 @@ internal sealed class NativeTrayWindow : IDisposable
                         Show(point.X, point.Y);
                         break;
                     case TrayActivation.OpenClover:
-                        OpenClover(new Point { X = point.X, Y = point.Y });
+                        QueueOpenClover(new Point { X = point.X, Y = point.Y });
                         break;
                 }
                 return 0;

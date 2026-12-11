@@ -38,7 +38,6 @@ internal sealed class PairingManager
     internal TaskCompletionSource PeerCompletion = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal readonly TaskCompletionSource PeerReady = new(TaskCreationOptions.RunContinuationsAsynchronously);
     internal Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>>? UpdatePeers;
-    internal Action<TailscaleSearchUpdate>? UpdateTail;
     internal Func<CancellationToken, Task<PeerCandidate>>? SelectPeer;
     internal Func<PairingChallenge, CancellationToken, Task<bool>>? ConfirmPeer;
     internal ManualPeerProbe? ProbePeer;
@@ -46,11 +45,10 @@ internal sealed class PairingManager
 
     internal Task AddPeersAsync(Action<IReadOnlyList<IPAddress>, IReadOnlyList<PeerCandidate>> update,
         Func<CancellationToken, Task<PeerCandidate>> select, Func<PairingChallenge, CancellationToken, Task<bool>> confirm,
-        CancellationToken ct, Action<ManualPeerProbe>? manualReady = null, Action<TailscaleSearchUpdate>? tailUpdate = null,
+        CancellationToken ct, Action<ManualPeerProbe>? manualReady = null,
         AddDeviceDiagnostics? diagnostics = null)
     {
         UpdatePeers = update;
-        UpdateTail = tailUpdate;
         SelectPeer = select;
         ConfirmPeer = confirm;
         PeerToken = ct;

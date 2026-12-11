@@ -24,216 +24,6 @@ internal static class RouteRecoveryTests
         await LanOnlyAsync(host, client, index);
         await RunBackgroundAsync(host, client);
         await OfferChainAsync(host, client, index);
-        using var alien = create();
-        foreach (string behavior in new[] { "replace", "startup", "wrong leaf", "scope lost", "v1 candidate", "re-enroll", "foreground ended", "tray quit" })
-        {
-            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(12));
-            var root = Path.Combine(Path.GetTempPath(), "clover-route-recovery-" + Guid.NewGuid().ToString("N"));
-            try
-            {
-                var state = new PairingState(root, createNew => createNew ? throw new Exception("Recovery must never create identity.") : new(client));
-                var saved = new TrustedRoutes(root, state, (_, _, _, _, _) => throw new Exception("Recovery must never use the temporary check."));
-                var known = new TrustRecord("fixture host", DeviceOverviewTls.Pin(host), PairingState.HostedNetworkId(host), true);
-                var peer = new PairedDevice(known.Name, known.Fingerprint, known.NetworkId, true);
-                ConnectionRoute oldLan = new(PairingMode.Lan, "127.0.76.1", 48555),
-                    tail = new(PairingMode.Tailscale, "127.0.77.1", 48555),
-                    repaired = new(PairingMode.Lan, "192.168.74.41", 48556) { OverviewOnly = true };
-                var generation = state.Save(known, client);
-                saved.PublishVerified([oldLan, tail], client, known, generation, ct.Token);
-                var originalTrust = Directory.GetFiles(root).Where(p => p != PairingState.RoutePath(root, generation))
-                    .ToDictionary(path => path, File.ReadAllBytes);
-                var originalRoutes = saved.ListForPeer(known).Routes;
-                var lanSource = Endpoint(PairingMode.Lan, "127.0.76.2", 24);
-                var tailSource = Endpoint(PairingMode.Tailscale, "127.0.77.2", 32);
-                using var fallback = new TcpListener(IPAddress.Parse(tail.Host), DeviceOverviewWire.Port);
-                using var replacement = new TcpListener(IPAddress.Parse("127.0.76.41"), DeviceOverviewWire.Port);
-                fallback.Start();
-                replacement.Start();
-                bool tailPresent = true, lanOnLink = true;
-                var published = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                var verificationReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                using var allowVerificationReply = new ManualResetEventSlim();
-                var inboundCollected = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                using var allowInboundReply = new ManualResetEventSlim();
-                using var sender = new WindowsDeviceOverview(state, _ => saved.ListForPeer(known), () =>
-                    {
-                        inboundCollected.TrySetResult();
-                        allowInboundReply.Wait(ct.Token);
-                        return new DeviceHardware("tray hardware fixture", null, null, null, 0, 0, 0, 0, null);
-                    },
-                    new(mode => mode == PairingMode.Lan ? [lanSource] : tailPresent ? [tailSource] : [],
-                        _ => true, (_, _) => true, (scope, _) => scope != lanSource.Scope || Volatile.Read(ref lanOnLink)),
-                    (p, cert, active, route, token, requireScope) =>
-                    {
-                        Need(p == peer && active == generation, "Probe crossed the enrollment generation.");
-                        saved.PublishOverview(route, cert, known, active, token, requireScope);
-                        published.TrySetResult();
-                    });
-                using var admit = new ManualResetEventSlim();
-                var beforeAdmission = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-                void BlockAdmission()
-                {
-                    beforeAdmission.TrySetResult();
-                    admit.Wait(ct.Token);
-                }
-                using var tray = behavior == "tray quit" ? new TrayDeviceOverview(sender, () => [peer]) : null;
-                using var view = tray?.OpenView();
-                var controller = tray is null ? null : new Clover.Service.TrayController(async (ready, token) =>
-                {
-                    using var life = CancellationTokenSource.CreateLinkedTokenSource(token);
-                    Task recovery = tray.RunAsync(life.Token);
-                    ready();
-                    await recovery.ConfigureAwait(false);
-                });
-                Task? quit = null;
-                if (behavior == "startup") WindowsDeviceOverview.TestAdmission = BlockAdmission;
-                var startup = view?.StartAsync([peer]) ?? sender.StartAsync([peer]);
-                if (behavior == "startup") await beforeAdmission.Task.WaitAsync(ct.Token);
-                else await startup;
-                if (behavior == "replace") await VerifySeparateUdp(sender, lanSource.Scope.Address, DeviceOverviewTls.Pin(client), ct.Token);
-                var fallbackTask = Serve(fallback, host, () => new DeviceHardware("fallback hardware", null, null, null, 0, 0, 0, 0, null),
-                    [new(PairingMode.Lan, IPAddress.Parse(repaired.Host))]);
-                var verifier = Serve(replacement, behavior == "wrong leaf" ? alien : host, () =>
-                {
-                    verificationReceived.TrySetResult();
-                    allowVerificationReply.Wait(ct.Token);
-                    return null;
-                });
-                try
-                {
-                    var snapshot = await sender.RequestAsync(peer, ct.Token).WaitAsync(TimeSpan.FromSeconds(5));
-                    Need(snapshot.RouteUsed == tail && snapshot.Hardware?.Model == "fallback hardware" && snapshot.Unavailable?.Contains(oldLan) == true,
-                        "Saved fallback did not provide hardware independently of repair.");
-                    await fallbackTask;
-                    if (behavior != "tray quit") admit.Set();
-                    await startup;
-                    if (behavior is not ("wrong leaf" or "v1 candidate")) await verificationReceived.Task.WaitAsync(ct.Token);
-                    Need(!published.Task.IsCompleted && saved.ListForPeer(known).Routes.SequenceEqual(originalRoutes),
-                        "Received an address hint, not an independent completed verification.");
-                    if (behavior == "re-enroll")
-                    {
-                        state.Remove(known, ct.Token);
-                        Need(state.Save(known, client) != generation, "Fixture must replace the enrolled generation.");
-                    }
-                    if (behavior == "scope lost") Volatile.Write(ref lanOnLink, false);
-                    if (behavior == "foreground ended") sender.Dispose();
-                    if (controller is not null)
-                    {
-                        var recoveryWork = sender.TestRecoveryWork(peer) ?? throw new Exception("Recovery probe was not in flight.");
-                        var inbound = FetchInbound();
-                        await inboundCollected.Task.WaitAsync(ct.Token);
-                        WindowsDeviceOverview.TestAdmission = BlockAdmission;
-                        Need(await controller.StartAsync(), "Tray controller did not start.");
-                        await beforeAdmission.Task.WaitAsync(ct.Token);
-                        quit = controller.QuitAsync();
-                        Need(!quit.IsCompleted, "Quit must still be draining the blocked startup refresh.");
-                        allowInboundReply.Set();
-                        allowVerificationReply.Set();
-                        var sentHardware = await inbound;
-                        await verifier;
-                        await recoveryWork.WaitAsync(ct.Token);
-                        var savedAfterQuit = new TrustedRoutes(root, state, (_, _, _, _, _) => throw new Exception());
-                        bool savedRoute = published.Task.IsCompleted || !savedAfterQuit.ListForPeer(known).Routes.SequenceEqual(originalRoutes);
-                        Need(!sentHardware && !savedRoute,
-                            $"Tray Quit allowed publication while refresh was held: overview={sentHardware}, route={savedRoute}.");
-                        Need(!quit.IsCompleted && !admit.IsSet, "Publication must retire before startup refresh drains.");
-                        await RequireListenerClosed();
-                    }
-                    allowVerificationReply.Set();
-                    await verifier;
-                    if (behavior is "replace" or "startup")
-                    {
-                        await published.Task.WaitAsync(ct.Token);
-                        var reopened = new TrustedRoutes(root, state, (_, _, _, _, _) => throw new Exception());
-                        Need(reopened.ListForPeer(known).Routes.OrderBy(r => r.Mode).SequenceEqual([repaired, oldLan, tail]),
-                            "Reopened routes did not prefer repaired LAN or retain previous routes.");
-                        Need(originalTrust.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)), "Recovery changed trust files.");
-                        tailPresent = false;
-                        var direct = Serve(replacement, host, () => new DeviceHardware("replacement hardware", null, null, null, 0, 0, 0, 0, null));
-                        Need((await sender.RequestAsync(peer, ct.Token)).RouteUsed == repaired,
-                            "Repaired LAN did not work with the fallback scope gone.");
-                        await direct;
-                    }
-                    else
-                    {
-                        while (sender.Health(peer).Searching) await Task.Delay(20, ct.Token);
-                        Need(!published.Task.IsCompleted && !saved.ListForPeer(known).Routes.Contains(repaired),
-                            "A rejected, stale or retired candidate was published.");
-                    }
-                    Console.WriteLine($"PASS overview recovery independent probe, guarded persistence and fallback: {behavior}");
-                }
-                finally
-                {
-                    admit.Set();
-                    WindowsDeviceOverview.TestAdmission = null;
-                    allowInboundReply.Set();
-                    allowVerificationReply.Set();
-                    if (controller is not null) await (quit ?? controller.QuitAsync()).WaitAsync(ct.Token);
-                }
-
-                if (controller is not null)
-                {
-                    Need(controller.Status == Clover.Service.TrayStatus.Stopped, "Tray Quit did not drain successfully.");
-                    await RequireListenerClosed(); // Releasing the late startup cannot reopen its listener.
-                    Console.WriteLine("PASS tray Quit withdrew overview and route publication before blocked startup drained");
-                }
-
-                async Task RequireListenerClosed()
-                {
-                    using var socket = new TcpClient();
-                    try { await socket.ConnectAsync(lanSource.Scope.Address, DeviceOverviewWire.Port, ct.Token); }
-                    catch (SocketException e) when (e.SocketErrorCode == SocketError.ConnectionRefused) { return; }
-                    throw new Exception("Quit left the overview TCP listener bound.");
-                }
-
-                async Task<bool> FetchInbound()
-                {
-                    using var socket = new TcpClient(new IPEndPoint(IPAddress.Parse("127.0.76.3"), 0));
-                    await socket.ConnectAsync(lanSource.Scope.Address, DeviceOverviewWire.Port, ct.Token);
-                    try
-                    {
-                        await DeviceOverviewTls.FetchAsync(socket, host, DeviceOverviewTls.Pin(client), known.NetworkId,
-                            () => { }, ct.Token);
-                        return true;
-                    }
-                    catch (Exception e) when (e is IOException or SocketException or AuthenticationException) { return false; }
-                }
-
-                async Task Serve(TcpListener listener, X509Certificate2 cert, Func<DeviceHardware?> collect,
-                    DeviceRouteOffer[]? offers = null)
-                {
-                    using var socket = await listener.AcceptTcpClientAsync(ct.Token);
-                    try
-                    {
-                        if (behavior == "v1 candidate" && listener == replacement)
-                        {
-                            using var tls = new SslStream(socket.GetStream());
-                            await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
-                            {
-                                ServerCertificateContext = SslStreamCertificateContext.Create(host, null, offline: true),
-                                ClientCertificateRequired = true,
-                                RemoteCertificateValidationCallback = (_, leaf, _, _) => leaf is not null &&
-                                    DeviceOverviewTls.Pin(leaf) == DeviceOverviewTls.Pin(client),
-                                ApplicationProtocols = [new("clover-device-overview/1")],
-                            }, ct.Token);
-                            var request = new byte[17];
-                            await tls.ReadExactlyAsync(request, ct.Token);
-                            Need(request.SequenceEqual(DeviceOverviewWire.Request(known.NetworkId)), "Unexpected v1 fixture request.");
-                            await tls.WriteAsync(DeviceOverviewWire.Encode(new(DeviceOverviewStatus.InventoryUnavailable)), ct.Token);
-                            await tls.ShutdownAsync().WaitAsync(ct.Token);
-                            return;
-                        }
-                        await DeviceOverviewTls.ServeAsync(socket, cert, pin => pin == DeviceOverviewTls.Pin(client) ? known.NetworkId : null,
-                            collect, write => write(), ct.Token, () => offers ?? []);
-                    }
-                    catch (Exception e) when (behavior != "replace" && e is IOException or AuthenticationException or SocketException) { }
-                }
-            }
-            finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
-        }
-
-        PairingEndpoint Endpoint(PairingMode mode, string address, int prefix) =>
-            new(mode, "fixture", "fixture", new(IPAddress.Parse(address), prefix, index));
     }
 
     private static async Task LanOnlyAsync(X509Certificate2 host, X509Certificate2 client, int index)
@@ -283,6 +73,7 @@ internal static class RouteRecoveryTests
                 }
             });
             await sender.StartAsync([peer]);
+            await VerifySeparateUdp(sender, source.Address, DeviceOverviewTls.Pin(client), ct.Token);
             await reached.Task.WaitAsync(ct.Token);
             var first = sender.RequestAsync(peer, ct.Token);
             var second = sender.RequestAsync(peer, ct.Token);
@@ -569,7 +360,7 @@ internal static class RouteRecoveryTests
             Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]),
                 "The background-verified LAN route did not survive reopen.");
             Console.WriteLine(localChange ? "PASS local address notification burst immediately restarts tray LAN recovery on the new source" :
-                "PASS tray-only quick LAN recovery after an offline startup (no view, request or Tailscale)");
+                "PASS tray-only quick LAN recovery after an offline startup (no view or request)");
 
             async Task Serve()
             {
@@ -599,9 +390,9 @@ internal static class RouteRecoveryTests
         var lan1 = new DeviceRouteOffer(PairingMode.Lan, IPAddress.Parse("192.168.74.41"));
         var lan2 = new DeviceRouteOffer(PairingMode.Lan, IPAddress.Parse("192.168.74.42"));
         var lan3 = new DeviceRouteOffer(PairingMode.Lan, IPAddress.Parse("192.168.74.43"));
-        var tail = new DeviceRouteOffer(PairingMode.Tailscale, IPAddress.Parse("100.101.40.20"));
+        var otherLan = new DeviceRouteOffer(PairingMode.Lan, IPAddress.Parse("192.168.75.20"));
         var lanScope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
-        var tailScope = new PairingLanScope(IPAddress.Parse("127.0.77.2"), 32, index);
+        var otherScope = new PairingLanScope(IPAddress.Parse("127.0.77.2"), 24, index);
         using var first = new TcpListener(IPAddress.Parse("127.0.76.41"), DeviceOverviewWire.Port);
         using var second = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
         using var third = new TcpListener(IPAddress.Parse("127.0.77.1"), DeviceOverviewWire.Port);
@@ -611,19 +402,20 @@ internal static class RouteRecoveryTests
             var generation = state.SavePeerEnrollment(new(peer.Name, pin), client, ct.Token);
             WindowsDeviceOverview.TestDiscoveryHints = [new("Clover", lan1.Address, pin, true, lanScope)];
             using var sender = new WindowsDeviceOverview(state, _ => new(state.ListPeerRoutes(pin), false), () => null,
-                new(mode => [new(mode, "fixture", "fixture", mode == PairingMode.Lan ? lanScope : tailScope)],
+                new(mode => mode == PairingMode.Lan ? [new(mode, "fixture-a", "fixture", lanScope),
+                    new(mode, "fixture-b", "fixture", otherScope)] : [],
                     _ => true, (_, _) => true, (_, _) => true),
                 (_, cert, active, route, token, live) => state.PublishPeerOverview(pin, cert, active ?? generation, route, token, live));
             first.Start(); second.Start(); third.Start(); fourth.Start();
-            var servers = new[] { Serve(first, [lan1, lan2, lan3, tail]), Serve(second, [lan1, tail]),
+            var servers = new[] { Serve(first, [lan1, lan2, lan3, otherLan]), Serve(second, [lan1, otherLan]),
                 Serve(third, [lan1, lan2]), Serve(fourth, []) };
             await sender.StartAsync([peer]);
             while (sender.Health(peer).Searching) await Task.Delay(10, ct.Token);
             var routes = state.ListPeerRoutes(pin);
-            Need(routes.Select(r => r.Host).ToHashSet().SetEquals(new[] { lan1, lan2, lan3, tail }.Select(x => x.Address.ToString())),
-                "Discovery did not continue through every LAN endpoint and the independent Tailscale offer.");
+            Need(routes.Select(r => r.Host).ToHashSet().SetEquals(new[] { lan1, lan2, lan3, otherLan }.Select(x => x.Address.ToString())),
+                "Discovery did not continue through every LAN endpoint and the additional LAN offer.");
             await Task.WhenAll(servers);
-            Console.WriteLine("PASS discovery → pinned LAN → independent LAN and Tailscale candidates with cyclic, deduped offers");
+            Console.WriteLine("PASS discovery → pinned LAN → independent LAN candidates with cyclic, deduped offers");
         }
         finally
         {

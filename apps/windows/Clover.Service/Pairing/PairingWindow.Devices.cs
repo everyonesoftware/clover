@@ -399,34 +399,36 @@ internal sealed partial class PairingWindowController
 
         async Task ReadRoutes()
         {
+            var surface = overview;
             PeerRoutes? saved = null;
+            RouteHealth health = RouteHealth.Empty;
             try { saved = await Task.Run(() => pairing.ListRoutes(peer)).ConfigureAwait(false); }
             catch { }
+            // Health shares the reconciliation lock with interface inventory and
+            // socket retirement. Never hold the WinUI dispatcher waiting for it.
+            if (surface is not null) health = await Task.Run(() => surface.Health(peer)).ConfigureAwait(false);
             post(() =>
             {
                 if (!CurrentDetail(page, peer, version)) return;
                 readingRoutes = false;
-                var health = overview?.Health(peer) ?? RouteHealth.Empty;
+                if (!ReferenceEquals(overview, surface)) { routesDirty = false; RefreshRoutes(); return; }
                 var rows = new List<RouteRow>();
                 if (saved is not null)
                 {
-                    foreach (var mode in Enum.GetValues<PairingMode>())
+                    var routes = saved.Routes.Where(r => r.Mode == PairingMode.Lan).DistinctBy(r => r.Host).ToArray();
+                    if (routes.Length == 0) rows.Add(new("LAN", null, "Never verified", RouteEvidence.NeverVerified));
+                    foreach (var route in routes)
                     {
-                        var routes = saved.Routes.Where(r => r.Mode == mode).DistinctBy(r => r.Host).ToArray();
-                        if (routes.Length == 0) rows.Add(new(RouteMode(mode), null, "Never verified", RouteEvidence.NeverVerified));
-                        foreach (var route in routes)
+                        var evidence = health.Observed.GetValueOrDefault((PairingMode.Lan, route.Host));
+                        var status = evidence switch
                         {
-                            var evidence = health.Observed.GetValueOrDefault((mode, route.Host));
-                            var status = evidence switch
-                            {
-                                RouteEvidence.Verified => "Verified this session",
-                                RouteEvidence.Unavailable => health.Searching ? "Unavailable · Looking for a new address" : "Unavailable at last check",
-                                RouteEvidence.Rejected => "Couldn’t verify at last check",
-                                RouteEvidence.LegacySharingOff => "Legacy reply · Hardware sharing off",
-                                _ => "Saved · Not checked this session",
-                            };
-                            rows.Add(new(RouteMode(mode), route.Host, status, evidence));
-                        }
+                            RouteEvidence.Verified => "Verified this session",
+                            RouteEvidence.Unavailable => health.Searching ? "Unavailable · Looking for a new address" : "Unavailable at last check",
+                            RouteEvidence.Rejected => "Couldn’t verify at last check",
+                            RouteEvidence.LegacySharingOff => "Legacy reply · Hardware sharing off",
+                            _ => "Saved · Not checked this session",
+                        };
+                        rows.Add(new("LAN", route.Host, status, evidence));
                     }
                 }
                 string? note = saved is null ? "Couldn’t read routes for this device." : health.Searching
@@ -437,7 +439,7 @@ internal sealed partial class PairingWindowController
         }
     }
 
-    private static string RouteMode(PairingMode mode) => mode == PairingMode.Lan ? "LAN" : "Tailscale";
+    private static string RouteMode(PairingMode mode) => "LAN";
 
     private async Task ShowVerifiedPeerRoutesAsync(DevicesPage page, PairedDevice peer, int version)
     {

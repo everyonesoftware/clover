@@ -54,7 +54,7 @@ internal class PairedLanPublication {
 internal class AndroidPairedLan(context: Context, private val overview: () -> ForegroundOverview?,
     private val changed: (List<LearnedPairedDevice>) -> Unit, private val approval: IntroducedApproval) : PairedLanSurface {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-    private val lan = AutomaticLanPath(connectivity, PairingVpn(connectivity))
+    private val lan = AutomaticLanPath(connectivity, LanRouteExclusions(connectivity))
     private val trust = PeerTrust(context)
     private val legacy = PairingTrust(context)
     private val pairing = AndroidPairing(context)

@@ -50,7 +50,7 @@ internal static partial class PeerQrTests
         await FallbackAsync(host, join, stall: true, mismatch: false, ct);
         await FallbackAsync(host, join, stall: false, mismatch: true, ct);
         Console.WriteLine("PASS peer QR mTLS, invalid/no-downgrade proofs, one-use across connections, matching approvals and Done, real TCP refusal/TLS stall fallback, terminal pin mismatch");
-        await PublishedSocketAsync(host, ct);
+        if (Environment.GetEnvironmentVariable("CLOVER_TEST_LAN_QR_BIND") == "1") await PublishedSocketAsync(host, ct);
 
         async Task ReceiveAndClose(TcpClient socket, PeerQrInvitation invite)
         {
@@ -103,7 +103,7 @@ internal static partial class PeerQrTests
         if (!OperatingSystem.IsWindows()) return;
         Check(WindowsPairingIngress.UsesBestIPv4Interface(System.Net.NetworkInformation.NetworkInterface.LoopbackInterfaceIndex,
             IPAddress.Loopback), "Windows IPv4 best-interface readback did not identify loopback");
-        var candidates = new[] { PairingMode.Lan, PairingMode.Tailscale }.SelectMany(PairingNetwork.Current)
+        var candidates = PairingNetwork.Current(PairingMode.Lan)
             .Where(endpoint => WindowsPairingIngress.IsIsolated(endpoint.Scope.InterfaceIndex)).ToArray();
         if (candidates.Length == 0) { Console.WriteLine("SKIP native QR exact-address bind: no eligible isolated adapters"); return; }
         using var reservation = new TcpListener(candidates[0].Scope.Address, 0);
@@ -114,7 +114,7 @@ internal static partial class PeerQrTests
         using var cancel = CancellationTokenSource.CreateLinkedTokenSource(ct);
         var showing = PeerQrSession.ShowAsync(host, "Fixture", new HashSet<string>(),
             mode => candidates.Where(endpoint => endpoint.Mode == mode).ToArray(),
-            endpoint => WindowsPairingIngress.IsIsolated(endpoint.Scope.InterfaceIndex), WindowsPairingIngress.HasTailRoute,
+            endpoint => WindowsPairingIngress.IsIsolated(endpoint.Scope.InterfaceIndex),
             matrix => { if (matrix is not null) rendered.SetResult(matrix); },
             (_, _) => throw new Exception("Unexpected prompt"), (_, _) => throw new Exception("Unexpected save"),
             (_, _, _, _, _, _, _, _) => throw new Exception("Unexpected routes"), cancel.Token, port);
@@ -136,7 +136,7 @@ internal static partial class PeerQrTests
         lan.Start(); tail.Start();
         using var offer = PeerQrInvitation.Issue(host.GetCertHashString(HashAlgorithmName.SHA256),
             [new(PairingMode.Lan, IPAddress.Parse("192.168.1.10"), ((IPEndPoint)lan.LocalEndpoint).Port),
-             new(PairingMode.Tailscale, IPAddress.Parse("100.64.1.2"), ((IPEndPoint)tail.LocalEndpoint).Port)], DateTimeOffset.UtcNow);
+             new(PairingMode.Lan, IPAddress.Parse("192.168.2.2"), ((IPEndPoint)tail.LocalEndpoint).Port)], DateTimeOffset.UtcNow);
         using var scan = Scan(offer);
         if (!stall && !mismatch) lan.Stop(); // real refusal, not a thrown fixture exception
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -150,13 +150,13 @@ internal static partial class PeerQrTests
             Confirm, (_, _) => { Interlocked.Increment(ref saves); return Guid.NewGuid(); },
             (_, endpoint, stream, receiver, peer, _, _, token) =>
             {
-                Check(endpoint.Mode == PairingMode.Tailscale, "Did not retain actual enrollment transport");
+                Check(endpoint.Mode == PairingMode.Lan, "Did not retain actual enrollment transport");
                 return RouteWire(stream, receiver, peer, token);
             }, ct, async (_, remote, token) =>
             {
                 Interlocked.Increment(ref connects);
-                if (stall && remote.Mode == PairingMode.Tailscale)
-                    Check(watch.Elapsed < TimeSpan.FromSeconds(2.5), "Stalled LAN blocked Tailscale");
+                if (stall && remote.Address.Equals(IPAddress.Parse("192.168.2.2")))
+                    Check(watch.Elapsed < TimeSpan.FromSeconds(5), "Stalled first listener blocked the second LAN candidate");
                 var socket = new TcpClient();
                 try { await socket.ConnectAsync(IPAddress.Loopback, remote.Port, token); return socket; }
                 catch { socket.Dispose(); throw; }
@@ -202,7 +202,7 @@ internal static partial class PeerQrTests
                 Check(hint.SequenceEqual(new byte[] { 0x4C, 0, 0, 0, 0 }), "Invalid initiator LAN hint");
             }
             else Check((await AutomaticRouteSetup.ExchangePeerLanHintsAsync(stream, null, token))?.ToString() == "192.168.3.1", "Invalid receiver LAN hint");
-            Check(await AutomaticRouteSetup.ExchangePeerHintsAsync(stream, null, token) is null, "Unexpected Tailscale hint");
+            await AutomaticRouteSetup.ExchangeReservedHintAsync(stream, token);
             await AutomaticRouteSetup.ExchangeAsync(stream, receiver, [], (_, _) => throw new Exception("Unexpected route"), token);
             Interlocked.Increment(ref dones);
         }

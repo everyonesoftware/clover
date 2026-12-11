@@ -1,20 +1,18 @@
 # Service-private device enrollment
 
-Scope: Windows coordinator, Windows or Android 10+ joiner. This contract enrolls device trust only. It does not extend Browser IPC, share folders, synchronize catalog entries or transfer file contents. Android cannot host a network in this slice. Keep credentials and private keys within Clover Service.
+Legacy LAN enrollment: Windows coordinator, Windows or Android 10+ joiner. See [peer enrollment](peer-enrollment.md) for role-free **Add Device**. This contract enrolls device trust only. It does not extend Browser IPC, share folders, synchronize catalog entries or transfer file contents. Android cannot host a network in this slice. Keep credentials and private keys within Clover Service.
 
 ## Entry paths
 
 - **Windows → Windows, LAN**: the host chooses **Add device**. A joiner can select a nearby host or type its local endpoint. UDP discovery is a hint and is available only with the default TCP port 48553. Use the manual ALPN family.
 - **Windows → Android, scan**: the host chooses **Add Android phone**. The phone scans in Clover Service. A QR-only offer is not advertised over UDP, and it never accepts the manual-pairing ALPN.
 - **Windows → Android, manual LAN**: the host chooses **Add device**. The phone types the local endpoint. Use the manual ALPN family and the same comparison/approval screens. Unsuccessful QR parsing, authentication, or negotiation must not retry via the manual mode.
-- **Windows → Windows or Android, Tailscale**: both sides explicitly select **Tailscale** for manual enrollment. The host listens on the selected Tailscale interface address, not all interfaces. The joiner enters the host's Tailscale IPv4 address. No LAN discovery, QR offer, or fallback to a LAN connection applies. Tailscale must already be connected and permit the joiner to reach the selected TCP port.
 
 ### Manual endpoints and network scope
 
 - Manual entry accepts a hostname or canonical IPv4 address, with an optional port (`host:48553`), or a Clover endpoint URL (`clover://host:48553`). A port can also be supplied separately and must agree if given in both places. Use TCP 48553 if omitted; explicit ports are decimal 1–65535. An endpoint is not a website: no HTTP(S), user info, paths, query, or fragment. IPv6 and arbitrary public Internet endpoints are outside this slice.
-- LAN requires a directly attached private or link-local IPv4 subnet on the selected connection. Tailscale requires a suitable local Tailscale connection and device IPv4 addresses in `100.64.0.0/10` excluding Tailscale's reserved services and ranges. An address in that block alone does not establish the route or authorize a device. Neither a hostname match, VPN reachability, nor a transport choice replaces the authenticated exchange and both user approvals.
-- Windows checks the selected Tailscale adapter. Android checks the active VPN source and tunnel route, not the VPN app's identity. Both accept only eligible canonical IPv4 literals in Tailscale mode, including in `clover://` endpoint URLs. Both continue to accept `storage://` as a legacy alias. Neither platform calls the system resolver for Tailscale pairing or trusted connection checks. LAN hostname entry is unchanged.
-- The manual endpoint and transport choice do not change framing or the ALPN family and do not add paths for catalog sync, file transfer, or application IPC.
+- LAN requires a directly attached private or link-local IPv4 subnet on the selected connection. A hostname match does not replace the scoped route check, authenticated exchange or either user approval. Both platforms continue to accept `storage://` as a legacy alias.
+- The manual endpoint does not change framing or the ALPN family and does not add paths for catalog sync, file transfer, or application IPC.
 
 ### ALPN negotiation
 
@@ -54,4 +52,4 @@ Android's automatic LAN probe uses a verified on-link Wi-Fi/Ethernet Network and
 
 - Run old Windows/manual cases unchanged, plus valid and wrong/expired QR proof tests and Android pin/network mismatch tests. Check that v2 is preferred and that matching v1-only peers still enroll without Ready/Done. Verify no trust is saved merely on scanning or on one approval.
 - Open the actual service screens. Exercise the QR path and manual fallback, deny camera permission, cancel/mismatch, and verify the paired-device record survives restart. Keep a C# loopback-host/Android emulator result distinct from an installed Windows host and physical-camera acceptance.
-- With a Windows coordinator and a Windows or Android joiner on different physical networks, exercise Tailscale IPv4 with default and custom ports, disconnected VPN, denied reachability, and the wrong network selection. Verify both reject MagicDNS without a lookup. Check both device lists after restart; keep simulated network evidence distinct from installed two-device tailnet acceptance.
+- Exercise the default and custom LAN TCP ports, including a stale or off-link address. Require an eligible scoped path before TCP and verify both device lists after restart. Keep simulated network evidence distinct from installed two-device LAN acceptance.

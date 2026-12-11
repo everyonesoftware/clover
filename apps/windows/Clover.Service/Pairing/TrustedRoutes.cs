@@ -17,15 +17,11 @@ internal static class RecoveredRoutes
 {
     internal static bool Valid(ConnectionRoute route) => route.OverviewOnly && route.Port == PairingDiscovery.OverviewPort &&
         System.Net.IPAddress.TryParse(route.Host, out var ip) && route.Host == ip.ToString() &&
-        (route.Mode switch
-        {
-            PairingMode.Lan => PairingLanScope.TryCreate(ip, 31, 1, out _),
-            PairingMode.Tailscale => PairingNetwork.IsCanonicalTailscaleDevice(ip),
-            _ => false,
-        });
+        route.Mode == PairingMode.Lan && PairingLanScope.TryCreate(ip, 31, 1, out _);
 
     internal static bool ValidSet(IReadOnlyCollection<ConnectionRoute>? routes, Func<ConnectionRoute, bool> check) =>
-        routes is { Count: <= 8 } && routes.All(r => r is not null && (r.OverviewOnly ? Valid(r) : check(r))) &&
+        routes is { Count: <= 8 } && routes.All(r => r is not null &&
+            (r.Mode == PairingMode.Retired || (r.OverviewOnly ? Valid(r) : check(r)))) &&
         routes.Distinct().Count() == routes.Count && routes.GroupBy(r => r.Mode).All(group =>
             group.Count() <= 4 && group.Count(r => !r.OverviewOnly) <= 1);
 
@@ -47,13 +43,15 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
     internal CoordinatorRoutes List()
     {
         using var identity = OpenCoordinator(out var peer, out var generation);
-        return new(peer, Read(identity, peer, generation));
+        return new(peer, Active(Read(identity, peer, generation)));
     }
 
-    internal IReadOnlyList<ConnectionRoute> List(TrustRecord peer) => state.WithPeer(peer, Read);
+    internal IReadOnlyList<ConnectionRoute> List(TrustRecord peer) => state.WithPeer(peer, (identity, current, generation) =>
+        Active(Read(identity, current, generation)));
 
     internal PeerRoutes ListForPeer(TrustRecord peer) => state.WithPeer(peer, (identity, current, generation) =>
-        new PeerRoutes(Read(identity, current, generation), SupportsRoutes(current, generation)));
+        new PeerRoutes(Active(Read(identity, current, generation)), SupportsRoutes(current, generation)));
+    private static ConnectionRoute[] Active(ConnectionRoute[] routes) => routes.Where(r => r.Mode == PairingMode.Lan).ToArray();
 
     private static bool SupportsRoutes(TrustRecord peer, Guid? generation) => peer.IsCoordinator || generation.HasValue;
 
@@ -71,6 +69,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         Guid? generation, CancellationToken ct, PairingEndpoint? selected = null)
     {
         ct.ThrowIfCancellationRequested();
+        if (route.Mode != PairingMode.Lan) throw new PairingEndpointException("Only local network connections are supported.");
         if (!SupportsRoutes(peer, generation)) throw new PairingEndpointException(OlderPairingNotice);
         if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
         await check(route, selected, identity, peer, ct).ConfigureAwait(false);
@@ -83,6 +82,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         {
             if (generation != activeGeneration || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
             ct.ThrowIfCancellationRequested();
+            if (verified.Any(route => route.Mode != PairingMode.Lan)) throw new InvalidDataException("Invalid verified LAN route.");
             if (verified.Count == 0)
             {
                 requireScope?.Invoke();
@@ -112,8 +112,8 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
-        if (!Enum.IsDefined(mode) || (endpoint is not null && endpoint.Mode != mode))
-            throw new ArgumentException("Choose a LAN or Tailscale adapter for this route.");
+        if (mode != PairingMode.Lan || (endpoint is not null && endpoint.Mode != mode))
+            throw new ArgumentException("Choose a LAN adapter for this route.");
         var parsed = PairingDiscovery.ParseManualAddress(address, port, mode);
         var route = new ConnectionRoute(mode, parsed.Host, parsed.Port);
         using var identity = OpenCoordinator(out var peer, out var generation);
@@ -140,9 +140,9 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
 
     private async Task<ConnectionRoute> TestAsync(X509Certificate2 identity, TrustRecord peer, Guid? generation, CancellationToken ct)
     {
-        var routes = Read(identity, peer, generation).Where(route => !route.OverviewOnly).ToArray();
+        var routes = Active(Read(identity, peer, generation)).Where(route => !route.OverviewOnly).ToArray();
         if (routes.Length == 0) throw new ConnectionUnavailableException("No connections are saved. Add a connection first.");
-        foreach (var route in routes.OrderBy(r => r.Mode == PairingMode.Lan ? 0 : 1))
+        foreach (var route in routes)
         {
             ct.ThrowIfCancellationRequested();
             try { await check(route, null, identity, peer, ct).ConfigureAwait(false); }
@@ -160,14 +160,14 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         ct.ThrowIfCancellationRequested();
         using var identity = OpenCoordinator(out var peer, out var generation);
         var saved = Read(identity, peer, generation);
-        if (saved.Contains(route)) Write(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
+        if (route.Mode == PairingMode.Lan && saved.Contains(route)) Write(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
     }
 
     internal void Remove(TrustRecord target, ConnectionRoute route, CancellationToken ct) => state.WithPeer(target, (identity, peer, generation) =>
     {
         ct.ThrowIfCancellationRequested();
         var saved = Read(identity, peer, generation);
-        if (saved.Contains(route)) Publish(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
+        if (route.Mode == PairingMode.Lan && saved.Contains(route)) Publish(identity, peer, generation, [.. saved.Where(r => r != route)], ct);
         return true;
     });
 
@@ -194,7 +194,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             var saved = JsonSerializer.Deserialize<SavedRoutes>(PairingFiles.Read(path, 8 * 1024));
             if (saved is null || saved.LocalFingerprint != Fingerprint(identity) || saved.CoordinatorFingerprint != peer.Fingerprint ||
                 saved.Network != peer.NetworkId || saved.Routes is not { } routes ||
-                !RecoveredRoutes.ValidSet(routes, route => Enum.IsDefined(route.Mode) && ValidEndpoint(route)))
+                !RecoveredRoutes.ValidSet(routes, route => route.Mode == PairingMode.Lan && ValidEndpoint(route)))
                 throw new IOException("Saved connections do not match the current pairing or have invalid endpoints.");
             return routes;
         }
@@ -207,7 +207,6 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
     {
         try
         {
-            // Keep old hostname routes visible and removable; the transport rejects them before connecting.
             var parsed = PairingDiscovery.ParseManualAddress(route.Host, route.Port);
             return parsed.Host == route.Host && parsed.Port == route.Port;
         }

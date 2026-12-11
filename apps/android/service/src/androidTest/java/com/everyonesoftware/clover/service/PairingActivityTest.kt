@@ -428,7 +428,7 @@ class PairingActivityTest {
         val firstChecking = CountDownLatch(1)
         val finish = CountDownLatch(1)
         val lan = SavedConnection(PairingMode.LAN, "192.168.30.7", 48556)
-        val tail = SavedConnection(PairingMode.TAILSCALE, "100.101.0.87", 48556)
+        val alternate = lan.copy(host = "192.168.30.9")
         val second = lan.copy(host = "192.168.30.8")
         val snapshot = OverviewReply.Snapshot(DeviceHardware(model = "Recovery fixture"))
         fixture(PairingBackend(list = { listOf(peer) }, watchOverviewNetworks = { listener ->
@@ -440,12 +440,12 @@ class PairingActivityTest {
                 report(OverviewRecoveryReport(snapshot, second, listOf(OverviewRouteEvidence(second, OverviewRouteHealth.VERIFIED)), false))
             } else {
                 val evidence = listOf(OverviewRouteEvidence(lan, OverviewRouteHealth.UNAVAILABLE),
-                    OverviewRouteEvidence(tail, OverviewRouteHealth.VERIFIED), OverviewRouteEvidence(second, OverviewRouteHealth.SEARCHING))
-                report(OverviewRecoveryReport(snapshot, tail, evidence, true))
+                    OverviewRouteEvidence(alternate, OverviewRouteHealth.VERIFIED), OverviewRouteEvidence(second, OverviewRouteHealth.SEARCHING))
+                report(OverviewRecoveryReport(snapshot, alternate, evidence, true))
                 firstChecking.countDown()
                 check(finish.await(15, TimeUnit.SECONDS))
                 cancel.check()
-                report(OverviewRecoveryReport(snapshot, tail, evidence.dropLast(1) +
+                report(OverviewRecoveryReport(snapshot, alternate, evidence.dropLast(1) +
                     OverviewRouteEvidence(second, OverviewRouteHealth.VERIFIED), false))
             }
         }))
@@ -456,7 +456,7 @@ class PairingActivityTest {
             assertSame(first, requests.poll(10, TimeUnit.SECONDS))
             assertTrue(firstChecking.await(10, TimeUnit.SECONDS))
             try {
-                scenario.awaitText("Route used: Tailscale · ${tail.host}")
+                scenario.awaitText("Route used: Local network (LAN) · ${alternate.host}")
                 scenario.awaitText("Unavailable")
                 scenario.awaitText("Searching for a working route…")
                 finish.countDown()
@@ -465,7 +465,7 @@ class PairingActivityTest {
                     scenario.onActivity { ready = it.window.decorView.views<Button>().any { b -> b.text == "Retry routes" && b.isEnabled } }
                     ready
                 }
-                scenario.awaitText("Route used: Tailscale · ${tail.host}")
+                scenario.awaitText("Route used: Local network (LAN) · ${alternate.host}")
                 repeat(4) { scopeChanged.get().invoke() }
                 val rebound = checkNotNull(scopes.poll(10, TimeUnit.SECONDS))
                 assertFalse(first.isOpen)
@@ -746,8 +746,11 @@ class PairingActivityTest {
             }
             scenario.click(peer.name)
             scenario.click("Add connection")
-            scenario.awaitText("Local network (LAN)")
-            scenario.awaitText("Tailscale")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                assertEquals(2, root.views<EditText>().size)
+                assertTrue(root.views<android.widget.RadioButton>().isEmpty())
+            }
             scenario.awaitText("Save connection")
         }
     }
@@ -815,7 +818,7 @@ class PairingActivityTest {
             val root = activity.window.decorView
             val labels = root.views<TextView>().map { it.text.toString() }
             assertEquals(listOf("Local Network", "QR Code", "Manual"),
-                labels.filter { it in setOf("Local Network", "QR Code", "Manual", "Nearby devices", "Tailscale") })
+                labels.filter { it in setOf("Local Network", "QR Code", "Manual", "Nearby devices") })
             root.assertAddDeviceActions()
         }
         scenario.click("Back to devices")
@@ -855,7 +858,7 @@ class PairingActivityTest {
 
     @Test fun addDeviceDisplaysScannablePeerQrInSecureWindow() {
         val now = java.time.Instant.now().epochSecond
-        val payload = "clover-peer-qr-v1:${"AB".repeat(32)}:${now + 120}:${"12".repeat(32)}:L@192.168.1.10@48553,T@100.64.1.2@48553"
+        val payload = "clover-peer-qr-v1:${"AB".repeat(32)}:${now + 120}:${"12".repeat(32)}:L@192.168.1.10@48553,L@192.168.1.11@48553"
         val closed = CountDownLatch(1)
         fixture(PairingBackend(list = { emptyList() },
             showPeerQr = { display, _, cancellation ->
@@ -894,7 +897,7 @@ class PairingActivityTest {
                 val root = activity.window.decorView
                 root.assertAddDeviceActions()
                 val labels = root.views<TextView>().map { it.text.toString() }
-                assertFalse(labels.any { it.startsWith("LAN IPv4:") || it.startsWith("Tailscale") })
+                assertFalse(labels.any { it.startsWith("LAN IPv4:") })
                 assertFalse("The introductory block is redundant", labels.any { it.startsWith("Open Add device") })
 
             }
@@ -1110,7 +1113,10 @@ class PairingActivityTest {
             }
             scenario.click("Connection tools")
             scenario.awaitText("Open LAN listener")
-            scenario.awaitText("Open Tailscale listener")
+            scenario.onActivity { activity ->
+                assertEquals(listOf("Open LAN listener"), activity.window.decorView.views<Button>()
+                    .map { it.text.toString() }.filter { it.startsWith("Open") && it.endsWith("listener") })
+            }
             scenario.click("Connection tools")
             scenario.onActivity { assertFalse(it.window.decorView.hasText("Open LAN listener")) }
             scenario.click("Connection tools")
@@ -1126,21 +1132,21 @@ class PairingActivityTest {
         }
     }
 
-    @Test fun tailscaleRefreshUiUsesTheSelectedPairedPcAndSeparateControlPort() {
+    @Test fun lanRefreshUiUsesTheSelectedPairedPcAndSeparateControlPort() {
         val saved = AtomicReference<List<SavedConnection>>(emptyList())
-        val route = SavedConnection(PairingMode.TAILSCALE, "100.64.10.2", 48555)
+        val route = SavedConnection(PairingMode.LAN, "192.168.20.8", 48555)
         fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() },
             reopen = { selected, mode, host, port, cancellation, opened ->
                 assertEquals(peer, selected)
-                assertEquals(PairingMode.TAILSCALE, mode)
-                assertEquals("100.64.10.2", host)
+                assertEquals(PairingMode.LAN, mode)
+                assertEquals("192.168.20.8", host)
                 assertEquals(48553, port)
-                opened(SavedConnection(mode, "100.64.10.3", port))
+                opened(SavedConnection(mode, "192.168.20.9", port))
                 cancellation.await(java.util.concurrent.CompletableFuture())
             }, refresh = { selected, target, _ ->
                 assertEquals(peer, selected)
-                assertEquals(PairingMode.TAILSCALE, target.mode)
-                assertEquals("100.64.10.2", target.host)
+                assertEquals(PairingMode.LAN, target.mode)
+                assertEquals("192.168.20.8", target.host)
                 assertEquals(48553, target.port)
                 assertNull(target.offer)
                 saved.set(listOf(route))
@@ -1150,26 +1156,25 @@ class PairingActivityTest {
             scenario.click(peer.name)
             scenario.awaitText("No saved connections.")
             scenario.click("Connection tools")
-            scenario.click("Open Tailscale listener")
+            scenario.click("Open LAN listener")
             if (InstrumentationRegistry.getArguments().getString("captureRefresh") == "true") {
                 instrumentation.waitForIdleSync()
                 val image = checkNotNull(instrumentation.uiAutomation.takeScreenshot())
                 try {
-                    val output = instrumentation.targetContext.getExternalFilesDir(null)!!.resolve("tailscale-listener-form.png")
+                    val output = instrumentation.targetContext.getExternalFilesDir(null)!!.resolve("lan-refresh-form.png")
                     output.outputStream().use { check(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
                 } finally { image.recycle() }
             }
-            scenario.onActivity { it.window.decorView.views<EditText>().single().setText("100.64.10.2") }
+            scenario.onActivity { it.window.decorView.views<EditText>().single().setText("192.168.20.8") }
             scenario.click("Listen for route refresh")
-            scenario.awaitText("Tailscale listener open at 100.64.10.3:48553 for up to 60 seconds.")
+            scenario.awaitText("Local network (LAN) listener open at 192.168.20.9:48553 for up to 60 seconds.")
             scenario.click("Cancel")
             scenario.awaitText("No saved connections.")
             scenario.click("Connection tools")
             scenario.click("Refresh routes")
-            scenario.click("Tailscale")
             scenario.onActivity { activity ->
                 val fields = activity.window.decorView.views<EditText>()
-                fields.first().setText("100.64.10.2")
+                fields.first().setText("192.168.20.8")
                 fields.last().setText("48555")
             }
             scenario.click("Start refresh")
@@ -1179,8 +1184,8 @@ class PairingActivityTest {
                 port.setText("")
             }
             scenario.click("Start refresh")
-            scenario.awaitText("Refresh complete. LAN: not offered. Tailscale: verified and saved.")
-            scenario.awaitText("100.64.10.2:48555")
+            scenario.awaitText("Refresh complete. LAN: verified and saved.")
+            scenario.awaitText("192.168.20.8:48555")
         }
     }
 
@@ -1190,7 +1195,7 @@ class PairingActivityTest {
         fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() },
             add = { selected, target, _ ->
                 assertEquals(peer, selected)
-                assertEquals(PairingMode.TAILSCALE, target.mode)
+                assertEquals(PairingMode.LAN, target.mode)
                 assertNull(target.offer)
                 SavedConnection(target.mode, target.host, target.port).also { saved.set(listOf(it)) }
             }, remove = { selected, route ->
@@ -1204,27 +1209,26 @@ class PairingActivityTest {
         launch().use { scenario ->
             scenario.click(peer.name)
             scenario.click("Add connection")
-            scenario.click("Tailscale")
             scenario.onActivity { activity ->
-                activity.window.decorView.views<EditText>().first().setText("clover://100.64.10.2:48888")
+                activity.window.decorView.views<EditText>().first().setText("clover://192.168.20.8:48888")
             }
             scenario.click("Save connection")
-            scenario.awaitText("100.64.10.2:48888")
+            scenario.awaitText("192.168.20.8:48888")
             scenario.recreate()
             scenario.click(peer.name)
-            scenario.awaitText("100.64.10.2:48888")
+            scenario.awaitText("192.168.20.8:48888")
             scenario.click("Test")
             scenario.awaitText("Couldn’t verify the paired PC and Clover network. No further routes were tried.")
             reject.set(false)
             scenario.click("Test")
-            scenario.awaitText("Verified via Tailscale · 100.64.10.2:48888.")
-            scenario.onActivity { assertFalse(it.window.decorView.hasText("Remove Tailscale connection")) }
-            scenario.click("Tailscale connection options")
-            clickPopup("Remove Tailscale connection")
+            scenario.awaitText("Verified via Local network (LAN) · 192.168.20.8:48888.")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("Remove LAN connection")) }
+            scenario.click("Local network (LAN) connection options")
+            clickPopup("Remove LAN connection")
             clickPopup("Cancel")
-            assertEquals("100.64.10.2", saved.get().single().host)
-            scenario.click("Tailscale connection options")
-            clickPopup("Remove Tailscale connection")
+            assertEquals("192.168.20.8", saved.get().single().host)
+            scenario.click("Local network (LAN) connection options")
+            clickPopup("Remove LAN connection")
             clickPopup("Remove connection")
             scenario.awaitText("No saved connections.")
             scenario.awaitText("Fixture PC")
@@ -1234,14 +1238,14 @@ class PairingActivityTest {
 
     @Test fun deviceMenuConfirmsRemovalAndReturnsToFirstPairing() {
         val peers = AtomicReference(listOf(peer))
-        val saved = SavedConnection(PairingMode.TAILSCALE, "100.64.0.24", 48553)
+        val saved = SavedConnection(PairingMode.LAN, "192.168.20.24", 48553)
         fixture(PairingBackend(list = { peers.get() }, routes = { listOf(saved) },
             unpair = { selected -> assertEquals(peer, selected); peers.set(emptyList()) },
             reopen = { _, _, _, _, _, _ -> error("Unexpected listener") }))
         launch().use { scenario ->
             scenario.awaitText("Paired Windows PC")
             scenario.click(peer.name)
-            scenario.awaitText("100.64.0.24:48553")
+            scenario.awaitText("192.168.20.24:48553")
             instrumentation.waitForIdleSync()
             scenario.onActivity { activity ->
                 val root = activity.window.decorView
@@ -1398,7 +1402,7 @@ class PairingActivityTest {
         val admitted = CountDownLatch(1)
         val stillLive = java.util.concurrent.atomic.AtomicBoolean(true)
         fun open(device: String) = com.everyonesoftware.clover.service.pairing.ScopedRouteListener.open(
-            PairingMode.TAILSCALE, local, device, local, port, live = stillLive::get,
+            PairingMode.LAN, local, device, local, port, live = stillLive::get,
             monitor = { onLoss ->
                 loss.set(onLoss)
                 subscribed.set(true)
@@ -1583,7 +1587,7 @@ class PairingActivityTest {
             waitFor { popupTextContains("Couldn’t open scoped LAN sockets") }
             assertTrue("The denied LAN bind should explain why the VPN might block discovery",
                 popupTextContains("may be blocking Local Network discovery"))
-            assertTrue(popupTextContains("try scanning a QR code"))
+            assertTrue(popupTextContains("QR pairing also needs a reachable local network address"))
             for (reading in listOf(
                 failure.copy(startupFailures = setOf(bindDenied.copy(vpnActive = false))),
                 failure.copy(startupFailures = setOf(bindDenied.copy(vpnActive = null))),
@@ -1637,18 +1641,14 @@ class PairingActivityTest {
         }
     }
 
-    @Test fun productionJoinRejectsTailnetLiteralWithoutLocalVpnBeforeConfirmation() {
+    @Test fun productionEndpointRejectsSharedIpv4BeforePairing() {
         val pairing = AndroidPairing(instrumentation.targetContext)
         val previous = pairing.list()
-        val target = PairingTarget.manual("100.64.10.2", "1234", PairingMode.TAILSCALE)
-        val failure = runCatching { pairing.join(target, { error("Unexpected confirmation") }, PairingCancellation()) }
-            .exceptionOrNull()
-        assertTrue(failure is IOException)
-        assertEquals("No suitable active Tailscale VPN path to the pairing host.", failure?.message)
+        assertThrows(IOException::class.java) { PairingTarget.manual("100.64.10.2", "1234", PairingMode.LAN) }
         assertEquals(previous, pairing.list())
     }
 
-    @Test fun refreshWithNoVpnOrUnknownCoordinatorPreservesTheRealEnrollmentAndRoutes() {
+    @Test fun refreshWithOffLinkOrUnknownCoordinatorPreservesTheRealEnrollmentAndRoutes() {
         val directory = Files.createTempDirectory(instrumentation.targetContext.cacheDir.toPath(), "refresh-").toFile()
         val context = object : ContextWrapper(instrumentation.targetContext) {
             override fun getApplicationContext(): Context = this
@@ -1662,15 +1662,15 @@ class PairingActivityTest {
             ConnectionStore(context).update(enrollment) { listOf(old) }
             val pairing = AndroidPairing(context)
             assertThrows(ConnectionUnavailable::class.java) {
-                pairing.refreshRoutes(peer, PairingTarget.manual("100.64.10.2", "", PairingMode.TAILSCALE), PairingCancellation())
+                pairing.refreshRoutes(peer, PairingTarget.manual("172.31.255.253", "", PairingMode.LAN), PairingCancellation())
             }
             assertThrows(ConnectionUnavailable::class.java) {
-                pairing.reopenTrusted(peer, PairingMode.TAILSCALE, "100.64.10.2", 48553, PairingCancellation()) {
-                    error("Opened a Tailscale listener without an eligible VPN")
+                pairing.reopenTrusted(peer, PairingMode.LAN, "172.31.255.253", 48553, PairingCancellation()) {
+                    error("Opened a listener for an off-link peer")
                 }
             }
             assertThrows(ConnectionRejected::class.java) {
-                pairing.reopenTrusted(peer.copy(networkId = UUID(0, 2)), PairingMode.TAILSCALE, "100.64.10.2", 48553,
+                pairing.reopenTrusted(peer.copy(networkId = UUID(0, 2)), PairingMode.LAN, "172.31.255.253", 48553,
                     PairingCancellation()) { error("Opened a listener for an unknown enrollment") }
             }
             assertEquals(enrollment, PairingTrust(context).read { identity })

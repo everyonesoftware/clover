@@ -29,41 +29,48 @@ internal object ConnectionRecord {
         .putLong(enrollment.generation?.mostSignificantBits ?: 0).putLong(enrollment.generation?.leastSignificantBits ?: 0)
         .array()
 
-    fun writeRecovery(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>) {
+    fun writeRecovery(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>,
+        reserved: List<ByteArray> = emptyList()) {
         if (routes.distinct().size != routes.size || routes.groupingBy { it.mode }.eachCount().values.any {
                 it > RECOVERY_LIMIT_PER_MODE }) throw invalid()
         output.write(recoveryHeader(enrollment))
-        output.write(routes.size)
+        output.write(routes.size + reserved.size)
         for (route in routes) {
             val address = DeviceOverview.recoveryAddress(route) ?: throw invalid()
-            output.write(if (route.mode == PairingMode.LAN) 1 else 2)
+            output.write(1)
             output.write(address.address)
         }
+        reserved.forEach { output.write(it) }
     }
 
-    fun readRecovery(input: InputStream, enrollment: PairingEnrollment): List<SavedConnection> {
+    fun readRecovery(input: InputStream, enrollment: PairingEnrollment,
+        retain: (ByteArray) -> Unit = {}): List<SavedConnection> {
         val data = DataInputStream(input)
         val header = recoveryHeader(enrollment)
         if (!header.contentEquals(ByteArray(header.size).also(data::readFully))) throw invalid()
         val count = data.readUnsignedByte()
         if (count > 2 * RECOVERY_LIMIT_PER_MODE) throw invalid()
-        val routes = List(count) {
-            val mode = when (data.readUnsignedByte()) {
-                1 -> PairingMode.LAN
-                2 -> PairingMode.TAILSCALE
-                else -> throw invalid()
+        val seen = mutableSetOf<Pair<Int, String>>()
+        val routes = (0 until count).mapNotNull {
+            val mode = data.readUnsignedByte()
+            if (mode !in 1..2) throw invalid()
+            val address = ByteArray(4).also(data::readFully)
+            val host = java.net.InetAddress.getByAddress(address).hostAddress ?: throw invalid()
+            if (!seen.add(mode to host)) throw invalid()
+            if (mode == 2) {
+                retain(byteArrayOf(2) + address)
+                return@mapNotNull null
             }
-            val host = java.net.InetAddress.getByAddress(ByteArray(4).also(data::readFully)).hostAddress ?: throw invalid()
-            SavedConnection(mode, host, DeviceOverview.PORT).also {
+            SavedConnection(PairingMode.LAN, host, DeviceOverview.PORT).also {
                 if (DeviceOverview.recoveryAddress(it) == null) throw invalid()
             }
         }
-        if (routes.distinct().size != count || data.read() != -1 ||
-            routes.groupingBy { it.mode }.eachCount().values.any { it > RECOVERY_LIMIT_PER_MODE }) throw invalid()
+        if (data.read() != -1 || seen.groupingBy { it.first }.eachCount().values.any { it > RECOVERY_LIMIT_PER_MODE }) throw invalid()
         return routes
     }
 
-    fun write(output: OutputStream, coordinator: PairingPeer, routes: List<SavedConnection>) {
+    fun write(output: OutputStream, coordinator: PairingPeer, routes: List<SavedConnection>,
+        reserved: List<ByteArray> = emptyList()) {
         if (!fingerprintPattern.matches(coordinator.fingerprint) || coordinator.networkId == emptyNetwork ||
             routes.map { it.mode }.distinct().size != routes.size) throw invalid()
         val data = DataOutputStream(output)
@@ -71,10 +78,11 @@ internal object ConnectionRecord {
         data.write(coordinator.fingerprint.unhex())
         data.writeLong(coordinator.networkId.mostSignificantBits)
         data.writeLong(coordinator.networkId.leastSignificantBits)
-        writeRoutes(data, routes)
+        writeRoutes(data, routes, reserved)
     }
 
-    fun writePeer(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>) {
+    fun writePeer(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>,
+        reserved: List<ByteArray> = emptyList()) {
         val generation = peerGeneration(enrollment)
         validatePeerRoutes(routes)
         val data = DataOutputStream(output)
@@ -83,38 +91,40 @@ internal object ConnectionRecord {
         data.write(enrollment.peer.fingerprint.unhex())
         data.writeLong(generation.mostSignificantBits)
         data.writeLong(generation.leastSignificantBits)
-        writeRoutes(data, routes)
+        writeRoutes(data, routes, reserved)
     }
 
-    private fun writeRoutes(data: DataOutputStream, routes: List<SavedConnection>) {
+    private fun writeRoutes(data: DataOutputStream, routes: List<SavedConnection>, reserved: List<ByteArray>) {
         if (routes.distinctBy { it.mode }.size != routes.size) throw invalid()
-        data.writeByte(routes.size)
+        data.writeByte(routes.size + reserved.size)
         for (route in routes) {
             if (route.target().host != route.host) throw invalid()
-            data.writeByte(if (route.mode == PairingMode.LAN) 1 else 2)
+            data.writeByte(1)
             data.writeByte(route.host.length)
             data.write(route.host.toByteArray(Charsets.US_ASCII))
             data.writeShort(route.port)
         }
+        reserved.forEach { data.write(it) }
     }
 
-    fun read(input: InputStream, coordinator: PairingPeer): List<SavedConnection> {
+    fun read(input: InputStream, coordinator: PairingPeer, retain: (ByteArray) -> Unit = {}): List<SavedConnection> {
         val data = DataInputStream(input)
         if (data.readInt() != MAGIC) throw invalid()
         val pin = ByteArray(32).also { data.readFully(it) }.hex()
         val network = UUID(data.readLong(), data.readLong())
         if (network == emptyNetwork) throw invalid()
-        val routes = readRoutes(data)
-        return if (pin == coordinator.fingerprint && network == coordinator.networkId) routes else emptyList()
+        val current = pin == coordinator.fingerprint && network == coordinator.networkId
+        val routes = readRoutes(data) { if (current) retain(it) }
+        return if (current) routes else emptyList()
     }
 
-    fun readPeer(input: InputStream, enrollment: PairingEnrollment): List<SavedConnection> {
+    fun readPeer(input: InputStream, enrollment: PairingEnrollment, retain: (ByteArray) -> Unit = {}): List<SavedConnection> {
         val generation = peerGeneration(enrollment)
         val data = DataInputStream(input)
         fun pin() = ByteArray(32).also(data::readFully).hex()
         if (data.readInt() != PEER_MAGIC || pin() != enrollment.localPin || pin() != enrollment.peer.fingerprint ||
             UUID(data.readLong(), data.readLong()) != generation) throw invalid()
-        return readRoutes(data).also(::validatePeerRoutes)
+        return readRoutes(data, retain).also(::validatePeerRoutes)
     }
 
     private fun validatePeerRoutes(routes: List<SavedConnection>) {
@@ -127,22 +137,27 @@ internal object ConnectionRecord {
         return enrollment.generation ?: throw invalid()
     }
 
-    private fun readRoutes(data: DataInputStream): List<SavedConnection> {
+    private fun readRoutes(data: DataInputStream, retain: (ByteArray) -> Unit): List<SavedConnection> {
         val count = data.readUnsignedByte()
         if (count > 2) throw invalid()
-        val routes = List(count) {
-            val mode = when (data.readUnsignedByte()) {
-                1 -> PairingMode.LAN
-                2 -> PairingMode.TAILSCALE
-                else -> throw invalid()
+        val seen = mutableSetOf<Int>()
+        val routes = (0 until count).mapNotNull {
+            val mode = data.readUnsignedByte()
+            if (mode !in 1..2 || !seen.add(mode)) throw invalid()
+            val bytes = ByteArray(data.readUnsignedByte()).also { data.readFully(it) }
+            val port = data.readUnsignedShort()
+            if (mode == 2) {
+                // Keep historical bytes on LAN updates without interpreting them as an endpoint.
+                retain(byteArrayOf(2, bytes.size.toByte()) + bytes + byteArrayOf((port ushr 8).toByte(), port.toByte()))
+                return@mapNotNull null
             }
-            val host = ByteArray(data.readUnsignedByte()).also { data.readFully(it) }.toString(Charsets.US_ASCII)
-            val route = SavedConnection(mode, host, data.readUnsignedShort())
+            val host = bytes.toString(Charsets.US_ASCII)
+            val route = SavedConnection(PairingMode.LAN, host, port)
             // Only canonical host and separate port are stored, never an invitation or endpoint URL.
             if (route.target().host != host) throw invalid()
             route
         }
-        if (routes.map { it.mode }.distinct().size != count || data.read() != -1) throw invalid()
+        if (data.read() != -1) throw invalid()
         return routes
     }
 
@@ -175,7 +190,8 @@ internal class ConnectionStore(context: Context,
     fun recover(enrollment: PairingEnrollment, route: SavedConnection, cancel: PairingCancellation,
         publish: (() -> Unit) -> Unit) = synchronized(lock) {
         val base = recoveryFile(enrollment)
-        val old = readRecovery(enrollment)
+        val reserved = mutableListOf<ByteArray>()
+        val old = readFile(base) { ConnectionRecord.readRecovery(it, enrollment) { raw -> reserved.add(raw) } }.orEmpty()
         val updated = (listOf(route) + old).distinct()
         val ordered = PairingMode.entries.flatMap { mode ->
             updated.filter { it.mode == mode }.take(ConnectionRecord.RECOVERY_LIMIT_PER_MODE)
@@ -187,7 +203,7 @@ internal class ConnectionStore(context: Context,
             cancel.check()
             try {
                 FileOutputStream(staged).use {
-                    ConnectionRecord.writeRecovery(it, enrollment, ordered)
+                    ConnectionRecord.writeRecovery(it, enrollment, ordered, reserved)
                     it.fd.sync()
                 }
                 cancel.publish {
@@ -210,7 +226,9 @@ internal class ConnectionStore(context: Context,
     fun savePeer(enrollment: PairingEnrollment, cancellation: PairingCancellation, routes: List<SavedConnection>,
         beforePublish: () -> Unit) = synchronized(lock) {
         val base = peerFile(enrollment)
-        write(base, cancellation, { ConnectionRecord.writePeer(it, enrollment, routes) }, beforePublish)
+        val reserved = mutableListOf<ByteArray>()
+        readFile(base) { ConnectionRecord.readPeer(it, enrollment) { raw -> reserved.add(raw) } }
+        write(base, cancellation, { ConnectionRecord.writePeer(it, enrollment, routes, reserved) }, beforePublish)
         if (readFile(base) { ConnectionRecord.readPeer(it, enrollment) } != routes) throw IOException("Could not save peer routes.")
     }
 
@@ -264,7 +282,9 @@ internal class ConnectionStore(context: Context,
         read: () -> List<SavedConnection>, edit: (List<SavedConnection>) -> List<SavedConnection>) = synchronized(lock) {
         cancellation?.check()
         val desired = edit(read())
-        write(base, cancellation, { ConnectionRecord.write(it, coordinator, desired) })
+        val reserved = mutableListOf<ByteArray>()
+        readFile(base) { ConnectionRecord.read(it, coordinator) { raw -> reserved.add(raw) } }
+        write(base, cancellation, { ConnectionRecord.write(it, coordinator, desired, reserved) })
         if (readFile(base, coordinator) != desired) throw IOException("Could not save Clover connections.")
     }
 

@@ -10,10 +10,34 @@ internal sealed partial class NativeQuitOrdering(string entry, string directory)
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(8);
     private const BindingFlags Private = BindingFlags.Instance | BindingFlags.NonPublic;
     private Exception? failure;
+    private bool completed;
 
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args[0] == "devices-dispatch")
+        {
+            Exception? result = null;
+            bool devicesCompleted = false;
+            ServiceApplication.Run(async () =>
+            {
+                try
+                {
+                    await VerifyDevicesDispatchAsync(args[1]);
+                    devicesCompleted = true;
+                }
+                catch (Exception error) { result = error; }
+                finally { Current.Exit(); }
+            });
+            if (result is not null) { Console.Error.WriteLine(result); return 1; }
+            if (!devicesCompleted)
+            {
+                Console.Error.WriteLine("WinUI exited before Devices dispatcher verification completed.");
+                return 1;
+            }
+            Console.WriteLine("PASS native Devices dispatcher activation, same-window restore, and close/reopen");
+            return 0;
+        }
         NativeQuitOrdering? app = null;
         WinRT.ComWrappersSupport.InitializeComWrappers();
         Start(_ =>
@@ -22,14 +46,75 @@ internal sealed partial class NativeQuitOrdering(string entry, string directory)
             app = new(args[0], args[1]);
         });
         if (app?.failure is { } error) { Console.Error.WriteLine(error); return 1; }
-        return app is null ? 1 : 0;
+        if (app is not { completed: true })
+        {
+            Console.Error.WriteLine($"WinUI exited before {args[0]} verification completed.");
+            return 1;
+        }
+        Console.WriteLine($"PASS native {args[0]} retired overview publication before pairing cleanup");
+        return 0;
     }
 
     protected override void OnLaunched(LaunchActivatedEventArgs args)
     {
-        try { Verify(); }
+        try
+        {
+            Verify();
+            completed = true;
+        }
         catch (Exception error) { failure = error; }
         finally { Exit(); }
+    }
+
+    private static async Task VerifyDevicesDispatchAsync(string directory)
+    {
+        using var lifetime = new CancellationTokenSource(Deadline);
+        var controller = new TrayController(async (ready, ct) =>
+        {
+            ready();
+            await Task.Delay(Timeout.Infinite, ct);
+        });
+        using var tray = new NativeTrayWindow(controller, new PairingManager(directory));
+        var message = typeof(NativeTrayWindow).GetMethod("WindowMessage", Private)!;
+        var pairing = (PairingWindow)typeof(NativeTrayWindow).GetField("pairingWindow", Private)!.GetValue(tray)!;
+        var window = typeof(PairingWindow).GetField("window", Private)!;
+        var icon = typeof(NativeTrayWindow).GetField("iconAdded", Private)!;
+        try
+        {
+            await controller.StartAsync().WaitAsync(lifetime.Token);
+            icon.SetValue(tray, true);
+            Click();
+            Click();
+            if (window.GetValue(pairing) is not null) throw new Exception("Devices opened inside the Shell callback rather than on the dispatcher.");
+            while (window.GetValue(pairing) is not Window { Content: FrameworkElement { IsLoaded: true } })
+                await Task.Delay(20, lifetime.Token);
+            var original = (Window)window.GetValue(pairing)!;
+            var popup = typeof(NativeTrayWindow).GetField("popup", Private)!.GetValue(tray)!;
+            var popupWindow = (Window)popup.GetType().GetProperty("Window", Private)!.GetValue(popup)!;
+            if (popupWindow.AppWindow.IsVisible) throw new Exception("Opening Devices exposed a second tray window.");
+            var presenter = (Microsoft.UI.Windowing.OverlappedPresenter)original.AppWindow.Presenter;
+            presenter.Minimize();
+            Click();
+            while (presenter.State == Microsoft.UI.Windowing.OverlappedPresenterState.Minimized)
+                await Task.Delay(20, lifetime.Token);
+            if (!ReferenceEquals(original, window.GetValue(pairing)) || popupWindow.AppWindow.IsVisible)
+                throw new Exception("Repeated activation did not restore just the original Devices window.");
+            pairing.Close();
+            Click();
+            Click();
+            while (window.GetValue(pairing) is not Window { Content: FrameworkElement { IsLoaded: true } })
+                await Task.Delay(20, lifetime.Token);
+            if (ReferenceEquals(original, window.GetValue(pairing)) || popupWindow.AppWindow.IsVisible)
+                throw new Exception("Reopening Devices did not leave exactly one visible window.");
+        }
+        finally
+        {
+            icon.SetValue(tray, false);
+            await controller.QuitAsync().WaitAsync(Deadline);
+        }
+
+        void Click() => message.Invoke(tray, [(nint)0, TrayPolicy.CallbackMessage, (nuint)0,
+            (nint)((TrayPolicy.IconId << 16) | 0x0400)]);
     }
 
     private void Verify()
@@ -104,6 +189,5 @@ internal sealed partial class NativeQuitOrdering(string entry, string directory)
             controller.QuitAsync().WaitAsync(Deadline).GetAwaiter().GetResult();
         }
         if (controller.Status != TrayStatus.Stopped) throw new Exception("Quit failed to drain the overview worker.");
-        Console.WriteLine($"PASS native {entry} retired overview publication before pairing cleanup");
     }
 }

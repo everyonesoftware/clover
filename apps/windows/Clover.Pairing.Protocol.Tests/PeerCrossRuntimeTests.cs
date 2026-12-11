@@ -51,8 +51,7 @@ internal static class PeerCrossRuntimeTests
                 Check(saved == peer && isReceiver == receiver, "Route exchange must follow local trust persistence.");
                 if (mode == "qr") Check(await AutomaticRouteSetup.ExchangePeerLanHintsAsync(stream, null, token) is null,
                     "Loopback fixture unexpectedly offered a LAN hint.");
-                Check(await AutomaticRouteSetup.ExchangePeerHintsAsync(stream, null, token) is null,
-                    "Loopback fixture unexpectedly offered a Tailscale hint.");
+                await AutomaticRouteSetup.ExchangeReservedHintAsync(stream, token);
                 await AutomaticRouteSetup.ExchangeAsync(stream, isReceiver, [], (_, _) =>
                     throw new InvalidOperationException("Loopback fixture unexpectedly offered a route."), token, bestEffort: false);
                 completed = true;

@@ -2,13 +2,6 @@ using System.Net;
 
 namespace Clover.Service.Pairing;
 
-internal static partial class PairingNetwork
-{
-    // Only the Protocol executable can substitute this dedicated loopback subnet for a tunnel.
-    // The compiler erases the unimplemented partial call in every production assembly.
-    static partial void AllowFixtureTailAddress(IPAddress address, ref bool eligible) =>
-        eligible |= address.GetAddressBytes() is [127, 0, 77, 1 or 2];
-}
 
 internal static partial class PeerPairingSession
 {
@@ -60,9 +53,11 @@ internal sealed partial class WindowsDeviceOverview
 
     static partial void TranslateTestDestination(ConnectionRoute route, ref ConnectionRoute destination)
     {
+        if (route is { Mode: PairingMode.Lan, OverviewOnly: false } && route.Host is "192.168.77.1" or "192.168.77.2")
+            destination = route with { Host = "127.0.77." + route.Host.Split('.')[^1] };
         if (route is { Mode: PairingMode.Lan, OverviewOnly: true } && route.Host is "192.168.74.41" or "192.168.74.42" or "192.168.74.43")
             destination = route with { Host = "127.0.76." + route.Host.Split('.')[^1] };
-        if (route is { Mode: PairingMode.Tailscale, Host: "100.101.40.20", OverviewOnly: true })
+        if (route is { Mode: PairingMode.Lan, Host: "192.168.75.20", OverviewOnly: true })
             destination = route with { Host = "127.0.77.1" };
     }
 }

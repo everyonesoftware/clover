@@ -33,14 +33,6 @@ internal static class WindowsPairingIngress
     [DllImport("iphlpapi.dll", ExactSpelling = true)]
     private static extern uint GetBestInterface(uint destination, out uint index);
 
-    [StructLayout(LayoutKind.Sequential, Size = 56)]
-    private struct ForwardRow
-    {
-        internal uint Destination, Mask, Policy, NextHop, Interface;
-    }
-
-    [DllImport("iphlpapi.dll", ExactSpelling = true)]
-    private static extern uint GetBestRoute(uint destination, uint source, out ForwardRow route);
 
     [UnmanagedFunctionPointer(CallingConvention.Winapi)]
     private delegate void RouteCallback(nint context, nint row, int notificationType);
@@ -81,17 +73,6 @@ internal static class WindowsPairingIngress
         }
     }
 
-    internal static bool UsesExactIPv4Route(PairingLanScope scope, IPAddress peer)
-    {
-        if (!OperatingSystem.IsWindows() || scope.InterfaceIndex <= 0 ||
-            peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
-            scope.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork) return false;
-        uint target = BinaryPrimitives.ReadUInt32LittleEndian(peer.GetAddressBytes());
-        uint source = BinaryPrimitives.ReadUInt32LittleEndian(scope.Address.GetAddressBytes());
-        return GetBestRoute(target, source, out var route) == 0 && route.Destination == target &&
-            route.Mask == uint.MaxValue && route.NextHop == 0 && route.Interface == scope.InterfaceIndex &&
-            UsesBestIPv4Interface(scope.InterfaceIndex, peer);
-    }
 
     [StructLayout(LayoutKind.Explicit, Size = 28)] // SOCKADDR_INET
     private struct IPv4Address
@@ -115,29 +96,22 @@ internal static class WindowsPairingIngress
 
     internal static bool UsesOnLinkIPv4Route(PairingLanScope scope, IPAddress peer)
     {
-        bool tunnel = PairingNetwork.IsCanonicalTailscaleDevice(scope.Address);
         if (!OperatingSystem.IsWindows() || scope.InterfaceIndex <= 0 ||
             peer.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
             scope.Address.AddressFamily != System.Net.Sockets.AddressFamily.InterNetwork ||
-            (tunnel ? !PairingNetwork.IsCanonicalTailscaleDevice(peer) :
-                !scope.ContainsHost(peer) && !peer.Equals(scope.Broadcast))) return false;
+            (!scope.ContainsHost(peer) && !peer.Equals(scope.Broadcast))) return false;
         var source = Address(scope.Address);
         var target = Address(peer);
         if (GetBestRoute2(0, (uint)scope.InterfaceIndex, in source, in target, 0, out var route, out var chosen) != 0 ||
             route.Interface != scope.InterfaceIndex || chosen.Family != 2 || chosen.Address != source.Address ||
             route.Prefix.Family != 2 || route.NextHop.Family is not (0 or 2) || route.NextHop.Address != 0 ||
-            route.PrefixLength is 0 or > 32 || (tunnel && route.PrefixLength != 32)) return false;
+            route.PrefixLength is 0 or > 32) return false;
         uint mask = uint.MaxValue << (32 - route.PrefixLength);
         return (BinaryPrimitives.ReverseEndianness(target.Address) & mask) == BinaryPrimitives.ReverseEndianness(route.Prefix.Address);
 
         static IPv4Address Address(IPAddress ip) => new()
             { Family = 2, Address = BinaryPrimitives.ReadUInt32LittleEndian(ip.GetAddressBytes()) };
     }
-
-    internal static bool HasTailRoute(PairingEndpoint endpoint, IPAddress peer) =>
-        endpoint.Mode == PairingMode.Tailscale &&
-        PairingNetwork.IsTailscaleDevice(peer) && !peer.Equals(endpoint.Scope.Address) &&
-        UsesBestIPv4Interface(endpoint.Scope.InterfaceIndex, peer);
 
     internal static bool UsesBestIPv4Interface(int expected, IPAddress peer) => OperatingSystem.IsWindows() &&
         peer.AddressFamily == System.Net.Sockets.AddressFamily.InterNetwork &&

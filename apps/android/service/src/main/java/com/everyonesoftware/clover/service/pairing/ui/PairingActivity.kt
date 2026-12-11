@@ -30,8 +30,7 @@ import android.widget.ImageView
 import android.widget.ImageButton
 import android.widget.LinearLayout
 import android.widget.PopupMenu
-import android.widget.RadioButton
-import android.widget.RadioGroup
+
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.ComponentActivity
@@ -1126,7 +1125,7 @@ class PairingActivity : ComponentActivity() {
             for (route in routes.sortedBy { it.mode.ordinal }) {
                 val row = compactRow(R.drawable.ic_pairing_route, getString(routeMode(route)),
                     getString(R.string.connection_endpoint, route.host, route.port), endpoint = true, container = container)
-                val label = if (route.mode == PairingMode.LAN) R.string.connection_remove_lan else R.string.connection_remove_tailscale
+                val label = R.string.connection_remove_lan
                 iconAction(row, R.drawable.ic_pairing_more, label = getString(R.string.connection_options, getString(routeMode(route)))) { anchor ->
                     menu(anchor, label) { if (current()) confirmRemoveRoute(peer, route, label) }
                 }
@@ -1148,9 +1147,7 @@ class PairingActivity : ComponentActivity() {
                         actions += deviceAction(R.string.connection_listen, container = container) {
                             if (current()) listenerForm(peer, PairingMode.LAN)
                         }
-                        actions += deviceAction(R.string.connection_listen_tailscale, container = container) {
-                            if (current()) listenerForm(peer, PairingMode.TAILSCALE)
-                        }
+
                     }
                     setDisclosureIcon(tools, expanded = true)
                     ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_expanded))
@@ -1201,20 +1198,19 @@ class PairingActivity : ComponentActivity() {
             .show()
     }
 
-    private fun routeMode(route: SavedConnection) = if (route.mode == PairingMode.LAN) R.string.pairing_lan else R.string.pairing_tailscale
+    private fun routeMode(route: SavedConnection) = when (route.mode) { PairingMode.LAN -> R.string.pairing_lan }
 
     private fun routeLabel(route: SavedConnection) = getString(R.string.connection_route,
         getString(routeMode(route)), route.host, route.port)
 
     private fun listenerForm(peer: PairingPeer, mode: PairingMode) {
         val reopen = backend.reopen ?: return
-        val tailscale = mode == PairingMode.TAILSCALE
-        layout(Page.LISTENER_FORM, if (tailscale) R.string.connection_listen_tailscale else R.string.connection_listen)
+        layout(Page.LISTENER_FORM, R.string.connection_listen)
         text(getString(R.string.pairing_device, peer.name))
-        status(if (tailscale) R.string.connection_listen_tailscale_instructions else R.string.connection_listen_instructions)
-        val addressError = if (tailscale) R.string.connection_listen_tailscale_address else R.string.connection_listen_address
+        status(R.string.connection_listen_instructions)
+        val addressError = R.string.connection_listen_address
         val field = EditText(this).apply {
-            setHint(if (tailscale) R.string.connection_listen_tailscale_hint else R.string.connection_listen_lan_hint)
+            setHint(R.string.connection_listen_lan_hint)
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_PHONE
             isSaveEnabled = false
@@ -1236,7 +1232,7 @@ class PairingActivity : ComponentActivity() {
                     result?.let(::refreshSummary) ?: getString(R.string.connection_listen_closed)
                 } catch (_: ConnectionUnavailable) {
                     cancel.check()
-                    getString(if (tailscale) R.string.connection_listen_tailscale_unavailable else R.string.connection_listen_unavailable)
+                    getString(R.string.connection_listen_unavailable)
                 }
             }
         }
@@ -1246,7 +1242,7 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun refreshSummary(result: AutomaticRouteSetup.Exchange): String = getString(R.string.connection_refresh_result,
-        refreshStatus(result.status(PairingMode.LAN)), refreshStatus(result.status(PairingMode.TAILSCALE)))
+        refreshStatus(result.status(PairingMode.LAN)))
 
     private fun refreshStatus(status: AutomaticRouteSetup.Status) = getString(when (status) {
         AutomaticRouteSetup.Status.NOT_OFFERED -> R.string.connection_refresh_not_offered
@@ -1350,24 +1346,7 @@ class PairingActivity : ComponentActivity() {
     private fun manual(coordinator: PairingPeer, refreshing: Boolean = false) {
         layout(Page.CONNECTION_FORM, if (refreshing) R.string.connection_refresh else R.string.connection_add)
         text(getString(R.string.pairing_device, coordinator.name))
-        fun instructionsFor(tailscale: Boolean) = when {
-            refreshing && tailscale -> R.string.connection_refresh_tailscale_instructions
-            refreshing -> R.string.connection_refresh_instructions
-            tailscale -> R.string.connection_tailscale_instructions
-            else -> R.string.connection_lan_instructions
-        }
-        val choices = RadioGroup(this)
-        fun choice(label: Int) = RadioButton(this).apply {
-            id = View.generateViewId()
-            setText(label)
-            minHeight = dp(48)
-            choices.addView(this)
-        }
-        val lan = choice(R.string.pairing_lan)
-        val tailscale = choice(R.string.pairing_tailscale)
-        content.addView(choices)
-        choices.check(lan.id)
-        val instructions = text(getString(instructionsFor(false)))
+        text(getString(if (refreshing) R.string.connection_refresh_instructions else R.string.connection_lan_instructions))
         val field = EditText(this).apply {
             setHint(R.string.pairing_address)
             isSingleLine = true
@@ -1386,23 +1365,16 @@ class PairingActivity : ComponentActivity() {
         }
         field.nextFocusForwardId = portField.id
         content.addView(portField, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
-        choices.setOnCheckedChangeListener { _, selected ->
-            instructions.setText(instructionsFor(selected == tailscale.id))
-            field.error = null
-            portField.error = null
-        }
         fun submit() {
-            val mode = if (choices.checkedRadioButtonId == tailscale.id) PairingMode.TAILSCALE else PairingMode.LAN
             field.error = null
             portField.error = null
             val target = try {
-                PairingTarget.manual(field.text.toString().trim(), portField.text.toString().trim(), mode)
+                PairingTarget.manual(field.text.toString().trim(), portField.text.toString().trim(), PairingMode.LAN)
             } catch (_: PairingPortError) {
                 portField.error = getString(R.string.pairing_port_error)
                 return
             } catch (_: IOException) {
-                field.error = getString(if (mode == PairingMode.TAILSCALE) R.string.pairing_tailscale_address_error
-                    else R.string.pairing_address_error)
+                field.error = getString(R.string.pairing_address_error)
                 return
             }
             getSystemService(InputMethodManager::class.java).hideSoftInputFromWindow(field.windowToken, 0)

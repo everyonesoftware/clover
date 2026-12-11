@@ -21,7 +21,9 @@ internal static class DeviceOverviewTests
             {
                 var decoded = await DeviceOverviewWire.ReadAsync(new MemoryStream(bytes), default, version2: true);
                 accepted = true;
-                Need(DeviceOverviewWire.Encode(decoded, version2: true).SequenceEqual(bytes), "V2 frame did not round trip exactly.");
+                var lan = bytes.Skip(4).Chunk(5).Where(record => record[0] == 1).ToArray();
+                byte[] expected = [.. bytes[..3], (byte)lan.Length, .. lan.SelectMany(record => record)];
+                Need(DeviceOverviewWire.Encode(decoded, version2: true).SequenceEqual(expected), "V2 frame lost LAN data or retained a reserved record.");
             }
             catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { }
             Need(accepted == vector.GetProperty("valid").GetBoolean(), "Shared v2 vector: " + vector.GetProperty("case").GetString());

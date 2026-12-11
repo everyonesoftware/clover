@@ -34,7 +34,7 @@ internal interface IPairingView
     void SetAddDeviceSearching(bool searching, PairingArea area = PairingArea.LocalNetwork);
 }
 
-internal enum PairingArea { Body, Commands, Detail, DetailCommands, Overview, DeviceStatus, LocalNetwork, Tailscale, QrCode, Manual }
+internal enum PairingArea { Body, Commands, Detail, DetailCommands, Overview, DeviceStatus, LocalNetwork, QrCode, Manual }
 internal enum PairingTextStyle { Normal, Heading }
 internal sealed record RouteRow(string Mode, string? Address, string Status, RouteEvidence Evidence);
 internal interface IPairingControl

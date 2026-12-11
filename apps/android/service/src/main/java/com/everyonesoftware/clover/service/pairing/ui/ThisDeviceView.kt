@@ -103,7 +103,7 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
     }
 
     private fun mode(route: SavedConnection) = context.getString(
-        if (route.mode == PairingMode.LAN) R.string.pairing_lan else R.string.pairing_tailscale)
+        R.string.pairing_lan)
 
     fun showRouteEvidence(evidence: List<OverviewRouteEvidence>, searching: Boolean) {
         routeRetry?.isEnabled = !searching

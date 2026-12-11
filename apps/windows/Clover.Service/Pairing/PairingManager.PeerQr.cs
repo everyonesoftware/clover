@@ -16,7 +16,7 @@ internal sealed partial class PairingManager
             .ToHashSet(StringComparer.Ordinal);
         await PeerQrSession.ShowAsync(identity, Environment.MachineName, known, PairingNetwork.Current,
             endpoint => WindowsPairingIngress.IsIsolated(endpoint.Scope.InterfaceIndex) && Current(endpoint),
-            WindowsPairingIngress.HasTailRoute, display, confirm, (peer, session) => state.SavePeerEnrollment(peer, identity, session),
+            display, confirm, (peer, session) => state.SavePeerEnrollment(peer, identity, session),
             QrRoutes(identity), token).ConfigureAwait(false);
     }, ct);
 
@@ -43,12 +43,11 @@ internal sealed partial class PairingManager
     private static bool Current(PairingEndpoint endpoint) => PairingNetwork.Current(endpoint.Mode)
         .Any(e => PairingNetwork.SameEndpoint(e, endpoint));
 
-    private static bool AllowsTarget(PairingEndpoint local, PeerQrEndpoint remote) => !local.Scope.Address.Equals(remote.Address) &&
-        (remote.Mode == PairingMode.Tailscale ? WindowsPairingIngress.HasTailRoute(local, remote.Address) :
-            local.Scope.ContainsHost(remote.Address));
+    private static bool AllowsTarget(PairingEndpoint local, PeerQrEndpoint remote) => remote.Eligible &&
+        local.Mode == PairingMode.Lan && !local.Scope.Address.Equals(remote.Address) && local.Scope.ContainsHost(remote.Address);
 
     private ScopedPeerRouteExchange QrRoutes(X509Certificate2 identity) => (socket, endpoint, stream, receiver, peer, generation,
         requireScope, session) => AutomaticRouteSetup.RunPeerAsync(((IPEndPoint)socket.Client.RemoteEndPoint!).Address,
             endpoint, stream, receiver, identity, peer, generation, state, PairingNetwork.Current, CurrentSelected,
-            requireScope, session, WindowsPairingIngress.HasTailRoute, outcome => LastRouteSetup = outcome, qr: true);
+            requireScope, session, outcome => LastRouteSetup = outcome, qr: true);
 }

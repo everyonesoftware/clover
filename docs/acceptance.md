@@ -2,7 +2,7 @@
 
 ## Automatic peer introductions (physical acceptance pending)
 
-Use two Windows PCs and a physical Android phone on an isolated test profile and trusted LAN with peer traffic allowed. Use Windows 11 for Android TLS 1.3 interoperability and Android API 29+ with scoped ingress capability. Tailscale may remain connected; verify actual test traffic stays on Ethernet/Wi-Fi. Do not disable the firewall or bypass Clover approval. See the [protocol](../contracts/paired-device-transitivity.md).
+Use two Windows PCs and a physical Android phone on isolated test profiles and a trusted LAN with peer traffic allowed. Use Windows 11 for Android TLS 1.3 interoperability and Android API 29+ with scoped ingress capability. Verify actual test traffic stays on on-link Ethernet or Wi-Fi. No VPN or additional networking client is required; do not change router or firewall settings without separate approval or bypass Clover approval. See the [protocol](../contracts/paired-device-transitivity.md).
 
 - [ ] Update all three devices. Check that **Devices** opens normally and there is no separate LAN Mesh action or Android LAN network panel. Existing direct pairings remain.
 - [ ] Pair TOWER with FRAMEWORK and the phone with FRAMEWORK via **Add Device**, with approval on both sides. Do not pair TOWER with the phone. Keep Devices open on the phone and Windows tray services running.
@@ -23,11 +23,15 @@ Use the same isolated LAN and disposable profiles as above, with both apps on th
 
 ## Automatic LAN route recovery (physical acceptance pending)
 
-Use a Windows PC and a physical Android phone with a disposable direct pairing. Keep the Windows tray and Android foreground service running but leave both Devices screens closed. Disable Tailscale on the test peers with the owner's approval. Record the IPs and pairing identities before the test. Use an owner-approved test LAN where a reconnect can be made to yield a different IPv4 address; a Wi-Fi toggle alone is not evidence of churn.
+Use a Windows PC and a physical Android phone with a disposable direct pairing. Keep the Windows tray and Android foreground service running but leave both Devices screens closed. Record the IPs and pairing identities before the test. Use an owner-approved test LAN where a reconnect can yield a different IPv4 address without changing router settings; a Wi-Fi toggle alone is not evidence of churn.
 
 - [ ] Take the phone offline, leave the PC's network unchanged, then reconnect the phone on the same LAN with a confirmed different IPv4 address. Before interacting with either UI, capture fresh authenticated LAN route evidence in both directions at the current addresses. Record elapsed time from network return to verification and confirm the pairing identities did not change.
-- [ ] Repeat with Windows changing address while the phone stays on the same address; then take both peers offline and bring them back with both addresses changed. Include an outage long enough to leave the quick retry phase. No Retry, Add Device, foregrounding, or Tailscale traffic may cause the observed recovery.
+- [ ] Repeat with Windows changing address while the phone stays on the same address; then take both peers offline and bring them back with both addresses changed. Include an outage long enough to leave the quick retry phase. Require authenticated on-link LAN recovery without Retry, Add Device or foregrounding.
 - [ ] For the separate introduced-peer scenario, let both endpoints learn each other first, take the introducer offline, and repeat address churn. Record whether the endpoints independently reestablish authenticated LAN connectivity; a result for directly paired devices does not establish this behavior.
+
+## Windows tray and network-change regression
+
+- [ ] Independently of two-device recovery, run the native Windows tray and Devices lifecycle check on an isolated profile. Close Devices without quitting from the tray, change the Windows LAN connection while Devices stays closed, then use **Open Clover** to reopen Devices. Verify the tray stays running, the window opens normally, and opening **Add Device** shows current scoped LAN state, not addresses or results from the previous scope. Repeat with no eligible LAN and after it returns. Require no restart, stale discovery rows or unsolicited pairing prompt; verify existing pairing identities are unchanged. Record native window evidence separately from live peer acceptance.
 
 ## Historical storage acceptance (retired)
 

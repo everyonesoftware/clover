@@ -19,7 +19,7 @@ import javax.net.ssl.SSLSocket
 @RequiresApi(29)
 internal class AndroidLanMesh(context: Context) : LanMeshBackend {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
-    private val lan = AutomaticLanPath(connectivity, PairingVpn(connectivity))
+    private val lan = AutomaticLanPath(connectivity, LanRouteExclusions(connectivity))
     private val blocked = ConcurrentHashMap.newKeySet<Network>()
     private val peers = PeerTrust(context)
     private val connections = ConnectionStore(context)

@@ -48,8 +48,10 @@ class DeviceOverviewTest {
             if (valid.toBoolean()) {
                 val (reply, routes) = DeviceOverview.receiveRecovery(hex.unhex().inputStream())
                 assertEquals(name, OverviewReply.InventoryUnavailable, reply)
-                assertEquals(name, (hex.length - 8) / 10, routes.size)
-                assertArrayEquals(name, hex.unhex(), DeviceOverview.encodeRecovery(DeviceOverview.encode(null), routes.reversed()))
+                val lanRecords = hex.drop(8).chunked(10).filter { it.startsWith("01") }
+                assertEquals(name, lanRecords.size, routes.size)
+                val lanFrame = "020000%02x".format(lanRecords.size) + lanRecords.joinToString("")
+                assertArrayEquals(name, lanFrame.unhex(), DeviceOverview.encodeRecovery(DeviceOverview.encode(null), routes.reversed()))
             } else assertThrows(name, ConnectionRejected::class.java) { DeviceOverview.receiveRecovery(hex.unhex().inputStream()) }
         }
     }

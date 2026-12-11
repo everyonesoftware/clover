@@ -4,17 +4,19 @@
   "legacyRequest": "0100112233445566778899aabbccddeeff",
   "offerFrameVectors": [
     { "case": "unavailable, no receive endpoints", "hex": "02000000", "valid": true },
-    { "case": "unavailable, two LAN and one Tailscale endpoint", "hex": "0200000301c0a8445301c0a844540264650057", "valid": true },
+    { "case": "unavailable, two LAN endpoints", "hex": "0200000201c0a8445301c0a84454", "valid": true },
+    { "case": "unavailable, two LAN endpoints and one ignored reserved record", "hex": "0200000301c0a8445301c0a844540264650057", "valid": true },
     { "case": "legacy frame missing v2 count", "hex": "020000", "valid": false },
     { "case": "oversized count", "hex": "02000009", "valid": false },
     { "case": "unknown mode", "hex": "0200000103c0a84453", "valid": false },
-    { "case": "tail address advertised as LAN", "hex": "020000010164650057", "valid": false },
-    { "case": "reserved Tailscale address", "hex": "020000010264640057", "valid": false },
-    { "case": "LAN address advertised as Tailscale", "hex": "0200000102c0a84453", "valid": false },
+    { "case": "ineligible IPv4 advertised as LAN", "hex": "020000010164650057", "valid": false },
+    { "case": "reserved record payload is opaque", "hex": "020000010264640057", "valid": true },
+    { "case": "reserved record with LAN-looking payload is ignored", "hex": "0200000102c0a84453", "valid": true },
     { "case": "duplicate candidate", "hex": "0200000201c0a8445301c0a84453", "valid": false },
     { "case": "LAN candidates out of order", "hex": "0200000201c0a8445401c0a84453", "valid": false },
     { "case": "modes out of order", "hex": "02000002026465005701c0a84453", "valid": false },
     { "case": "missing final address octet", "hex": "0200000101c0a844", "valid": false },
+    { "case": "truncated reserved record", "hex": "0200000102646500", "valid": false },
     { "case": "trailing byte", "hex": "0200000000", "valid": false }
   ]
 }
