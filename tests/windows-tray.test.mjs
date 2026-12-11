@@ -222,13 +222,17 @@ test('tray registration and Explorer retry are gated by readiness; lifecycle err
 
 test('Devices routes through the native tray and closes when the service stops', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
-  assert.match(tray, /if \(!CanShowTray\) return;\s*try \{ pairingWindow\.Show\(anchor\); Hide\(\); \}/);
+  assert.match(tray, /view\.OpenClover\.Click[^\n]+OpenClover\(anchor\)/);
+  assert.match(tray, /private void OpenClover\(Point point\)[\s\S]*?popup \?\?= CreatePopup\(\);\s*pairingWindow\.Show\(point\);\s*Hide\(\);/);
   assert.match(tray, /if \(!CanShowTray\)[\s\S]*?pairingWindow\.Close\(\)/);
   assert.match(tray, /quitting = true;\s*try \{ Refresh\(\); \}/);
 });
 
-test('the native tray dispatches both pointer clicks through the shared toggle and anchor policy', () => {
+test('the native tray opens Devices and the context menu through distinct actions', () => {
   const tray = read('apps/windows/Clover.Service/NativeTrayWindow.cs');
   assert.match(tray, /TrayPolicy\.Activate\(wParam, lParam,/);
+  assert.match(tray, /case TrayActivation\.Show:[\s\S]*?Show\(point\.X, point\.Y\);\s*break;/);
+  assert.match(tray, /case TrayActivation\.OpenClover:\s*OpenClover\(/);
+  assert.match(tray, /GetForegroundWindow\(\) != target\) \{ Hide\(\); return; \}/);
   assert.doesNotMatch(tray, /x\s*=\s*rect\.Right|y\s*=\s*rect\.Bottom|callback\.Code\s*[!=]=\s*WM_CONTEXTMENU/);
 });

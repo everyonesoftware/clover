@@ -8,7 +8,8 @@ test('Clover tray opens Devices from its header and retains Quit confirmation', 
   const native = source('NativeTrayWindow.cs');
   assert.match(xaml, /<Button x:Name="OpenClover"[^>]+AutomationProperties.Name="Open Clover"/);
   assert.doesNotMatch(xaml, /x:Name="(?:Browse|Devices|Status|StartStop|Restart|Startup)"|Service running/);
-  assert.match(native, /view\.OpenClover\.Click[\s\S]*?pairingWindow\.Show\(anchor\)/);
+  assert.match(native, /view\.OpenClover\.Click[^\n]+OpenClover\(anchor\)/);
+  assert.match(native, /private void OpenClover\(Point point\)[\s\S]*?pairingWindow\.Show\(point\)/);
   assert.match(native, /view\.Quit\.Click[^\n]+ConfirmQuitAsync/);
   assert.match(native, /DefaultButton = ContentDialogButton\.Close[\s\S]*?PlacePopup\(view, dialog: true\);[\s\S]*?if \(await dialog\.ShowAsync\(\) == ContentDialogResult\.Primary\) BeginQuit\(\)/);
   assert.match(native, /LoadImage\(0, Path\.Combine\(AppContext\.BaseDirectory, "Assets", "Clover.ico"\)/);
@@ -61,11 +62,11 @@ test('notification area opens a WinUI XAML popup instead of painting Win32 contr
   const xaml = source('TrayPopup.xaml');
   for (const name of ['Open Clover', 'Quit Clover']) assert.ok(xaml.includes(name), name);
   for (const api of ['Shell_NotifyIcon', 'TaskbarCreated', 'GetMonitorInfo']) assert.ok(native.includes(api), api);
-  for (const callback of ['NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(source('TrayPolicy.cs').includes(callback), callback);
+  for (const callback of ['WM_LBUTTONUP', 'NIN_SELECT', 'NIN_KEYSELECT', 'WM_CONTEXTMENU']) assert.ok(source('TrayPolicy.cs').includes(callback), callback);
   assert.match(native, /WindowActivationState\.Deactivated/);
   assert.match(native, /VirtualKey\.Escape/);
   assert.doesNotMatch(native, /BrowserPath|--from-tray/);
-  assert.doesNotMatch(native, /WebView|Windows\.Forms|WM_LBUTTONUP/);
+  assert.doesNotMatch(native, /WebView|Windows\.Forms/);
 });
 test('service readiness and quit only use the installation lifecycle signal', () => {
   const program = source('Program.cs');

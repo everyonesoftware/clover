@@ -138,8 +138,9 @@ test('native gate requires the installed Clover tray, Devices activation and ind
  for (const token of ['--installto','CopyFromScreen','UIAutomationClient','Clover.Service.TrayHost','ReadTrayIcon','Open Clover','Quit Clover','A retired tray row is still visible','devicesVerified','--stop','uninstallVerified','Get-RemainingInstallation','cleanupErrors']) assert.ok(source.includes(token),token);
  assert.doesNotMatch(source, /Status: Running/);
  assert.match(source, /Quit confirmation did not show usable Quit and Cancel buttons/);
- assert.match(source, /'NIN_SELECT'\s*=\s*0x10400[\s\S]+?'WM_CONTEXTMENU'\s*=\s*0x1007b/i);
- assert.match(source, /Send-TrayCallback[^\n]*\$callback\.Value\s*\n\s*\$menu=Wait-TrayMenu[^\n]+\s*\n\s*Send-TrayCallback[^\n]*\$callback\.Value\s*\n\s*Wait-TrayDismissal/);
+ assert.match(source, /Send-TrayCallback[^\n]*0x10202[^\n]*\s+Wait-TrayDismissal[^\n]*\s+\$devicesHandle=Wait-Devices/);
+ assert.match(source, /Send-TrayCallback[^\n]*0x1007b[^\n]*\s+Send-TrayCallback[^\n]*0x10206[^\n]*\s+Send-TrayCallback[^\n]*0x1007b[^\n]*\s+\$menu=Wait-TrayMenu/);
+ assert.match(source, /did not open only the menu/);
  assert.match(source, /mode='InjectedShellCallbacksWithUIA'; explorerPointerInputVerified=\$false/);
  assert.match(source, /Startup fault left the tray host alive[\s\S]+?Move-Item -LiteralPath \$startupBlocker[\s\S]+?\$service=Start-Process/);
  assert.match(source, /\$duplicate\.ExitCode -ne 3[\s\S]+Invoke-Bounded \$serviceExe @\('--stop'\)[\s\S]+\$service\.ExitCode -ne 0[\s\S]+service-lifecycle\.json/);

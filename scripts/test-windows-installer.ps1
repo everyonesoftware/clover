@@ -101,7 +101,28 @@ function Wait-TrayDismissal($Service, [IntPtr]$Handle) {
         if (-not $native.Visible -and $visible.Count -eq 0) { return }
         Start-Sleep -Milliseconds 150
     } while ([DateTime]::UtcNow -lt $deadline)
-    throw 'Second callback did not dismiss the realized Clover tray menu'
+    throw 'The realized Clover tray menu did not dismiss'
+}
+function Wait-Devices($Service) {
+    $deadline=[DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $windows=@(foreach ($candidate in @(Get-Elements $Service.Id 'Clover')) {
+            if ($candidate.Current.IsOffscreen -or -not $candidate.Current.NativeWindowHandle) { continue }
+            $devices=$candidate.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.AndCondition]::new(
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Devices'),
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::List)))
+            $local=if($devices){$devices.FindFirst([Windows.Automation.TreeScope]::Descendants,
+                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'This Device'))}
+            if ($local -and -not $local.Current.IsOffscreen -and
+                $local.GetCurrentPropertyValue([Windows.Automation.SelectionItemPattern]::IsSelectedProperty) -eq $true) {
+                [IntPtr]::new($candidate.Current.NativeWindowHandle)
+            }
+        })
+        if ($windows.Count -gt 1) { throw 'Clover opened duplicate Devices windows' }
+        if ($windows.Count -eq 1) { return $windows[0] }
+        Start-Sleep -Milliseconds 200
+    } until ([DateTime]::UtcNow -ge $deadline)
+    throw 'Clover did not open the Devices view'
 }
 function Measure-TrayScreenshot($Image) {
     $width=$Image.Width; $height=$Image.Height
@@ -264,17 +285,12 @@ namespace CloverSmoke {
     Write-Evidence @{ failedPid=$faulted.Id; failedExitCode=$faulted.ExitCode; relaunchedPid=$service.Id; trayReceiverHwnd=$receiver.ToInt64() } 'startup-failure-relaunch.json'
     # Explorer may keep the icon in overflow (including while reporting a rect).
     # Prove callback handling and realized WinUI behavior, not Explorer hit-testing.
-    $codes=[ordered]@{ 'NIN_SELECT'=0x10400; 'WM_CONTEXTMENU'=0x1007b }
-    $toggles=@(foreach ($callback in $codes.GetEnumerator()) {
-        Send-TrayCallback $receiver $service.Id $anchor $callback.Value
-        $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(8))
-        Send-TrayCallback $receiver $service.Id $anchor $callback.Value
-        Wait-TrayDismissal $service $menu.handle
-        [ordered]@{ callback=$callback.Key; packedCode=$callback.Value; popupHwnd=$menu.handle.ToInt64(); shown=$true; dismissed=$true }
-    })
-    Write-Evidence @{ mode='InjectedShellCallbacksWithUIA'; explorerPointerInputVerified=$false; receiverHwnd=$receiver.ToInt64(); servicePid=$service.Id; toggles=$toggles } 'tray-activation.json'
-    Send-TrayCallback $receiver $service.Id $anchor 0x10401 # NIN_KEYSELECT, not a physical keystroke
+    Send-TrayCallback $receiver $service.Id $anchor 0x1007b # WM_CONTEXTMENU
+    Send-TrayCallback $receiver $service.Id $anchor 0x10206 # WM_RBUTTONDBLCLK
+    Send-TrayCallback $receiver $service.Id $anchor 0x1007b # repeated context callback
     $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(8))
+    $visible=@(Get-Elements $service.Id 'Clover' | Where-Object { -not $_.Current.IsOffscreen -and $_.Current.NativeWindowHandle })
+    if ($visible.Count -ne 1 -or $visible[0].Current.NativeWindowHandle -ne $menu.handle.ToInt64()) { throw 'Right click did not open only the menu' }
     $window=$menu.window
     Save-WindowScreenshot $window; $summary.trayVerified=$true
     $menu.quit.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern).Invoke()
@@ -299,23 +315,20 @@ namespace CloverSmoke {
     } until ([DateTime]::UtcNow -ge $deadline)
     if ($remainingCancel -and -not $remainingCancel.Current.IsOffscreen) { throw 'Quit confirmation did not dismiss on Cancel' }
     $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(5))
+    Send-TrayCallback $receiver $service.Id $anchor 0x10202 # WM_LBUTTONUP
+    Wait-TrayDismissal $service $menu.handle
+    $devicesHandle=Wait-Devices $service
+    Send-TrayCallback $receiver $service.Id $anchor 0x10400 # NIN_SELECT
+    if ((Wait-Devices $service) -ne $devicesHandle) { throw 'Primary activation replaced the existing Devices window' }
+    if ([CloverSmoke.Native]::GetForegroundWindow() -ne $devicesHandle) { throw 'Devices did not acquire foreground for the next injected context callback' }
+    Send-TrayCallback $receiver $service.Id $anchor 0x1007b # WM_CONTEXTMENU
+    $menu=Wait-TrayMenu $service ([DateTime]::UtcNow.AddSeconds(8))
     $pattern=$menu.open.GetCurrentPattern([Windows.Automation.InvokePattern]::Pattern)
     $pattern.Invoke()
-    $deadline=[DateTime]::UtcNow.AddSeconds(10)
-    do {
-        foreach ($candidate in @(Get-Elements $service.Id 'Clover')) {
-            if ($candidate.Current.IsOffscreen) { continue }
-            $devices=$candidate.FindFirst([Windows.Automation.TreeScope]::Descendants,[Windows.Automation.AndCondition]::new(
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'Devices'),
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::ControlTypeProperty,[Windows.Automation.ControlType]::List)))
-            $local=if($devices){$devices.FindFirst([Windows.Automation.TreeScope]::Descendants,
-                [Windows.Automation.PropertyCondition]::new([Windows.Automation.AutomationElement]::NameProperty,'This Device'))}
-            if ($local -and -not $local.Current.IsOffscreen -and
-                $local.GetCurrentPropertyValue([Windows.Automation.SelectionItemPattern]::IsSelectedProperty) -eq $true) { $summary.devicesVerified=$true; break }
-        }
-        if (-not $summary.devicesVerified) { Start-Sleep -Milliseconds 200 }
-    } until ($summary.devicesVerified -or [DateTime]::UtcNow -ge $deadline)
-    if (-not $summary.devicesVerified) { throw 'Clover header did not open the Devices view' }
+    Wait-TrayDismissal $service $menu.handle
+    if ((Wait-Devices $service) -ne $devicesHandle) { throw 'Open Clover did not reuse the Devices window' }
+    $summary.devicesVerified=$true
+    Write-Evidence @{ mode='InjectedShellCallbacksWithUIA'; explorerPointerInputVerified=$false; receiverHwnd=$receiver.ToInt64(); servicePid=$service.Id; devicesHwnd=$devicesHandle.ToInt64(); popupHwnd=$menu.handle.ToInt64(); repeatedContextWhileOpenVerified=$true; dismissed=$true } 'tray-activation.json'
     # Verify single-instance rejection and graceful --stop through the real installed executable.
     $duplicate=Start-Process -FilePath $serviceExe -WorkingDirectory $evidence -PassThru -RedirectStandardOutput (Join-Path $evidence 'duplicate-stdout.txt') -RedirectStandardError (Join-Path $evidence 'duplicate-stderr.txt')
     if (-not $duplicate.WaitForExit(10000) -or $duplicate.ExitCode -ne 3 -or $service.HasExited) { throw 'Clover singleton did not reject a duplicate' }

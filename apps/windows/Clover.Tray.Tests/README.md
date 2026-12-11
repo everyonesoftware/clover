@@ -33,10 +33,9 @@ The three Node checks were red for console OutputType, the missing native adapte
 - Hidden Shell receiver class: `Clover.Service.TrayHost`. The visible popup is a separate WinUI window excluded from window switchers.
 - Window title: `Clover` (initially hidden).
 - Notification callback: `WM_APP + 1` (`0x8001`); icon ID: `1`; `NOTIFYICON_VERSION_4`.
-- The XAML retains native Buttons and a native ToggleSwitch. The Clover header opens the existing Devices view. A separate status row groups the lifecycle dot and text with the icon-only Start/Stop and Restart buttons. Contrast themes use Windows system colors.
-- The status text reflects the actual lifecycle state and any failure. The popup is at most 310 × 194 logical pixels and its content can scroll when constrained.
-- On Windows, check the open tray at 100% and a scaled DPI, with both regular and contrast themes. Verify the Running/Stopped colors, icon tooltips and focus. Use mouse and keyboard to open Clover and toggle Startup both ways; check the actual registration after each toggle and reopen the menu to verify display state.
-- The real callback accepts NIN_SELECT, NIN_KEYSELECT and WM_CONTEXTMENU with the version-4 icon-ID packing. No test-only command-line activation exists.
+- The compact WinUI popup has two native actions: **Open Clover** and **Quit Clover**. Quit remains protected by a confirmation dialog.
+- On Windows, check the tray at 100% and at scaled DPI, including regular and contrast themes. Left-click opens Devices directly. Right-click opens only the popup; two rapid right-clicks must not toggle or reopen it. Check Escape, clicking outside, primary activation with the menu up, and reopening the menu after dismissal.
+- The real callback accepts WM_LBUTTONUP, NIN_SELECT and NIN_KEYSELECT for primary activation, and WM_CONTEXTMENU for the menu, with version-4 icon-ID packing. No test-only command-line activation exists.
 - Icon content: `Assets/Clover.ico` is embedded in the Service executable and deployed for Explorer and the Clover window; `Assets/Clover.png` is used in the tray header.
 
 Windows native UI, accessibility-provider behavior, notification area appearance, Explorer restart, monitor/DPI transitions and installed shutdown still require actual Windows acceptance. Portable tests and linked-source compilation do not establish those outcomes.

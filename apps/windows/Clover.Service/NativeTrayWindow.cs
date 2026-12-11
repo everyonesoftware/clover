@@ -31,6 +31,7 @@ internal sealed class NativeTrayWindow : IDisposable
     private nint hwnd, icon;
     private NotifyIcon notification;
     private Popup? popup;
+    private uint? lastContextMessage;
     private Point anchor;
     private ContentDialog? quitDialog;
     private bool registered, iconAdded, quitting, disposed, iconRetryPending;
@@ -131,21 +132,14 @@ internal sealed class NativeTrayWindow : IDisposable
         escape.Invoked += (_, args) =>
         {
             if (quitDialog is not null) return;
+            lastContextMessage = null;
             Hide();
             if (iconAdded) Shell_NotifyIcon(NIM_SETFOCUS, ref notification);
             args.Handled = true;
         };
         view.Root.KeyboardAccelerators.Add(escape);
         view.Root.Loaded += (_, _) => { if (IsWindowVisible(view.Handle)) FocusPrimary(view); };
-        view.OpenClover.Click += (_, _) =>
-        {
-            if (!CanShowTray) return;
-            try { pairingWindow.Show(anchor); Hide(); }
-            catch (Exception error)
-            {
-                Console.Error.WriteLine($"Couldn't open Clover: {error}");
-            }
-        };
+        view.OpenClover.Click += (_, _) => OpenClover(anchor);
         view.Quit.Click += async (_, _) => await ConfirmQuitAsync(view);
         return view;
     }
@@ -244,7 +238,24 @@ internal sealed class NativeTrayWindow : IDisposable
         view.Window.Activate();
         if (!IsWindowVisible(target)) view.Window.AppWindow.Show();
         SetForegroundWindow(target);
+        // A popup that never acquired foreground will never receive a loss-of-focus event.
+        if (GetForegroundWindow() != target) { Hide(); return; }
         FocusPrimary(view);
+    }
+
+    private void OpenClover(Point point)
+    {
+        if (!CanShowTray || quitDialog is not null) return;
+        lastContextMessage = null;
+        try
+        {
+            // A hidden WinUI window keeps the STA alive after Devices closes, even
+            // when the user has never opened the tray menu.
+            popup ??= CreatePopup();
+            pairingWindow.Show(point);
+            Hide();
+        }
+        catch (Exception error) { Console.Error.WriteLine($"Couldn't open Clover: {error}"); }
     }
 
     private void PlacePopup(Popup view, bool moveToMonitor = false, bool dialog = false)
@@ -359,11 +370,21 @@ internal sealed class NativeTrayWindow : IDisposable
             if (taskbarCreated != 0 && message == taskbarCreated) { iconAdded = false; SyncIcon(); return 0; }
             if (message == TrayPolicy.CallbackMessage)
             {
+                uint messageTime = unchecked((uint)GetMessageTime());
+                // The second right click may first transfer focus to Explorer, hiding
+                // the popup before Explorer delivers the second context callback.
+                bool recentContext = lastContextMessage is uint previous &&
+                    unchecked(messageTime - previous) < GetDoubleClickTime();
                 switch (TrayPolicy.Activate(wParam, lParam, popup is { } view && IsWindowVisible(view.Handle),
-                    !CanShowTray || !iconAdded || quitDialog is not null, OnMonitor, IconRect, Cursor, out var point))
+                    !CanShowTray || !iconAdded || quitDialog is not null, OnMonitor, IconRect, Cursor, out var point, recentContext))
                 {
-                    case TrayActivation.Show: Show(point.X, point.Y); break;
-                    case TrayActivation.Hide: Hide(); break;
+                    case TrayActivation.Show:
+                        lastContextMessage = messageTime;
+                        Show(point.X, point.Y);
+                        break;
+                    case TrayActivation.OpenClover:
+                        OpenClover(new Point { X = point.X, Y = point.Y });
+                        break;
                 }
                 return 0;
             }

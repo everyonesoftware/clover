@@ -34,8 +34,10 @@ public static class TrayTestSuite
         Console.WriteLine("PASS UnexpectedCleanExitIsReportedAsError");
         VersionFourCallbackPreservesSignedAnchors();
         Console.WriteLine("PASS VersionFourCallbackPreservesSignedAnchors");
-        PointerActivationsShareToggleAndPlacement();
-        Console.WriteLine("PASS PointerActivationsShareToggleAndPlacement");
+        PrimaryActivationOpensDevices();
+        Console.WriteLine("PASS PrimaryActivationOpensDevices");
+        ContextActivationShowsOnlyOneMenu();
+        Console.WriteLine("PASS ContextActivationShowsOnlyOneMenu");
         MissingCallbackAnchorUsesIconCenterBeforeCursor();
         Console.WriteLine("PASS MissingCallbackAnchorUsesIconCenterBeforeCursor");
         PopupFitsNegativeMonitorAndDpi();
@@ -261,42 +263,51 @@ public static class TrayTestSuite
         var decoded = TrayPolicy.Decode(unchecked((nuint)((uint)(ushort)-1400 | ((uint)(ushort)-80 << 16))), (nint)(0x0401 | (1 << 16)));
         Check(decoded == (0x0401, 1, -1400, -80), "version4 callback splits notification/id and signed coordinates");
     }
-    private static void PointerActivationsShareToggleAndPlacement()
+    private static void PrimaryActivationOpensDevices()
+    {
+        foreach (int code in new[] { 0x0400, 0x0401, 0x0202 })
+        {
+            Check(ActivateTray(code, -86, -28) == (TrayActivation.OpenClover, (-86, -28)), "primary activation must open Clover at the Shell anchor, not the context menu");
+            Check(ActivateTray(code, -86, -28, visible: true, recentContext: true).Action == TrayActivation.OpenClover, "primary activation must open Clover even with the context menu visible");
+        }
+    }
+
+    private static (TrayActivation Action, (int X, int Y) Anchor) ActivateTray(int code, int x, int y,
+        bool visible = false, bool blocked = false, bool valid = true, bool hasCursor = true, bool recentContext = false)
+    {
+        var packed = unchecked((nuint)((uint)(ushort)x | ((uint)(ushort)y << 16)));
+        var action = TrayPolicy.Activate(packed, code | (1 << 16), visible, blocked,
+            (_, _) => valid, () => valid && x != -1 ? (-96, -38, -76, -18) : null,
+            () => hasCursor ? (-70, -20) : null, out var anchor, recentContext);
+        return (action, anchor);
+    }
+
+    private static void ContextActivationShowsOnlyOneMenu()
     {
         var work = new TrayBounds(-1920, -1200, 1920, 1160);
         var expected = TrayPolicy.Place(-70, -20, 144, work);
-        (TrayActivation Action, (int X, int Y) Anchor) Activate(int code, int x, int y,
-            bool visible = false, bool blocked = false, bool valid = true, bool hasCursor = true)
-        {
-            var packed = unchecked((nuint)((uint)(ushort)x | ((uint)(ushort)y << 16)));
-            var action = TrayPolicy.Activate(packed, code | (1 << 16), visible, blocked,
-                (_, _) => valid, () => valid && x != -1 ? (-96, -38, -76, -18) : null,
-                () => hasCursor ? (-70, -20) : null, out var anchor);
-            return (action, anchor);
-        }
-        foreach (int code in new[] { 0x0400, 0x007b })
-        {
-            var (action, anchor) = Activate(code, -86, -28);
-            Check(action == TrayActivation.Show && anchor == (-86, -28), "valid signed Shell point is preserved for both clicks");
-            Check(TrayPolicy.Place(anchor.X, anchor.Y, 144, work) == TrayPolicy.Place(-86, -28, 144, work), "both clicks use existing monitor/DPI placement");
-            Check(Activate(code, -86, -28, visible: true).Action == TrayActivation.Hide, "both clicks dismiss an open menu");
-            Check(Activate(code, -86, -28, visible: true, blocked: true).Action == TrayActivation.Ignore, "confirmation can't be toggled away");
-            foreach (var fallback in new[] { Activate(code, -1, -1), Activate(code, 0, 0, valid: false) })
-                Check(fallback.Action == TrayActivation.Show && TrayPolicy.Place(fallback.Anchor.X, fallback.Anchor.Y, 144, work) == expected,
-                    "both clicks place from the cursor when the callback point is unavailable");
-            Check(Activate(code, -1, -1, hasCursor: false).Action == TrayActivation.Ignore, "don't open on another monitor if neither anchor is available");
-        }
+        const int contextMenu = 0x007b;
+        var (action, anchor) = ActivateTray(contextMenu, -86, -28);
+        Check(action == TrayActivation.Show && anchor == (-86, -28), "context activation uses the signed Shell point");
+        Check(ActivateTray(contextMenu, -86, -28, visible: true).Action == TrayActivation.Ignore, "a second context callback must not toggle the open menu");
+        Check(ActivateTray(contextMenu, -86, -28, recentContext: true).Action == TrayActivation.Ignore, "a rapid second callback must not reopen a recently dismissed menu");
+        Check(ActivateTray(contextMenu, -86, -28, blocked: true).Action == TrayActivation.Ignore, "confirmation can't be interrupted");
+        Check(ActivateTray(0x0206, -86, -28).Action == TrayActivation.Ignore, "raw right double-click must not launch Clover");
+        foreach (var fallback in new[] { ActivateTray(contextMenu, -1, -1), ActivateTray(contextMenu, 0, 0, valid: false) })
+            Check(fallback.Action == TrayActivation.Show && TrayPolicy.Place(fallback.Anchor.X, fallback.Anchor.Y, 144, work) == expected,
+                "context activation uses the cursor when the callback point is unavailable");
+        Check(ActivateTray(contextMenu, -1, -1, hasCursor: false).Action == TrayActivation.Ignore, "don't open on another monitor if neither anchor is available");
     }
     private static void MissingCallbackAnchorUsesIconCenterBeforeCursor()
     {
-        foreach (int code in new[] { 0x0400, 0x007b, 0x0401 })
+        foreach (int code in new[] { 0x0400, 0x007b, 0x0401, 0x0202 })
         foreach (var callback in new[] { (-1, -1), (200, 300) })
         {
             var packed = unchecked((nuint)((uint)(ushort)callback.Item1 | ((uint)(ushort)callback.Item2 << 16)));
             var action = TrayPolicy.Activate(packed, code | (1 << 16), false, false,
                 (x, _) => x < -1 || code == 0x007b, () => (-180, -80, -148, -56),
                 () => throw new Exception("Must not consult cursor when the icon geometry is usable"), out var anchor);
-            Check(action == TrayActivation.Show && anchor == (-164, -68),
+            Check(action == (code == 0x007b ? TrayActivation.Show : TrayActivation.OpenClover) && anchor == (-164, -68),
                 $"{code:X4}: missing or invalid callback must use icon center on the icon's monitor, not the cursor's monitor");
         }
         var fallback = TrayPolicy.Activate(nuint.MaxValue, 0x1007b, false, false,

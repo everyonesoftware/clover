@@ -1,6 +1,6 @@
 # Clover for Windows
 
-Clover is a self-contained .NET 10 / WinUI 3 tray app. Open **Clover** from the tray for **Devices**, direct peer pairing and route checks, hardware overview, and Settings. **Quit Clover** closes the window and ends active peer sessions. No LocalSystem service or Windows elevation is needed for routine use.
+Clover is a self-contained .NET 10 / WinUI 3 tray app. Left-click the tray icon to open **Devices**, direct peer pairing and route checks, hardware overview, and Settings. Right-click for the context menu; it dismisses on Escape or when it loses focus. **Quit Clover** closes the window and ends active peer sessions. No LocalSystem service or Windows elevation is needed for routine use.
 
 There is no Clover Browser, local repository engine, logical SDK, application-grant dialog, or file-operation IPC. Clover does not migrate or remove historical repository files, staging files, or grants. Existing pairing identities, saved routes, and peer trust remain in use.
 
