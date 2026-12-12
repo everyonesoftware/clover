@@ -11,14 +11,96 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.everyonesoftware.clover.service.DescriptorIo
 import java.io.File
 import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.security.KeyStore
+import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
+import javax.net.ssl.KeyManagerFactory
+import javax.net.ssl.X509KeyManager
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
 
 @RunWith(AndroidJUnit4::class)
 class OverviewRouteTest {
+    @Test fun independentlyDiscoveredSavedAlternateRequiresV2AfterPreferredIdentityRejection() = withFixture { context ->
+        val (_, scope) = onLinkGateway(context)
+        val preferred = SavedConnection(PairingMode.LAN, "192.168.30.2", DeviceOverview.PORT)
+        val legacy = preferred.copy(host = "192.168.30.3")
+        val alternate = preferred.copy(host = "192.168.30.4")
+        val undetected = preferred.copy(host = "192.168.30.5")
+        val saved = listOf(preferred, legacy, alternate, undetected)
+        val attempts = mutableListOf<SavedConnection>()
+        val reports = mutableListOf<OverviewRecoveryReport>()
+        recoverOverview(saved, PairingCancellation(), discover = { error("No discovery in rejected saved exchange") },
+            probe = { route, _, _, _ -> attempts += route; throw ConnectionRejected() }, report = reports::add)
+        assertEquals(listOf(preferred), attempts)
+        assertNull(reports.last().used)
+        attempts.clear()
+        val snapshot = OverviewReply.Snapshot(DeviceHardware(model = "Recovered"))
+        recoverOverview(saved, PairingCancellation(), discoveryOnly = true,
+            discover = { listOf(legacy, alternate).map { LanRecovery.Candidate(it, scope) } },
+            probe = { route, candidate, exact, _ ->
+                attempts += route
+                assertEquals(scope, exact)
+                assertTrue(candidate)
+                TrustedConnection.OverviewExchange(snapshot, emptyList(), recovery = route == alternate)
+            }, report = reports::add)
+        assertEquals(listOf(legacy, alternate), attempts)
+        assertEquals(alternate, reports.last().used)
+        assertEquals(snapshot, reports.last().reply)
+        assertEquals(OverviewRouteHealth.REJECTED, reports.last().evidence.single { it.route == legacy }.health)
+        assertEquals(OverviewRouteHealth.NEVER_VERIFIED, reports.last().evidence.single { it.route == undetected }.health)
+    }
+
+    @Test fun healthCompletesOnConscryptWithTheProtectedAndroidIdentityInBothRoles() {
+        val identity = DeviceIdentity.load(createIfMissing = true)
+        val password = "fixture-pass".toCharArray()
+        val container = KeyStore.getInstance("PKCS12").apply {
+            InstrumentationRegistry.getInstrumentation().context.assets.open("peer-exchange/receiver.p12").use { load(it, password) }
+        }
+        val fixture = container.getCertificate(container.aliases().nextElement()) as X509Certificate
+        val fixtureKey = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).run {
+            init(container, password)
+            keyManagers.single() as X509KeyManager
+        }
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        for (androidServes in listOf(true, false)) {
+            val serveCert = if (androidServes) identity.certificate else fixture
+            val serveKey = if (androidServes) identity.keyManager(serveChecks = true) else fixtureKey
+            val clientCert = if (androidServes) fixture else identity.certificate
+            val clientKey = if (androidServes) fixtureKey else identity.keyManager()
+            val caller = PairingPeer("Fixture caller", sha256(clientCert.encoded).hex(), emptyNetwork)
+            val respondent = PairingPeer("Fixture server", sha256(serveCert.encoded).hex(), emptyNetwork)
+            val receipt = CompletableFuture<PairingPeer>()
+            ServerSocket(0, 1, loopback).use { server ->
+                server.soTimeout = 4_000
+                val serving = FutureTask {
+                    server.accept().use { raw ->
+                        TrustedConnection.serveOverview(raw, serveKey, serveCert, PairingCancellation(),
+                            peerForPin = { caller.takeIf { peer -> peer.fingerprint == it } },
+                            collect = { error("A health exchange must not read inventory") },
+                            offers = { error("A health exchange must not read offers") }, receipt = { receipt.complete(it) }) { _, answer -> answer() }
+                    }
+                }
+                Thread(serving).apply { isDaemon = true; start() }
+                try {
+                    Socket(loopback, server.localPort).use { raw ->
+                        raw.soTimeout = 4_000
+                        TrustedConnection.health(raw, clientKey, clientCert, respondent, PairingCancellation(), ConnectionVerification()) {}
+                    }
+                    assertEquals(caller, receipt.get(4, TimeUnit.SECONDS))
+                } finally {
+                    serving.get(6, TimeUnit.SECONDS)
+                }
+            }
+        }
+    }
+
     @Test fun enrolledPeerNeedsNoReverseRouteButMustBeOnTheExactLiveLan() = withFixture { context ->
         val pin = DeviceIdentity.load(createIfMissing = true).fingerprint
         val peer = PairingPeer("Route-less peer", "AB".repeat(32), emptyNetwork)

@@ -24,10 +24,10 @@ internal static class DeviceOverviewWire
     private const int MaxPayload = 8192, MaxString = 256, MaxSensors = 32;
     private static readonly UTF8Encoding Utf8 = new(false, true);
 
-    internal static byte[] Request(Guid network)
+    internal static byte[] Request(Guid network, bool health = false)
     {
         var request = new byte[17];
-        request[0] = 1;
+        request[0] = health ? (byte)2 : (byte)1;
         network.TryWriteBytes(request.AsSpan(1), bigEndian: true, out _);
         return request;
     }

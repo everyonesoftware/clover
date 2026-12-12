@@ -19,17 +19,23 @@ If a LAN device reports that it cannot receive pairing requests, its row says **
 Select a paired device in **Devices** to request a fresh hardware snapshot. The
 same cards as **This Device** show the model, system storage, CPU, RAM, sensors
 and system specs reported by the peer. The snapshot names the route it used;
-**Connection routes** shows directional checks from this PC, not live reachability.
-An unavailable peer is different from an older peer that authenticated and said
-sharing was off. Use **Retry routes** even if no route is saved. Clover does not
-poll for snapshots or keep one on disk.
+**Connection routes** shows the latest directional checks from this PC, not a
+continuous connection. The tray checks saved LAN paths to directly paired peers
+while it is running, even when Devices is closed. It checks a visible peer more
+often, confirms transport loss before showing it, and backs off while a peer
+is unavailable. The route row shows when the next retry is due. A verified
+recovery refreshes the visible hardware details; routine health checks do not
+read hardware. The square **Retry routes** button also works without a saved
+route. Clover does not keep remote snapshots on disk.
 
 Directly paired devices can request this PC’s read-only hardware overview as long
 as Clover is running in the tray, including while Devices is closed, minimized, or
 showing Settings. **Quit Clover** ends that availability. Trusted routes can still
 be verified if hardware readings are unavailable. The snapshot omits IP
 addresses, Wi-Fi details and volume paths, and does not grant file access. Requests use TCP **48556**;
-only eligible LAN routes are used. Earlier unsupported route records are ignored without removing existing pairings. New versions can exchange scoped endpoint
+only eligible LAN routes are used. Paired health uses the same endpoint, pins and
+exact LAN scope, requires overview v2, and carries no hardware or route offers.
+Earlier unsupported route records are ignored without removing existing pairings. New versions can exchange scoped endpoint
 hints over overview v2 or find a paired peer on LAN through recovery UDP **48557**.
 Every hint needs its own pinned overview check before Clover saves it. Those
 checks do not enroll a device or prove that a temporary listener at TCP **48555**

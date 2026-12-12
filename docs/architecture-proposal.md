@@ -2,7 +2,7 @@
 
 ## Current scope
 
-Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Kotlin on Android. Services own device identity, LAN discovery, approval, verified LAN routes, device overviews and updates. [Peer enrollment](../contracts/peer-enrollment.md) and [route recovery](../contracts/route-recovery.md) are pairwise; discovery and shared address hints do not grant trust.
+Clover has one native Service on each platform: C#/.NET and WinUI on Windows, Kotlin on Android. Services own device identity, LAN discovery, approval, verified LAN routes, [peer health](../contracts/peer-health.md), device overviews and updates. [Peer enrollment](../contracts/peer-enrollment.md) and [route recovery](../contracts/route-recovery.md) are pairwise; discovery and shared address hints do not grant trust.
 
 The Browser, storage engines and their local application APIs are retired. Existing user data is not migrated, cleaned up or opened by the networking-only app. Installer/package identities and device pairing state remain distinct from the retired storage implementation.
 

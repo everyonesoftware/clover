@@ -19,6 +19,11 @@ internal sealed partial class WindowsDeviceOverview
     internal static Action? TestAdmission { get; set; }
     internal static long? TestRecoveryClock { get; set; }
     internal Task TestBackgroundWork { get { lock (gate) return backgroundRound; } }
+    internal Task RunTestHealthRound()
+    {
+        RunHealth();
+        lock (gate) return Task.WhenAll(runningHealth.Values.ToArray());
+    }
     internal int TestRecoveryPort
     {
         get { lock (gate) return ((IPEndPoint?)recoveryResponder?.LocalEndPoint)?.Port ?? 0; }

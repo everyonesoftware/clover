@@ -92,8 +92,7 @@ const string Warning = "Pairing could not be confirmed. Check the paired-device 
     view.Select(TestPairingView.PeersName, 2);
     if (!view.HasText("Hardware details unavailable.") || view.HasText("This Device"))
         throw new Exception("Selecting a paired device must show its own overview without local hardware details.");
-    if (!view.HasText($"Routes from {Environment.MachineName} to Travel PC") ||
-        view.HasText("Routes from " + Environment.MachineName + " to Studio PC"))
+    if (!view.HasText("Travel PC") || view.HasText("Routes from "))
         throw new Exception("Only the selected device should own the route panel.");
     view.Click("Close device details");
     if (!view.HasText("This Device") || !view.Focused(TestPairingView.PeersName))

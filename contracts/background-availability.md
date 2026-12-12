@@ -1,6 +1,6 @@
 # Background Clover availability
 
-Background availability changes who owns existing scoped networking, not what a peer is trusted to do. Use the existing [introduced pairing](paired-device-transitivity.md), [overview](device-overview.md), and [route recovery](route-recovery.md) transports and wire formats. No cloud push, relay, new discovery of unpaired devices, new ports, or new standing enrollment offer.
+Background availability changes who owns scoped networking, not what a peer is trusted to do. Use the existing [introduced pairing](paired-device-transitivity.md), [overview](device-overview.md), and [route recovery](route-recovery.md) transports, plus the authenticated [peer health](peer-health.md) operation on the existing overview listener. No cloud push, relay, new discovery of unpaired devices, new ports, or new standing enrollment offer.
 
 ## Lifetime and permissions
 
@@ -14,6 +14,10 @@ Background availability changes who owns existing scoped networking, not what a 
 - The background owner starts a recovery round on startup and after a material local network change, without waiting for Devices to open. Retire the old scope at the first change notification, then coalesce the burst before reopening scoped listeners and recovery.
 - Continue bounded recovery rounds even when only the remote peer changed networks. Start with a two-second retry delay and back off to a sixty-second delay between rounds; these delays are scheduling policy, not a reconnection deadline. Rotate bounded batches across enrolled peers. A new scope starts at the quick cadence again; retiring the owner cancels pending work.
 - A LAN discovery response is only an address hint. Verify new routes with the current pairing identity and exact LAN scope before publishing. Do not treat the old address, a discovery response, or a previously saved route as proof of current reachability. LAN rediscovery does not rely on another transport, change introduced-peer protocols, or authorize any new pairing.
+
+### Visible device details
+
+- The service owns [peer health](peer-health.md) with a faster cadence for a visible peer. The window owns fresh hardware reads and display only. Hiding or changing the view retires its higher cadence and pending hardware read without stopping background checks. A background-verified route is a signal to re-read unavailable details; publish only a fresh, authenticated snapshot.
 
 ## Incoming introduced requests
 

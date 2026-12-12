@@ -14,6 +14,13 @@ internal static class DeviceOverviewTls
 
     internal static async Task<DeviceOverviewReply> FetchAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
         Action requireScope, CancellationToken ct, bool requireV2 = false)
+        => (await ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2, health: false).ConfigureAwait(false))!;
+
+    internal static Task ProbeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
+        Action requireScope, CancellationToken ct) => ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2: true, health: true);
+
+    private static async Task<DeviceOverviewReply?> ExchangeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
+        Action requireScope, CancellationToken ct, bool requireV2, bool health)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
@@ -32,7 +39,7 @@ internal static class DeviceOverviewTls
                     Interlocked.Exchange(ref sawCertificate, 1);
                     return cert is not null && Pin(cert) == pin;
                 },
-                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = [V2, V1],
+                CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = health ? [V2] : [V2, V1],
                 AllowTlsResume = false, AllowRenegotiation = false,
             }, token).ConfigureAwait(false);
         }
@@ -47,7 +54,25 @@ internal static class DeviceOverviewTls
         bool version2 = tls.NegotiatedApplicationProtocol == V2;
         if (requireV2 && !version2) throw new AuthenticationException("A new overview route requires protocol version 2.");
         requireScope();
-        await tls.WriteAsync(DeviceOverviewWire.Request(scope), token).ConfigureAwait(false);
+        await tls.WriteAsync(DeviceOverviewWire.Request(scope, health), token).ConfigureAwait(false);
+        if (health)
+        {
+            var frame = new byte[1];
+            await tls.ReadExactlyAsync(frame, token).ConfigureAwait(false);
+            if (frame[0] != 2) throw new InvalidDataException("Invalid device health response.");
+            token.ThrowIfCancellationRequested();
+            requireScope();
+            frame[0] = 3;
+            await tls.WriteAsync(frame, token).ConfigureAwait(false);
+            await tls.FlushAsync(token).ConfigureAwait(false);
+            if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 1 || frame[0] != 4)
+                throw new InvalidDataException("Missing or invalid device health completion.");
+            if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 0)
+                throw new InvalidDataException("Unexpected bytes after device health completion.");
+            token.ThrowIfCancellationRequested();
+            requireScope();
+            return null;
+        }
         var reply = await DeviceOverviewWire.ReadAsync(tls, token, version2).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         requireScope();
@@ -57,7 +82,7 @@ internal static class DeviceOverviewTls
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,
         Func<DeviceHardware?> collect, Func<Func<ValueTask>, ValueTask> publish,
         CancellationToken ct, Func<IReadOnlyList<DeviceRouteOffer>>? liveOffers = null,
-        Action? requirePublication = null)
+        Action? requirePublication = null, Action? requireHealthScope = null, Action? healthReceipt = null)
     {
         using var tls = new SslStream(socket.GetStream());
         await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
@@ -72,8 +97,32 @@ internal static class DeviceOverviewTls
         var request = new byte[17];
         await tls.ReadExactlyAsync(request, ct).ConfigureAwait(false);
         var scope = authorize(pin);
-        if (scope is null || !request.AsSpan().SequenceEqual(DeviceOverviewWire.Request(scope.Value)))
+        bool health = request[0] == 2 && tls.NegotiatedApplicationProtocol == V2;
+        if (scope is null || !request.AsSpan().SequenceEqual(DeviceOverviewWire.Request(scope.Value, health)))
             throw new AuthenticationException("The device overview scope did not match enrollment.");
+
+        if (health)
+        {
+            await publish(() =>
+            {
+                requireHealthScope?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                return tls.WriteAsync(new byte[] { 2 }, ct);
+            }).ConfigureAwait(false);
+            await tls.FlushAsync(ct).ConfigureAwait(false);
+            await tls.ReadExactlyAsync(request.AsMemory(0, 1), ct).ConfigureAwait(false);
+            if (request[0] != 3) throw new InvalidDataException("Invalid device health receipt.");
+            if (authorize(pin) != scope) throw new AuthenticationException("The device health scope was retired.");
+            await publish(() =>
+            {
+                requireHealthScope?.Invoke();
+                ct.ThrowIfCancellationRequested();
+                healthReceipt?.Invoke();
+                return tls.WriteAsync(new byte[] { 4 }, ct);
+            }).ConfigureAwait(false);
+            await tls.ShutdownAsync().WaitAsync(ct).ConfigureAwait(false);
+            return;
+        }
 
         ct.ThrowIfCancellationRequested();
         var hardware = collect();

@@ -39,7 +39,7 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater Settings **1**, updater restart **5**, pairing UI and socket
-fixtures **40**, empty mesh join UI **1**, paired LAN **2**, overview routes **8**,
+fixtures **41**, empty mesh join UI **1**, paired LAN **2**, overview routes and health **10**,
 background availability **1**, and background introduced pairing **2**, plus scoped
 mDNS **1** on API 34 and later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
@@ -77,9 +77,10 @@ does not send or save these readings and does not ask for additional permissions
 
 Select a paired device to request its current hardware details. On a phone its
 overview opens as a separate page; on a wide screen it opens beside the list.
-The **Network** card keeps that device’s saved routes and connection actions
-visible even if the request fails. A hardware snapshot is not live reachability.
-Use **Retry hardware details** after an unavailable or legacy sharing-off result.
+The **Routes to this device** card shows authenticated connection status and has a
+refresh icon labeled **Retry routes**. The **Network** card keeps saved routes and
+connection actions visible even if the request fails. A hardware snapshot is not
+live reachability; Clover fetches fresh details when a visible route recovers.
 
 While Clover is running, any directly paired device can read
 your model, OS, architecture, processor, memory, system storage totals and sensor
@@ -94,9 +95,11 @@ the required interface binding. Pending replies are rechecked against the origin
 enrollment, live path and serving lifetime before publication.
 
 Opening Clover starts background availability for paired connectivity, route recovery,
-and hardware requests. While the service runs, a local link change triggers recovery
-on the new scope. Short retries back off to periodic LAN discovery so a directly
-paired device can return or change addresses without opening Devices or pairing again.
+and hardware requests. The service checks directly paired routes over the same scoped,
+pinned TLS listener, without fetching hardware. Checks target about sixty seconds when
+idle and five seconds while the peer's details are visible. A confirmed loss triggers
+short retries before slowing down; a local link change starts checks on the new scope.
+A peer can return or change addresses without reopening Devices or pairing again.
 Only freshly authenticated routes are saved. There are no Clover settings to turn
 these off. Allow Clover notifications in Android Settings if you want alerts for
 introduced devices requesting pairing. Already paired devices do not need notifications

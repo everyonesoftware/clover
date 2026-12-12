@@ -268,6 +268,22 @@ internal sealed partial class PairingWindow
             return new ViewText(label, text);
         }
 
+        public IPairingControl RouteRetry(Action action)
+        {
+            const string label = "Retry routes";
+            var button = new Button
+            {
+                Style = ServiceStyle("ServiceSecondaryButton"), Width = 36, Height = 36,
+                MinWidth = 36, MinHeight = 36, Padding = new Thickness(0),
+                Content = new SymbolIcon(Symbol.Refresh),
+            };
+            AutomationProperties.SetName(button, label);
+            ToolTipService.SetToolTip(button, label);
+            button.Click += (_, _) => action();
+            Panel(PairingArea.Overview).Children.Add(button);
+            return new ViewControl(button);
+        }
+
         public IPairingControl Button(string text, Action action, PairingArea area, bool primary)
         {
             var button = new Button

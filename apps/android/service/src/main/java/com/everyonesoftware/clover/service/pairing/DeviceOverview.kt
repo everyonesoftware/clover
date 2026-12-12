@@ -35,7 +35,12 @@ internal object DeviceOverview {
     private const val MAX_SENSORS = 32
     private const val MAX_OFFERS = 8
 
-    fun request(network: UUID): ByteArray = ByteBuffer.allocate(17).put(1)
+    const val OVERVIEW = 1
+    const val HEALTH = 2
+    const val RECEIPT = 3
+    const val HEALTH_COMPLETE = 4
+
+    fun request(network: UUID, operation: Int = OVERVIEW): ByteArray = ByteBuffer.allocate(17).put(operation.toByte())
         .putLong(network.mostSignificantBits).putLong(network.leastSignificantBits).array()
 
     fun receiveRecovery(input: InputStream): Pair<OverviewReply, List<SavedConnection>> = receiveFrame(input, true)
@@ -148,8 +153,22 @@ internal object DeviceOverview {
     }
 
     fun respond(input: InputStream, output: OutputStream, network: UUID, collect: () -> DeviceHardware?,
-        offers: (() -> List<SavedConnection>)? = null, hardwareGrant: () -> Long? = { 0L }, authorized: (() -> Unit) -> Unit) {
-        for (expected in request(network)) if (input.read() != (expected.toInt() and 255)) throw ConnectionRejected()
+        offers: (() -> List<SavedConnection>)? = null, hardwareGrant: () -> Long? = { 0L },
+        receipt: () -> Unit = {}, authorized: (() -> Unit) -> Unit) {
+        val operation = input.read()
+        if (operation != OVERVIEW && (operation != HEALTH || offers == null)) throw ConnectionRejected()
+        val enrollment = request(network, operation)
+        for (index in 1 until enrollment.size) if (input.read() != (enrollment[index].toInt() and 255)) throw ConnectionRejected()
+        if (operation == HEALTH) {
+            authorized { output.write(HEALTH); output.flush() }
+            if (input.read() != RECEIPT) throw ConnectionRejected()
+            authorized {
+                receipt()
+                output.write(HEALTH_COMPLETE)
+                output.flush()
+            }
+            return
+        }
         var grant: Long? = null
         authorized { grant = hardwareGrant() } // Same enrollment, path and lifetime before and after collection.
         val reading = if (grant != null && hardwareGrant() == grant) collect() else null

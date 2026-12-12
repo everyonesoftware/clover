@@ -367,12 +367,13 @@ internal static class PairingDiscovery
 
     internal static Task<TcpClient> ConnectAsync(string hostOrAddress, Func<IReadOnlyList<PairingLanScope>> scopes,
         int port, TimeSpan timeout, CancellationToken ct, PairingMode mode,
-        Func<PairingLanScope, bool>? beforeConnect = null) => ConnectAsync(hostOrAddress, scopes,
-        static (host, token) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, token), port, timeout, ct, mode, beforeConnect);
+        Func<PairingLanScope, bool>? beforeConnect = null, Action<IPAddress, PairingLanScope>? pathSelected = null) => ConnectAsync(hostOrAddress, scopes,
+        static (host, token) => Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, token), port, timeout, ct, mode, beforeConnect, pathSelected);
 
     internal static async Task<TcpClient> ConnectAsync(string hostOrAddress, Func<IReadOnlyList<PairingLanScope>> scopes,
         Func<string, CancellationToken, Task<IPAddress[]>> resolve, int port, TimeSpan timeout, CancellationToken ct,
-        PairingMode mode = PairingMode.Lan, Func<PairingLanScope, bool>? beforeConnect = null)
+        PairingMode mode = PairingMode.Lan, Func<PairingLanScope, bool>? beforeConnect = null,
+        Action<IPAddress, PairingLanScope>? pathSelected = null)
     {
         ct.ThrowIfCancellationRequested();
         var (host, literal, actualPort) = ParseManualAddress(hostOrAddress, port, mode);
@@ -400,6 +401,7 @@ internal static class PairingDiscovery
                 try
                 {
                     deadline.Token.ThrowIfCancellationRequested();
+                    pathSelected?.Invoke(address, scope!.Value);
                     BindOutgoing(client.Client, scope!.Value, mode);
                     if (beforeConnect is not null && !beforeConnect(scope.Value)) continue;
                     deadline.Token.ThrowIfCancellationRequested();

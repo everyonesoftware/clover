@@ -6,7 +6,7 @@ internal data class OverviewRecoveryReport(val reply: OverviewReply?, val used: 
     val evidence: List<OverviewRouteEvidence>, val searching: Boolean)
 
 /** The UI can render a usable saved fallback before discovery or independent verification finishes. */
-internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancellation,
+internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancellation, discoveryOnly: Boolean = false,
     discover: () -> List<LanRecovery.Candidate>,
     probe: (SavedConnection, Boolean, AutomaticLanPath.Scope?, PairingCancellation) -> TrustedConnection.OverviewExchange,
     report: (OverviewRecoveryReport) -> Unit) {
@@ -42,7 +42,9 @@ internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancel
     }
     try {
         var primary: TrustedConnection.OverviewExchange? = null
-        for (route in ordered) {
+        // A discovery round is independent of the failed saved exchange. It probes only
+        // scoped hints/offers; already-saved addresses must pass the same v2 checks as new ones.
+        for (route in ordered.takeUnless { discoveryOnly }.orEmpty()) {
             val exchange = attempt(route, false) ?: continue
             used = route
             reply = exchange.reply
@@ -72,7 +74,8 @@ internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancel
         while (true) {
             val (route, scope) = pending.getValue(PairingMode.LAN).removeFirstOrNull()
                 ?: break
-            val exchange = attempt(route, route !in ordered, scope, independent = true) ?: continue
+            val exchange = attempt(route, discoveryOnly || scope != null || route !in ordered, scope, independent = true)
+                ?: continue
             if (used == null) {
                 used = route
                 reply = exchange.reply

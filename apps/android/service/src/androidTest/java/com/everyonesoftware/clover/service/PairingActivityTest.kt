@@ -65,6 +65,7 @@ import com.everyonesoftware.clover.service.pairing.ForegroundOverview
 import com.everyonesoftware.clover.service.pairing.OverviewListener
 import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.OverviewRecoveryReport
+import com.everyonesoftware.clover.service.pairing.RouteHealthResult
 import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
 import com.everyonesoftware.clover.service.pairing.OverviewRouteHealth
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
@@ -457,12 +458,26 @@ class PairingActivityTest {
             assertTrue(firstChecking.await(10, TimeUnit.SECONDS))
             try {
                 scenario.awaitText("Route used: Local network (LAN) · ${alternate.host}")
-                scenario.awaitText("Unavailable")
-                scenario.awaitText("Searching for a working route…")
+                scenario.awaitText("Connection lost.")
+                scenario.awaitText("Checking connection…")
+                scenario.onActivity { activity ->
+                    val root = activity.window.decorView
+                    assertFalse(root.hasText("These routes are from this device to ${peer.name}."))
+                    assertFalse(root.hasText("Saved routes don’t indicate whether this device is online."))
+                    val retry = root.views<Button>().single { it.contentDescription == "Retry routes" }
+                    val edge = (48 * retry.resources.displayMetrics.density + .5f).toInt()
+                    assertEquals(edge, retry.width)
+                    assertEquals(edge, retry.height)
+                    assertEquals("Retry routes", retry.tooltipText)
+                    assertTrue(retry.text.isEmpty())
+                    val loss = root.views<TextView>().single { it.text == "Connection lost." }
+                    assertTrue(generateSequence(loss as View) { it.parent as? View }
+                        .all { it.accessibilityLiveRegion == View.ACCESSIBILITY_LIVE_REGION_NONE })
+                }
                 finish.countDown()
                 waitFor {
                     var ready = false
-                    scenario.onActivity { ready = it.window.decorView.views<Button>().any { b -> b.text == "Retry routes" && b.isEnabled } }
+                    scenario.onActivity { ready = it.window.decorView.views<Button>().any { b -> b.contentDescription == "Retry routes" && b.isEnabled } }
                     ready
                 }
                 scenario.awaitText("Route used: Local network (LAN) · ${alternate.host}")
@@ -479,6 +494,63 @@ class PairingActivityTest {
                 assertFalse(rebound.isOpen)
                 assertNull(scopeChanged.get())
             } finally { finish.countDown() }
+        }
+    }
+
+    @Test fun managedOverviewShowsSnapshotBeforeProbesFinishAndRejectsRetiredSelection() {
+        val partial = CountDownLatch(1)
+        val releaseFirst = CountDownLatch(1)
+        val reopened = CountDownLatch(1)
+        val releaseReopened = CountDownLatch(1)
+        val reads = java.util.concurrent.atomic.AtomicInteger()
+        val route = SavedConnection(PairingMode.LAN, "192.168.30.7", 48556)
+        val other = route.copy(host = "192.168.30.8")
+        fun snapshot(path: SavedConnection, model: String, searching: Boolean = false) = RouteHealthResult(path, null,
+            listOf(OverviewRouteEvidence(path, OverviewRouteHealth.VERIFIED)) +
+                if (searching) listOf(OverviewRouteEvidence(other, OverviewRouteHealth.SEARCHING)) else emptyList(),
+            OverviewReply.Snapshot(DeviceHardware(model = model)), searching)
+        fixture(PairingBackend(list = { listOf(peer) }, managedHealth = true, serveOverview = { scope ->
+            scope.routeHealth.start(peer.fingerprint) { attempt, _, publish ->
+                if (!attempt.overview) {
+                    publish(RouteHealthResult(route, null, listOf(OverviewRouteEvidence(route, OverviewRouteHealth.VERIFIED))))
+                } else if (reads.incrementAndGet() == 1) {
+                    publish(snapshot(route, "Early hardware", searching = true))
+                    partial.countDown()
+                    check(releaseFirst.await(15, TimeUnit.SECONDS))
+                    publish(snapshot(route, "Retired hardware", searching = true))
+                    publish(snapshot(route, "Retired hardware"))
+                } else {
+                    reopened.countDown()
+                    check(releaseReopened.await(15, TimeUnit.SECONDS))
+                    publish(snapshot(other, "Current hardware"))
+                }
+            }
+            scope.routeHealth.ready()
+        }))
+        launch().use { scenario ->
+            try {
+                scenario.awaitText(peer.name)
+                scenario.tap(peer.name)
+                assertTrue(partial.await(10, TimeUnit.SECONDS))
+                scenario.awaitText("Early hardware")
+                scenario.awaitText("Route used: Local network (LAN) · ${route.host}")
+                scenario.awaitText("Checking connection…")
+                scenario.tap("Back to devices")
+                scenario.tap(peer.name)
+                assertEquals(1L, reopened.count)
+                releaseFirst.countDown()
+                assertTrue(reopened.await(10, TimeUnit.SECONDS))
+                scenario.onActivity { activity ->
+                    assertFalse(activity.window.decorView.hasText("Retired hardware"))
+                    assertFalse(activity.window.decorView.hasText("Early hardware"))
+                }
+                releaseReopened.countDown()
+                scenario.awaitText("Current hardware")
+                scenario.awaitText("Route used: Local network (LAN) · ${other.host}")
+            } finally {
+                releaseFirst.countDown()
+                releaseReopened.countDown()
+            }
         }
     }
 

@@ -51,28 +51,65 @@ internal sealed partial class WindowsDeviceOverview
     private string? lastBackgroundPeer;
 
     public event Action<PairedDevice>? RoutesChanged;
+    public event Action<PairedDevice, ConnectionRoute>? RouteRecovered;
     public event Action? NetworkChanged;
 
     public RouteHealth Health(PairedDevice peer)
     {
         lock (gate)
-            return IsRetired || scopeWork.IsCancellationRequested ? RouteHealth.Empty :
-                new(jobs.ContainsKey(peer.Fingerprint), routeEvidence.TryGetValue(peer.Fingerprint, out var observed)
-                ? observed.ToDictionary(item => item.Key, item => item.Value.Evidence) : []);
+        {
+            if (IsRetired || scopeWork.IsCancellationRequested) return RouteHealth.Empty;
+            var pin = peer.Fingerprint;
+            var check = healthChecks.GetValueOrDefault(pin);
+            return new(jobs.ContainsKey(pin), routeEvidence.TryGetValue(pin, out var observed)
+                ? observed.ToDictionary(item => item.Key, item => item.Value.Evidence) : [], check?.Checking,
+                check is { Misses: > 0, Checking: null } ? (int)Math.Clamp(check.Due - RecoveryClock(), 0, int.MaxValue) : null,
+                check?.Preferred);
+        }
     }
 
-    private void Observe(PairedDevice peer, ConnectionRoute route, RouteEvidence evidence, CancellationToken ct)
+    private void Observe(PairedDevice peer, Enrollment enrollment, ConnectionRoute route, RouteEvidence evidence, CancellationToken ct,
+        Action? requireScope = null, RecoveryJob? recovery = null)
     {
-        if (publishRoute is null) return;
-        lock (gate)
+        bool notify = WithEnrollment(peer, (_, active) =>
         {
-            if (IsRetired || ct.IsCancellationRequested) return;
-            if (!routeEvidence.TryGetValue(peer.Fingerprint, out var observed))
-                routeEvidence.Add(peer.Fingerprint, observed = []);
-            if (observed.Count >= 16 && !observed.ContainsKey((route.Mode, route.Host))) observed.Remove(observed.Keys.First());
-            observed[(route.Mode, route.Host)] = new(evidence, RecoveryClock());
-        }
+            if (active != enrollment || (recovery is null && !listRoutes(peer).Routes.Contains(route))) return false;
+            lock (gate)
+            {
+                var pin = peer.Fingerprint;
+                if (IsRetired || ct.IsCancellationRequested || scopeWork.IsCancellationRequested ||
+                    recovery is not null && (!ReferenceEquals(jobs.GetValueOrDefault(pin), recovery) ||
+                    admissions.GetValueOrDefault(pin)?.Enrollment != recovery.Enrollment)) return false;
+                requireScope?.Invoke();
+                SetObservation(peer, route, evidence);
+                if (healthChecks.TryGetValue(pin, out var check) && check.Enrollment == active)
+                {
+                    if (evidence == RouteEvidence.Verified) MarkOutbound(check, pin, route, path: null);
+                    else if (evidence is RouteEvidence.Unavailable or RouteEvidence.Rejected)
+                    {
+                        check.Misses = Math.Max(1, check.Misses);
+                        check.Due = Math.Min(check.Due, RecoveryClock() + 1_000);
+                    }
+                    ArmHealth();
+                }
+                return true;
+            }
+        });
+        if (!notify) return;
         RoutesChanged?.Invoke(peer);
+        if (recovery is not null) RouteRecovered?.Invoke(peer, route);
+    }
+
+    private void SetObservation(PairedDevice peer, ConnectionRoute route, RouteEvidence evidence)
+    {
+        if (!routeEvidence.TryGetValue(peer.Fingerprint, out var observed)) routeEvidence.Add(peer.Fingerprint, observed = []);
+        if (observed.Count >= 16 && !observed.ContainsKey((route.Mode, route.Host))) observed.Remove(observed.Keys.First());
+        observed[(route.Mode, route.Host)] = new(evidence, RecoveryClock());
+    }
+
+    private bool IsSavedHealthManaged(PairedDevice peer)
+    {
+        lock (gate) return healthChecks.ContainsKey(peer.Fingerprint);
     }
 
     // Called under gate only. Neither a selected peer nor a saved route is needed to serve.
@@ -152,6 +189,7 @@ internal sealed partial class WindowsDeviceOverview
             if (IsRetired || networkDebounce is null || scopeWork.IsCancellationRequested) return;
             // Coalesce the rest of this burst without moving the first rebind deadline.
             scopeWork.Cancel();
+            healthTimer?.Change(Timeout.Infinite, Timeout.Infinite);
             backgroundRecovery?.Change(Timeout.Infinite, Timeout.Infinite);
             networkDebounce.Change(350, Timeout.Infinite);
         }
@@ -171,8 +209,10 @@ internal sealed partial class WindowsDeviceOverview
             jobs.Clear();
             // The last checked result is directional evidence, but not for the new scope.
             routeEvidence.Clear();
+            healthChecks.Clear();
             ReconcileListeners();
             StartRecovery();
+            ReconcileHealth();
         }
         NetworkChanged?.Invoke();
     }
@@ -181,6 +221,9 @@ internal sealed partial class WindowsDeviceOverview
     {
         backgroundRecovery?.Dispose();
         backgroundRecovery = null;
+        healthTimer?.Dispose();
+        healthTimer = null;
+        healthChecks.Clear();
         if (networkDebounce is not null)
         {
             NetworkChange.NetworkAddressChanged -= OnNetworkAddressChanged;
@@ -323,7 +366,7 @@ internal sealed partial class WindowsDeviceOverview
                     try
                     {
                         if (listRoutes(peer).Routes.Any(r => r.Mode == route.Mode && r.Host == route.Host) &&
-                            IsVerified(peer, route, fresh: source.HasValue)) continue;
+                            (IsSavedHealthManaged(peer) || IsVerified(peer, route, fresh: source.HasValue))) continue;
                         var (reply, requireScope) = await FetchRouteAsync(peer, job.Enrollment, route, identity, ct,
                             requireStored: false, source).ConfigureAwait(false);
                         if (reply.Status == DeviceOverviewStatus.SharingOff) continue;
@@ -345,7 +388,7 @@ internal sealed partial class WindowsDeviceOverview
                                 if (IsRetired) throw Rejected();
                             }
                         });
-                        Observe(peer, route, RouteEvidence.Verified, ct);
+                        Observe(peer, job.Enrollment, route, RouteEvidence.Verified, ct, requireScope, job);
                         lock (gate)
                             foreach (var next in reply.Offers ?? [])
                                 if (next != offer) job.Add(new(next));

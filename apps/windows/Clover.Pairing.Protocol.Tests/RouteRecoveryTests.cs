@@ -21,9 +21,187 @@ internal static class RouteRecoveryTests
         if (OperatingSystem.IsWindows())
             Need(WindowsPairingIngress.UsesOnLinkIPv4Route(new(IPAddress.Loopback, 8, index), IPAddress.Parse("127.0.0.2")),
                 "Native source-specific on-link route readback failed.");
+        await TrayProbesSavedPeerAsync(host, client, index);
+        await ReceiptDeferralAsync(host, client, index);
         await LanOnlyAsync(host, client, index);
         await RunBackgroundAsync(host, client);
         await OfferChainAsync(host, client, index);
+    }
+
+    private static async Task TrayProbesSavedPeerAsync(X509Certificate2 host, X509Certificate2 client, int index)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+        var root = Path.Combine(Path.GetTempPath(), "clover-route-health-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var pin = DeviceOverviewTls.Pin(host);
+            var peer = new PairedDevice("background health", pin, Guid.Empty, false);
+            var scope = new PairingLanScope(IPAddress.Parse("127.0.76.2"), 24, index);
+            var route = new ConnectionRoute(PairingMode.Lan, "192.168.74.42", DeviceOverviewWire.Port) { OverviewOnly = true };
+            var state = new PairingState(root, _ => new(client));
+            var enrollment = state.SavePeerEnrollment(new(peer.Name, pin), client, ct.Token);
+            state.PublishPeerOverview(pin, client, enrollment, route, ct.Token, () => { });
+            var bind = new IPEndPoint(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
+            using var listener = new TcpListener(bind);
+            listener.Start();
+            using var surface = new WindowsDeviceOverview(state, _ => new([route], false), () => null,
+                new(mode => [new(mode, "fixture", "fixture", scope)], _ => true, (_, _) => true, (_, _) => true));
+            using var tray = new TrayDeviceOverview(surface, () => [peer]);
+            var owner = tray.RunAsync(ct.Token);
+            try
+            {
+                var receipt = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                var first = Serve(listener, async () => { receipt.TrySetResult(); await release.Task.WaitAsync(ct.Token); });
+                await receipt.Task.WaitAsync(ct.Token);
+                using (var view = tray.OpenView())
+                {
+                    view.SetVisiblePeer(peer);
+                    for (int i = 0; i < 10; i++) view.RetryRoutes(peer);
+                    Need(view.Health(peer).Checking == route && !listener.Pending(), "Explicit retry duplicated an unfinished probe.");
+                }
+                release.SetResult();
+                await first;
+                await Until(RouteEvidence.Verified);
+                Console.WriteLine("PASS tray owner probes a saved peer without a Devices view or hardware read");
+
+                listener.Stop();
+                using var retryView = tray.OpenView();
+                retryView.SetVisiblePeer(peer);
+                retryView.RetryRoutes(peer);
+                await Until(RouteEvidence.Unavailable);
+                Need(retryView.Health(peer).RetryInMs is > 0, "Confirmed loss did not schedule a retry deadline.");
+                using var returned = new TcpListener(bind);
+                returned.Start();
+                var recovery = new TaskCompletionSource<ConnectionRoute>(TaskCreationOptions.RunContinuationsAsynchronously);
+                retryView.RouteRecovered += (_, recovered) => recovery.TrySetResult(recovered);
+                var again = Serve(returned);
+                retryView.RetryRoutes(peer);
+                await again;
+                Need(await recovery.Task.WaitAsync(ct.Token) == route, "Reconnection did not emit the authenticated saved route.");
+                await Until(RouteEvidence.Verified);
+                Console.WriteLine("PASS coalesced manual retry, confirmed loss, retry deadline, and tray recovery signal");
+            }
+            catch (OperationCanceledException) { throw new Exception("Tray did not verify its saved peer without a Devices view."); }
+            finally
+            {
+                await ct.CancelAsync();
+                try { await owner; } catch (OperationCanceledException) { }
+            }
+            async Task Until(RouteEvidence evidence)
+            {
+                while (surface.Health(peer).Observed.GetValueOrDefault((route.Mode, route.Host)) != evidence)
+                    await Task.Delay(10, ct.Token);
+            }
+
+            async Task Serve(TcpListener server, Func<Task>? onReceipt = null)
+            {
+                using var socket = await server.AcceptTcpClientAsync(ct.Token);
+                int writes = 0;
+                await DeviceOverviewTls.ServeAsync(socket, host, key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null,
+                    () => throw new Exception("The background health check fetched hardware."), async write =>
+                    {
+                        await write();
+                        if (++writes == 2 && onReceipt is not null) await onReceipt();
+                    }, ct.Token);
+            }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static async Task ReceiptDeferralAsync(X509Certificate2 host, X509Certificate2 client, int index)
+    {
+        using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(12));
+        var root = Path.Combine(Path.GetTempPath(), "clover-route-receipt-" + Guid.NewGuid().ToString("N"));
+        var local = IPAddress.Parse("127.0.76.2");
+        var remote = IPAddress.Parse("127.0.76.42");
+        int port = DeviceOverviewWire.Port;
+        var scope = new PairingLanScope(local, 24, index);
+        var pin = DeviceOverviewTls.Pin(host);
+        var peer = new PairedDevice("receipt peer", pin, Guid.Empty, false);
+        // The logical and actual addresses must match to prove the exact saved path.
+        var route = new ConnectionRoute(PairingMode.Lan, remote.ToString(), port) { OverviewOnly = true };
+        var state = new PairingState(root, _ => new(client));
+        state.SavePeerEnrollment(new(peer.Name, pin), client, ct.Token);
+        WindowsDeviceOverview.TestRecoveryClock = 10_000;
+        bool exact = true;
+        bool offerAlternate = false;
+        int retireOnCheck = 0;
+        try
+        {
+            using var surface = new WindowsDeviceOverview(state, _ => new([route], false), () => throw new Exception("Health read inventory."),
+                new(mode => offerAlternate
+                    ? [new(mode, "fixture", "fixture", scope), new(mode, "alternate", "alternate", new(IPAddress.Parse("127.0.76.3"), 16, index))]
+                    : [new(mode, "fixture", "fixture", scope)], _ => true, (_, _) => true, (source, _) =>
+                {
+                    if (source != scope) return true;
+                    // Keep the exact binding and best interface unchanged. Lose only the on-link route
+                    // just as the final pre-connect check returns its positive result.
+                    bool wasExact = Volatile.Read(ref exact);
+                    if (retireOnCheck > 0 && --retireOnCheck == 0) Volatile.Write(ref exact, false);
+                    return wasExact;
+                }));
+            using var listener = new TcpListener(remote, port);
+            listener.Start();
+            surface.EnableHealth();
+            await surface.StartAsync([peer]);
+            WindowsDeviceOverview.TestRecoveryClock = 11_000;
+            await Task.WhenAll(Serve(), surface.RunTestHealthRound()).WaitAsync(ct.Token);
+            Need(surface.Health(peer).Observed.GetValueOrDefault((route.Mode, route.Host)) == RouteEvidence.Verified,
+                "Initial outbound health proof missing.");
+
+            WindowsDeviceOverview.TestRecoveryClock = 69_000;
+            await Incoming();
+            WindowsDeviceOverview.TestRecoveryClock = 78_000;
+            await surface.RunTestHealthRound().WaitAsync(ct.Token);
+            Need(!listener.Pending(), "A fresh exact-path inbound receipt did not defer an idle probe.");
+
+            WindowsDeviceOverview.TestRecoveryClock = 119_000;
+            await Incoming();
+            WindowsDeviceOverview.TestRecoveryClock = 122_000;
+            await Task.WhenAll(Serve(), surface.RunTestHealthRound()).WaitAsync(ct.Token);
+            Console.WriteLine("PASS receipts defer only routine idle health; a recent receipt cannot defer the outbound proof cap");
+
+            surface.RetryRoutes(peer);
+            await Task.WhenAll(Serve(() => Volatile.Write(ref exact, false)), surface.RunTestHealthRound()).WaitAsync(ct.Token);
+            Need(surface.Health(peer).Observed.GetValueOrDefault((route.Mode, route.Host)) == RouteEvidence.Verified,
+                "Retiring the exact path after the receipt published a new peer failure instead of discarding the exchange.");
+            Console.WriteLine("PASS health discards an exchange when the exact path retires before EOF");
+
+            listener.Stop();
+            offerAlternate = true;
+            for (int i = 0; i < 2; i++)
+            {
+                Volatile.Write(ref exact, true);
+                retireOnCheck = 2;
+                WindowsDeviceOverview.TestRecoveryClock += 70_000;
+                await surface.RunTestHealthRound().WaitAsync(ct.Token);
+                Need(!Volatile.Read(ref exact), "Fixture did not retire the exact attempted path at TCP connect.");
+            }
+            var health = surface.Health(peer);
+            Need(health.Observed.GetValueOrDefault((route.Mode, route.Host)) == RouteEvidence.Verified && health.RetryInMs is null,
+                "TCP failure on a retired exact path was counted as peer loss while another binding was eligible.");
+            Console.WriteLine("PASS failed TCP connect on a retired exact path is not peer loss even with another eligible binding");
+
+            async Task Incoming()
+            {
+                using var socket = new TcpClient(new IPEndPoint(remote, 0));
+                await socket.ConnectAsync(local, port, ct.Token);
+                await DeviceOverviewTls.ProbeAsync(socket, host, DeviceOverviewTls.Pin(client), Guid.Empty, () => { }, ct.Token);
+            }
+
+            async Task Serve(Action? afterReceipt = null)
+            {
+                using var socket = await listener.AcceptTcpClientAsync(ct.Token);
+                await DeviceOverviewTls.ServeAsync(socket, host, key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null,
+                    () => throw new Exception("Health fetched remote inventory."), write => write(), ct.Token, healthReceipt: afterReceipt);
+            }
+        }
+        finally
+        {
+            WindowsDeviceOverview.TestRecoveryClock = null;
+            Directory.Delete(root, true);
+        }
     }
 
     private static async Task LanOnlyAsync(X509Certificate2 host, X509Certificate2 client, int index)
@@ -270,16 +448,37 @@ internal static class RouteRecoveryTests
                 "Fresh same-address evidence should suppress immediate rechecks.");
 
             WindowsDeviceOverview.TestRecoveryClock += 61_000;
+            using var tray = new TrayDeviceOverview(sender, () => [peer]);
+            using var view = tray.OpenView();
+            view.SetVisiblePeer(peer);
+            var recovered = new TaskCompletionSource<(PairedDevice, ConnectionRoute)>(TaskCreationOptions.RunContinuationsAsynchronously);
+            view.RouteRecovered += (device, savedRoute) => recovered.TrySetResult((device, savedRoute));
             using var returned = new TcpListener(IPAddress.Parse("127.0.76.42"), DeviceOverviewWire.Port);
             returned.Start();
             var again = Serve(returned);
             await sender.RunTestBackgroundRound().WaitAsync(ct.Token);
             Need(proofs == 2, "A stale verified LAN address permanently suppressed a fresh pinned probe after the peer returned.");
             await again;
+            Need(await recovered.Task.WaitAsync(ct.Token) == (peer, route), "The tray view missed the authenticated recovery signal.");
+            var snapshot = Serve(returned, new("Returned phone", null, null, null, 0, 0, 0, 0, null));
+            var reply = await view.RecheckAsync(peer, route, ct.Token);
+            await snapshot;
+            Need(reply.Status == DeviceOverviewStatus.Snapshot && reply.Hardware?.Model == "Returned phone" && reply.RouteUsed == route,
+                "The saved-route recheck did not retrieve fresh authenticated details through the tray view.");
+            returned.Stop();
+            try
+            {
+                await view.RecheckAsync(peer, route, ct.Token);
+                throw new Exception("A closed overview listener was still treated as reachable.");
+            }
+            catch (ConnectionUnavailableException) { }
+            Need(view.Health(peer).Observed[(route.Mode, route.Host)] == RouteEvidence.Unavailable,
+                "A failed foreground recheck did not replace the previous verified evidence.");
             Need(new PairingState(root, _ => new(client)).ListPeerRoutes(pin).SequenceEqual([route]) &&
                 originalTrust.All(item => File.ReadAllBytes(item.Key).SequenceEqual(item.Value)),
                 "Same-address recovery changed saved trust or duplicated the route.");
             Console.WriteLine("PASS stale same-address LAN evidence is reverified after return without mutating trust");
+            Console.WriteLine("PASS tray recovery signal, fresh pinned hardware recheck and automatic route loss evidence (loopback TLS)");
         }
         finally
         {
@@ -289,11 +488,11 @@ internal static class RouteRecoveryTests
             Directory.Delete(root, true);
         }
 
-        async Task Serve(TcpListener listener)
+        async Task Serve(TcpListener listener, DeviceHardware? hardware = null)
         {
             using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
             await DeviceOverviewTls.ServeAsync(accepted, host,
-                key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => null, write => write(), ct.Token);
+                key => key == DeviceOverviewTls.Pin(client) ? Guid.Empty : null, () => hardware, write => write(), ct.Token);
         }
     }
 

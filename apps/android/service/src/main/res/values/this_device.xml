@@ -7,14 +7,18 @@
     <string name="paired_overview_disabled">Hardware sharing is off on this device.</string>
     <string name="paired_overview_snapshot">Hardware details read just now</string>
     <string name="paired_overview_retry">Retry hardware details</string>
-    <string name="paired_device_saved_routes_note">Saved routes don’t indicate whether this device is online.</string>
+
     <string name="paired_route_used">Route used: %1$s · %2$s</string>
     <string name="paired_route_health">Routes to this device</string>
-    <string name="paired_route_direction">These routes are from this device to %1$s.</string>
+
     <string name="paired_route_retry">Retry routes</string>
-    <string name="paired_route_searching">Searching for a working route…</string>
+    <string name="paired_route_searching">Checking connection…</string>
     <string name="paired_route_verified">Verified</string>
-    <string name="paired_route_unavailable">Unavailable</string>
+    <string name="paired_route_unavailable">Connection lost.</string>
+    <plurals name="paired_route_retry_in">
+        <item quantity="one">Trying again in %d second.</item>
+        <item quantity="other">Trying again in %d seconds.</item>
+    </plurals>
     <string name="paired_route_never_verified">Not yet verified in this view</string>
     <string name="paired_route_rejected">Couldn’t verify this connection</string>
     <string name="paired_route_empty">No verified route yet.</string>

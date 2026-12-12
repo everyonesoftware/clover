@@ -73,6 +73,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                 routeEvidence.Remove(pin);
             }
             admissions = candidates;
+            ReconcileHealth();
             if (ReconcileListeners() || changed)
             {
                 recoveryResponder?.Dispose();
@@ -139,11 +140,22 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             .Any(e => PairingNetwork.SameEndpoint(e, item.Key)))
         .Select(item => item.Offer).Distinct().ToArray();
 
-    public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken cancellation) => Task.Run(async () =>
+    public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken cancellation) =>
+        ReadOverviewAsync(peer, preferred: null, recheck: false, cancellation);
+
+    public Task<DeviceOverviewReply> RecheckAsync(PairedDevice peer, ConnectionRoute? preferred, CancellationToken cancellation) =>
+        ReadOverviewAsync(peer, preferred, recheck: true, cancellation);
+
+    private Task<DeviceOverviewReply> ReadOverviewAsync(PairedDevice peer, ConnectionRoute? preferred, bool recheck,
+        CancellationToken cancellation) => Task.Run(async () =>
     {
         using var request = LinkRequest(cancellation, out var scope);
+        using var tracked = TrackOverview(peer);
         var ct = request.Token;
         ct.ThrowIfCancellationRequested();
+        Task? pendingHealth;
+        lock (gate) pendingHealth = runningHealth.GetValueOrDefault(peer.Fingerprint);
+        if (pendingHealth is not null) await pendingHealth.WaitAsync(ct).ConfigureAwait(false);
         var (certificate, enrollment, routes) = WithEnrollment(peer, (identity, enrolled) =>
         {
             var saved = listRoutes(peer).Routes;
@@ -157,9 +169,17 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         {
             var offers = reply.Status == DeviceOverviewStatus.SharingOff ? [] : reply.Offers ?? [];
             ct.ThrowIfCancellationRequested();
-            _ = RecoverAfterStartupAsync(peer, enrollment, offers, scan: reply.Status != DeviceOverviewStatus.SharingOff, scope);
+            if (!recheck)
+                _ = RecoverAfterStartupAsync(peer, enrollment, offers, scan: reply.Status != DeviceOverviewStatus.SharingOff, scope);
             RequireLiveRequest();
             return reply;
+        }
+        if (recheck)
+        {
+            // Show loss immediately rather than waiting for a shared discovery job.
+            // Kick recovery once on loss; further offline checks only try saved routes.
+            if (preferred is not null) _ = RecoverAfterStartupAsync(peer, enrollment, [], scan: true, scope);
+            throw new ConnectionUnavailableException("No saved route could reach the device overview.");
         }
         // An immediate selection can race the foreground listener startup. Don't
         // declare no route until its bounded recovery round can accept this peer.
@@ -188,7 +208,8 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         async Task<DeviceOverviewReply?> ReadSaved(IReadOnlyList<ConnectionRoute> candidates, bool allowReverified = false)
         {
             var phase = new HashSet<(PairingMode, string)>();
-            foreach (var route in candidates.Where(r => r.Mode == PairingMode.Lan).OrderByDescending(r => r.OverviewOnly))
+            foreach (var route in candidates.Where(r => r.Mode == PairingMode.Lan)
+                .OrderByDescending(r => r == preferred).ThenByDescending(r => r.OverviewOnly))
             {
                 ct.ThrowIfCancellationRequested();
                 var target = (route.Mode, route.Host);
@@ -196,14 +217,14 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                 try
                 {
                     var observation = await FetchRouteAsync(peer, enrollment, route, identity, ct, requireStored: true).ConfigureAwait(false);
-                    Observe(peer, route, observation.Reply.Status == DeviceOverviewStatus.SharingOff
-                        ? RouteEvidence.LegacySharingOff : RouteEvidence.Verified, ct);
+                    Observe(peer, enrollment, route, observation.Reply.Status == DeviceOverviewStatus.SharingOff
+                        ? RouteEvidence.LegacySharingOff : RouteEvidence.Verified, ct, observation.RequireLiveScope);
                     return observation.Reply with { RouteUsed = route, Unavailable = unavailable.AsReadOnly() };
                 }
-                catch (ConnectionUnavailableException) { unavailable.Add(route); Observe(peer, route, RouteEvidence.Unavailable, ct); }
+                catch (ConnectionUnavailableException) { unavailable.Add(route); Observe(peer, enrollment, route, RouteEvidence.Unavailable, ct); }
                 catch (Exception error) when (Expected(error) && !ct.IsCancellationRequested)
                 {
-                    Observe(peer, route, RouteEvidence.Rejected, ct);
+                    Observe(peer, enrollment, route, RouteEvidence.Rejected, ct);
                     throw;
                 }
             }
@@ -276,7 +297,8 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         }
     }
 
-    private async Task<TcpClient> ConnectAsync(ConnectionRoute route, IReadOnlyList<PairingEndpoint> candidates, CancellationToken ct, bool strict)
+    private async Task<TcpClient> ConnectAsync(ConnectionRoute route, IReadOnlyList<PairingEndpoint> candidates, CancellationToken ct, bool strict,
+        Action<IPAddress, PairingLanScope>? pathSelected = null)
     {
         try
         {
@@ -289,7 +311,8 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                 return current.Select(e => e.Scope).ToArray();
             }
             return await PairingDiscovery.ConnectAsync(route.Host, Scopes, DeviceOverviewWire.Port,
-                TimeSpan.FromSeconds(4), ct, route.Mode, beforeConnect: strict ? scope => Scopes().Contains(scope) : null).ConfigureAwait(false);
+                TimeSpan.FromSeconds(4), ct, route.Mode, beforeConnect: strict ? scope => Scopes().Contains(scope) : null,
+                pathSelected: pathSelected).ConfigureAwait(false);
         }
         catch (Exception error) when (error is NoScopedPairingRouteException or SocketException or TimeoutException)
         {
@@ -358,10 +381,12 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         PairingDiscovery.PairingTcpListener listener, CancellationToken ct)
     {
         IReadOnlyDictionary<string, Admission> candidates;
+        CancellationToken scope;
         lock (gate)
         {
             if (!Owns(endpoint, listener)) return;
             candidates = admissions;
+            scope = scopeWork.Token;
             activeClients.Add(socket, listener);
         }
         string localPin;
@@ -383,7 +408,8 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                     {
                         lock (gate)
                         {
-                            if (!Owns(endpoint, listener)) throw Rejected();
+                            if (!Owns(endpoint, listener) || admissions.GetValueOrDefault(admission.Peer.Fingerprint) != admission) throw Rejected();
+                            scope.ThrowIfCancellationRequested();
                             RequireIngress();
                             ct.ThrowIfCancellationRequested();
                             // Serialize write initiation with enrollment and listener retirement.
@@ -392,7 +418,14 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                         }
                     });
                 }, ct, LiveOffers,
-                () => { if (IsRetired) throw Rejected(); }).ConfigureAwait(false);
+                () => { if (IsRetired) throw Rejected(); },
+                requireHealthScope: () =>
+                {
+                    scope.ThrowIfCancellationRequested();
+                    if (connection.RemoteEndPoint is not IPEndPoint remote ||
+                        !InScope(endpoint, remote.Address, network.Current(endpoint.Mode), strict: true)) throw Rejected();
+                },
+                healthReceipt: () => NoteHealthReceipt(selected!, endpoint, ((IPEndPoint)connection.RemoteEndPoint!).Address)).ConfigureAwait(false);
         }
         finally { lock (gate) activeClients.Remove(socket); }
 
@@ -415,7 +448,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                     RequireIngress();
                     lock (gate)
                     {
-                        if (!Owns(endpoint, listener)) return null;
+                        if (!Owns(endpoint, listener) || scope.IsCancellationRequested || admissions.GetValueOrDefault(pin) != match) return null;
                         selected = match;
                         return match.Peer.NetworkId;
                     }

@@ -61,14 +61,16 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun overview(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
         cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit): OverviewReply =
-        overviewWithOffers(socket, key, certificate, peer, cancellation, verification, recheck).reply
+        overviewWithOffers(socket, key, certificate, peer, cancellation, verification, recheck = recheck).reply
 
     data class OverviewExchange(val reply: OverviewReply, val offers: List<SavedConnection>, val recovery: Boolean)
 
     @TargetApi(29)
     fun overviewWithOffers(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
-        cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit): OverviewExchange =
-        authenticated(socket, key, certificate, peer, cancellation, verification, overviewProtocols()) { input, output, protocol ->
+        cancellation: PairingCancellation, verification: ConnectionVerification, requireRecovery: Boolean = false,
+        recheck: () -> Unit): OverviewExchange =
+        authenticated(socket, key, certificate, peer, cancellation, verification,
+            if (requireRecovery) arrayOf(DeviceOverview.RECOVERY_ALPN) else overviewProtocols()) { input, output, protocol ->
             recheck()
             output.write(DeviceOverview.request(peer.networkId))
             output.flush()
@@ -78,6 +80,21 @@ internal object TrustedConnection {
         }
 
     private fun overviewProtocols() = arrayOf(DeviceOverview.RECOVERY_ALPN, DeviceOverview.ALPN)
+
+    @TargetApi(29)
+    fun health(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
+        cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit) =
+        authenticated(socket, key, certificate, peer, cancellation, verification, arrayOf(DeviceOverview.RECOVERY_ALPN)) { input, output, _ ->
+            recheck()
+            output.write(DeviceOverview.request(peer.networkId, DeviceOverview.HEALTH))
+            output.flush()
+            if (input.read() != DeviceOverview.HEALTH) throw ConnectionRejected()
+            recheck()
+            output.write(DeviceOverview.RECEIPT)
+            output.flush()
+            if (input.read() != DeviceOverview.HEALTH_COMPLETE || input.read() != -1) throw ConnectionRejected()
+            recheck()
+        }
 
     @TargetApi(29)
     private fun <T> authenticated(socket: Socket, key: X509KeyManager, certificate: X509Certificate,
@@ -172,13 +189,14 @@ internal object TrustedConnection {
     @TargetApi(29)
     fun serveOverview(socket: Socket, key: X509KeyManager, certificate: X509Certificate, cancellation: PairingCancellation,
         peerForPin: (String) -> PairingPeer?, collect: () -> DeviceHardware?, offers: () -> List<SavedConnection> = { emptyList() },
-        hardwareGrant: () -> Long? = { 0L },
+        hardwareGrant: () -> Long? = { 0L }, receipt: (PairingPeer) -> Unit = {},
         recheck: (PairingPeer, () -> Unit) -> Unit) {
         serve(socket, key, certificate, cancellation, overviewProtocols(), DeviceOverview.DEADLINE_MS,
             { peerForPin(it.hex()) != null }) { tls, pin ->
             val peer = peerForPin(pin.hex()) ?: throw ConnectionRejected()
             val readOffers = offers.takeIf { tls.applicationProtocol == DeviceOverview.RECOVERY_ALPN }
-            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect, readOffers, hardwareGrant) { answer ->
+            DeviceOverview.respond(tls.inputStream, tls.outputStream, peer.networkId, collect, readOffers, hardwareGrant,
+                { receipt(peer) }) { answer ->
                 recheck(peer) { cancellation.check(); answer() }
             }
         }

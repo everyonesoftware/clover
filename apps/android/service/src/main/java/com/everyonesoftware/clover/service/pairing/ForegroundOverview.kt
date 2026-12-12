@@ -2,9 +2,6 @@ package com.everyonesoftware.clover.service.pairing
 
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Executors
-import java.util.concurrent.ScheduledFuture
-import java.util.concurrent.ScheduledThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -25,6 +22,7 @@ internal class ForegroundOverview(val maintainRoutes: Boolean = false) {
     private var hardwareAllowed = true
     private var hardwareEpoch = 0L
     val isOpen: Boolean get() = active.get()
+    val routeHealth = RouteHealth({ isOpen }).also { ownResource(it) }
 
     /** Final foreground check and bounded frame write share the retirement gate. */
     fun publish(answer: () -> Unit) = publication.withLock {
@@ -72,36 +70,6 @@ internal class ForegroundOverview(val maintainRoutes: Boolean = false) {
         return adopted
     }
 
-    /** One batch at a time. A replacement scope starts at the quick cadence again. */
-    fun startRecovery(work: (PairingCancellation) -> Unit) {
-        val lifetime = PairingCancellation()
-        val gate = Any()
-        var scheduled: ScheduledFuture<*>? = null
-        val batch = object : Runnable {
-            private var step = 0
-            override fun run() {
-                if (!isOpen) return
-                try {
-                    lifetime.withChild(work)
-                } finally {
-                    synchronized(gate) {
-                        if (maintainRoutes && isOpen) {
-                            scheduled = recoveryIo.schedule(this, recoveryDelaySeconds[step], TimeUnit.SECONDS)
-                            step = minOf(step + 1, recoveryDelaySeconds.lastIndex)
-                        }
-                    }
-                }
-            }
-        }
-        if (!ownResource(AutoCloseable {
-            synchronized(gate) { scheduled?.cancel(false) }
-            lifetime.cancel()
-        })) return
-        synchronized(gate) {
-            if (isOpen) scheduled = recoveryIo.schedule(batch, 0, TimeUnit.SECONDS)
-        }
-    }
-
     /** Retire under the write gate, then release descriptors off the UI thread. */
     fun retire(): () -> Unit {
         val retired = publication.withLock {
@@ -115,9 +83,5 @@ internal class ForegroundOverview(val maintainRoutes: Boolean = false) {
     companion object {
         // Serialize listener release and startup across Activity/service ownership transfers.
         val servingIo = Executors.newSingleThreadExecutor()
-        private val recoveryDelaySeconds = longArrayOf(2, 4, 8, 16, 30, 60)
-        private val recoveryIo = ScheduledThreadPoolExecutor(2) { work ->
-            Thread(work, "clover-overview-recovery").apply { isDaemon = true }
-        }.apply { removeOnCancelPolicy = true }
     }
 }

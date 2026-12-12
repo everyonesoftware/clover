@@ -107,6 +107,18 @@ class TrustedConnectionTlsTest {
         }
     }
 
+    @Test fun independentlyDiscoveredOverviewDoesNotSendAnInventoryRequestToV1() =
+        withCoordinator(true, byteArrayOf(), protocol = DeviceOverview.ALPN, expectRequest = false) { port ->
+            Socket(loopback, port).use { raw ->
+                raw.soTimeout = 3_000
+                assertThrows(ConnectionRejected::class.java) {
+                    TrustedConnection.overviewWithOffers(raw, client.manager, client.certificate,
+                        PairingPeer("Legacy", host.pin, network), PairingCancellation(), ConnectionVerification(),
+                        requireRecovery = true) { error("Legacy handshake reached the request") }
+                }
+            }
+        }
+
     @Test fun overviewRejectsWrongUuidPinsAndCheckAlpn() {
         withOverviewResponder(network, reject = true) { port ->
             androidResponderClient(port, host, DeviceOverview.ALPN, "TLSv1.2") { tls ->
@@ -172,7 +184,78 @@ class TrustedConnectionTlsTest {
         }
     }
 
-    private fun withOverviewResponder(id: UUID, reject: Boolean = false, clientWork: (Int) -> Unit) {
+    @Test fun v2HealthAcknowledgesOnlyTheExactEnrollmentAndRequiresReceipt() {
+        for ((protocol, correctScope, receipt) in listOf(
+            Triple(DeviceOverview.RECOVERY_ALPN, true, 3),
+            Triple(DeviceOverview.RECOVERY_ALPN, true, 4),
+            Triple(DeviceOverview.RECOVERY_ALPN, false, 3),
+            Triple(DeviceOverview.ALPN, true, 3))) {
+            val acknowledged = protocol == DeviceOverview.RECOVERY_ALPN && correctScope
+            val success = acknowledged && receipt == 3
+            val counted = java.util.concurrent.atomic.AtomicInteger()
+            withOverviewResponder(network, reject = !success, collect = { error("Health read inventory") },
+                offers = { error("Health read route offers") }, receipt = { counted.incrementAndGet() }) { port ->
+                androidResponderClient(port, host, protocol, "TLSv1.2") { tls ->
+                    val frame = DeviceOverview.request(if (correctScope) network else emptyNetwork)
+                    frame[0] = 2
+                    tls.outputStream.write(frame)
+                    tls.outputStream.flush()
+                    assertEquals(if (acknowledged) 2 else -1, tls.inputStream.read())
+                    if (acknowledged) {
+                        tls.outputStream.write(receipt)
+                        tls.outputStream.flush()
+                        // The client stays write-open; the server must close first.
+                        if (success) assertEquals(4, tls.inputStream.read())
+                        assertEquals(-1, tls.inputStream.read())
+                    }
+                }
+            }
+            assertEquals(if (success) 1 else 0, counted.get())
+        }
+    }
+
+    @Test fun healthClientRequiresCompletionThenEofAndOffersOnlyV2() {
+        fun health(port: Int, recheck: () -> Unit = {}) = Socket(loopback, port).use { raw ->
+            raw.soTimeout = 3_000
+            TrustedConnection.health(raw, client.manager, client.certificate, PairingPeer("Peer", host.pin, network),
+                PairingCancellation(), ConnectionVerification(), recheck)
+        }
+        val checks = java.util.concurrent.atomic.AtomicInteger()
+        withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
+            completion = byteArrayOf(4)) { port ->
+            health(port) { checks.incrementAndGet() }
+        }
+        assertEquals(3, checks.get())
+        for (completion in listOf(byteArrayOf(), byteArrayOf(5), byteArrayOf(4, 0))) {
+            withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
+                completion = completion) { port ->
+                assertThrows(ConnectionRejected::class.java) { health(port) }
+            }
+        }
+        withCoordinator(true, byteArrayOf(), protocol = DeviceOverview.ALPN, expectRequest = false) { port ->
+            assertThrows(ConnectionRejected::class.java) { health(port) }
+        }
+    }
+
+    @Test fun healthRejectsEofWhenResponderRevokesAuthorizationAtReceipt() {
+        var authorizations = 0
+        withOverviewResponder(network, reject = true, collect = { error("Health read inventory") },
+            offers = { error("Health read route offers") }, receipt = { error("Revoked receipt committed") },
+            authorize = { respond -> if (++authorizations == 2) throw ConnectionRejected() else respond() }) { port ->
+            Socket(loopback, port).use { raw ->
+                raw.soTimeout = 3_000
+                assertThrows(ConnectionRejected::class.java) {
+                    TrustedConnection.health(raw, host.manager, host.certificate, PairingPeer("Peer", client.pin, network),
+                        PairingCancellation(), ConnectionVerification()) {}
+                }
+            }
+        }
+        assertEquals(2, authorizations)
+    }
+
+    private fun withOverviewResponder(id: UUID, reject: Boolean = false,
+        collect: () -> DeviceHardware? = { DeviceHardware(model = "Fixture") }, offers: () -> List<SavedConnection> = { emptyList() },
+        receipt: (PairingPeer) -> Unit = {}, authorize: (() -> Unit) -> Unit = { it() }, clientWork: (Int) -> Unit) {
         val peer = PairingPeer("Peer", host.pin, id)
         ServerSocket(0, 1, loopback).use { server ->
             server.soTimeout = 3_000
@@ -180,11 +263,9 @@ class TrustedConnectionTlsTest {
                 server.accept().use { socket ->
                     val answer = {
                         TrustedConnection.serveOverview(socket, client.manager, client.certificate, PairingCancellation(),
-                            { pin -> peer.takeIf { it.fingerprint == pin } }, {
-                            DeviceHardware(model = "Fixture")
-                        }) { authenticated, respond ->
+                            { pin -> peer.takeIf { it.fingerprint == pin } }, collect, offers, receipt = receipt) { authenticated, respond ->
                             assertEquals(peer, authenticated)
-                            respond()
+                            authorize(respond)
                         }
                     }
                     if (reject) assertThrows(IOException::class.java) { answer() } else answer()
@@ -390,7 +471,8 @@ class TrustedConnectionTlsTest {
     }
 
     private fun withCoordinator(enrolled: Boolean, response: ByteArray, expectRequest: Boolean = true,
-        protocol: String = "storage-connection/1", action: (Int) -> Unit) {
+        protocol: String = "storage-connection/1", health: Boolean = false, completion: ByteArray = byteArrayOf(),
+        action: (Int) -> Unit) {
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) {
@@ -411,8 +493,14 @@ class TrustedConnectionTlsTest {
                     if (expectRequest) {
                         tls.startHandshake()
                         assertEquals(protocol, tls.applicationProtocol)
-                        assertArrayEquals(reply, tls.inputStream.readNBytes(17))
+                        assertArrayEquals(if (health) reply.copyOf().also { it[0] = 2 } else reply, tls.inputStream.readNBytes(17))
                         tls.outputStream.write(response)
+                        if (health) {
+                            tls.outputStream.flush()
+                            assertEquals(3, tls.inputStream.read())
+                            tls.outputStream.write(completion)
+                            tls.outputStream.flush()
+                        }
                     } else {
                         assertThrows(java.io.IOException::class.java) { tls.startHandshake() }
                     }

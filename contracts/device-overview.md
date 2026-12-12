@@ -1,16 +1,16 @@
 # Paired device overview v1
 
-Selecting a paired device in the Clover Service is a request for the remote device’s current hardware snapshot. It does not exchange details during enrollment, change trust or routes, grant file access, or run periodic polling. Use the same overview structure as **This Device**. The local inspector always reads locally and never depends on sharing.
+Selecting a paired device in the Clover Service requests the remote device’s current hardware snapshot. The v1 exchange does not exchange details during enrollment, change trust or routes, or grant file access. Use the same overview structure as **This Device**. The local inspector always reads locally and never depends on sharing.
 
 This page specifies the v1 exchange retained for interoperability. See [foreground route recovery](route-recovery.md) for v2 route offers, verification, and persistence.
 
-[Background availability](background-availability.md) extends serving lifetime on supported devices. The v1 exchange itself is unchanged.
+[Background availability](background-availability.md) extends serving lifetime on supported devices. [Peer health](peer-health.md) checks the transport without collecting hardware. The v1 exchange itself is unchanged.
 
 ## Reachability and access
 
 - Use only a previously verified saved LAN route for the selected peer. Use its host with the dedicated hardware endpoint (TCP 48556), never the saved check or enrollment port. The v1 check does not scan, repair routes, fall back to an unscoped path or change the saved routes. A saved route does not mean the device is online. If no scoped path exists, the app explains that it could not retrieve hardware details and keeps the saved-route section visible.
 - Direct pairing authorizes hardware overview requests automatically during the active serving lifetime, including without an open Devices view. There is no separate sharing control or grant; trust is never transitive. Recheck the active local and peer enrollment, scope, and serving lifetime after collection and immediately before publishing bytes. Unpairing, ending the serving lifetime, or losing the route must not publish pending hardware data. Do not broaden network binding, identity matching, or package permissions to serve hardware.
-- Client ownership is the selected overview plus a single bounded request. Cancel when selection changes or the surface closes, and discard results from a retired request even if transport cancellation arrives late. Retry explicitly or by reopening. Render the successful response as a snapshot read just now, not proof of continuous reachability. Do not persist a remote snapshot or merge it with the host’s readings. OS/architecture, model, system storage capacity/free, CPU model/logical processor count, RAM visible to the app, and available sensor names are optional observations. No addresses, storage paths, serial numbers, raw sensor measurements, battery information, repository data, or identifiers are shared in this version.
+- Client ownership is the selected overview, with at most one active bounded request. Cancel when selection changes or the surface closes, and discard results from a retired request even if transport cancellation arrives late. Retry explicitly, by reopening, or when health recovers. Render the successful response as a snapshot read just now, not proof of continuous reachability. Do not persist a remote snapshot or merge it with the host’s readings. OS/architecture, model, system storage capacity/free, CPU model/logical processor count, RAM visible to the app, and available sensor names are optional observations. No addresses, storage paths, serial numbers, raw sensor measurements, battery information, repository data, or identifiers are shared in this version.
 
 ## One operation over mutually authenticated TLS
 

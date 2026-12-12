@@ -20,6 +20,7 @@ internal sealed class TrayDeviceOverview : IDisposable
     internal async Task RunAsync(CancellationToken ct)
     {
         surface.BindOwnerLifetime(ct);
+        surface.EnableHealth();
         // Quit must withdraw publication even while StartAsync is still reconciling.
         using var stop = ct.UnsafeRegister(static owner => ((TrayDeviceOverview)owner!).Dispose(), this);
         try
@@ -78,12 +79,11 @@ internal sealed class TrayDeviceOverview : IDisposable
         private readonly object gate = new();
         private readonly CancellationTokenSource life = new();
         private bool closed;
+        private PairedDevice? visible;
 
         internal View(TrayDeviceOverview owner)
         {
             this.owner = owner;
-            owner.surface.RoutesChanged += RouteChanged;
-            owner.surface.NetworkChanged += NetworkScopeChanged;
         }
 
         public Task StartAsync(IReadOnlyList<PairedDevice> _) => WithLifetime(CancellationToken.None, async token =>
@@ -93,11 +93,40 @@ internal sealed class TrayDeviceOverview : IDisposable
         });
         public Task<DeviceOverviewReply> RequestAsync(PairedDevice peer, CancellationToken ct) =>
             WithLifetime(ct, token => owner.surface.RequestAsync(peer, token));
+        public Task<DeviceOverviewReply> RecheckAsync(PairedDevice peer, ConnectionRoute? preferred, CancellationToken ct) =>
+            WithLifetime(ct, token => owner.surface.RecheckAsync(peer, preferred, token));
+        public void SetVisiblePeer(PairedDevice? peer)
+        {
+            lock (gate)
+            {
+                if (closed || visible == peer) return;
+                if (visible is null)
+                {
+                    owner.surface.RoutesChanged += RouteChanged;
+                    owner.surface.RouteRecovered += Recovered;
+                    owner.surface.NetworkChanged += NetworkScopeChanged;
+                }
+                else if (peer is null)
+                {
+                    owner.surface.RoutesChanged -= RouteChanged;
+                    owner.surface.RouteRecovered -= Recovered;
+                    owner.surface.NetworkChanged -= NetworkScopeChanged;
+                }
+                if (visible is not null) owner.surface.ChangeHealthVisibility(visible, false);
+                Volatile.Write(ref visible, peer);
+                if (visible is not null) owner.surface.ChangeHealthVisibility(visible, true);
+            }
+        }
+        public void RetryRoutes(PairedDevice peer) => owner.surface.RetryRoutes(peer);
         public RouteHealth Health(PairedDevice peer) => owner.surface.Health(peer);
         public event Action<PairedDevice>? RoutesChanged;
+        public event Action<PairedDevice, ConnectionRoute>? RouteRecovered;
         public event Action? NetworkChanged;
-        private void RouteChanged(PairedDevice peer) => RoutesChanged?.Invoke(peer);
-        private void NetworkScopeChanged() => NetworkChanged?.Invoke();
+        private bool Shows(PairedDevice peer) => Volatile.Read(ref visible) is { } active &&
+            active.Fingerprint == peer.Fingerprint && active.NetworkId == peer.NetworkId;
+        private void RouteChanged(PairedDevice peer) { if (Shows(peer)) RoutesChanged?.Invoke(peer); }
+        private void Recovered(PairedDevice peer, ConnectionRoute route) { if (Shows(peer)) RouteRecovered?.Invoke(peer, route); }
+        private void NetworkScopeChanged() { if (Volatile.Read(ref visible) is not null) NetworkChanged?.Invoke(); }
 
         private async Task<T> WithLifetime<T>(CancellationToken ct, Func<CancellationToken, Task<T>> work)
         {
@@ -115,10 +144,9 @@ internal sealed class TrayDeviceOverview : IDisposable
             lock (gate)
             {
                 if (closed) return;
+                SetVisiblePeer(null);
                 closed = true;
             }
-            owner.surface.RoutesChanged -= RouteChanged;
-            owner.surface.NetworkChanged -= NetworkScopeChanged;
             using (life) life.Cancel();
         }
     }

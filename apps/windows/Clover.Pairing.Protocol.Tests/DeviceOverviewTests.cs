@@ -12,6 +12,8 @@ internal static class DeviceOverviewTests
     internal static async Task RunAsync(X509Certificate2 host, X509Certificate2 join, Func<X509Certificate2> create)
     {
         using var vectors = JsonDocument.Parse(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "route-recovery-vectors.json")));
+        await RequireHealthCompletion(host, join);
+        await AcceptHealth(host, join);
         await AcceptV2Only(host, join, vectors.RootElement);
         foreach (var vector in vectors.RootElement.GetProperty("offerFrameVectors").EnumerateArray())
         {
@@ -151,6 +153,90 @@ internal static class DeviceOverviewTests
         Console.WriteLine("PASS overview wire, malformed frames, TLS pins/ALPN, legacy/role-free scope, pre-auth EOF, legacy sharing-off read, revoked enrollment/scope/publication");
         byte[] Bad(int offset, byte value) { var copy = (byte[])frame.Clone(); copy[offset] = value; return copy; }
         byte[] ReplaceModel(byte[] bytes) => [1, 0, (byte)(frame[2] - 2 + bytes.Length), 0, (byte)bytes.Length, ..bytes, ..frame.AsSpan(7)];
+    }
+
+    private static async Task RequireHealthCompletion(X509Certificate2 host, X509Certificate2 join)
+    {
+        foreach (byte[] completion in new byte[][] { [], [5], [4, 0], [4] })
+        {
+            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            var serving = Task.Run(async () =>
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+                using var tls = new SslStream(accepted.GetStream());
+                await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                {
+                    ServerCertificateContext = SslStreamCertificateContext.Create(host, null, offline: true),
+                    ClientCertificateRequired = true,
+                    RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && Pin(cert) == Pin(join),
+                    ApplicationProtocols = [new("clover-device-overview/2")],
+                }, ct.Token);
+                var request = new byte[17];
+                await tls.ReadExactlyAsync(request, ct.Token);
+                Need(request.SequenceEqual((byte[])[2, ..new byte[16]]), "Expected a role-free health request.");
+                await tls.WriteAsync(new byte[] { 2 }, ct.Token);
+                await tls.ReadExactlyAsync(request.AsMemory(0, 1), ct.Token);
+                Need(request[0] == 3, "Expected a health receipt.");
+                if (completion.Length > 0) await tls.WriteAsync(completion, ct.Token);
+                await tls.ShutdownAsync().WaitAsync(ct.Token);
+            });
+            using var socket = new TcpClient();
+            await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct.Token);
+            bool completed = true;
+            try { await DeviceOverviewTls.ProbeAsync(socket, join, Pin(host), Guid.Empty, () => { }, ct.Token); }
+            catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { completed = false; }
+            await serving;
+            Need(completed == completion.SequenceEqual((byte[])[4]),
+                $"Health accepted incorrect completion bytes [{Convert.ToHexString(completion)}] or rejected 04 followed by EOF.");
+        }
+        Console.WriteLine("PASS health requires 04 followed by EOF, rejecting bare EOF, wrong marker and trailing bytes");
+    }
+
+    private static async Task AcceptHealth(X509Certificate2 host, X509Certificate2 join)
+    {
+        foreach (var (receipt, revoke) in new (byte, bool)[] { (3, false), (4, false), (0, false), (3, true) })
+        {
+            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+            using var listener = new TcpListener(IPAddress.Loopback, 0);
+            listener.Start();
+            int scopeChecks = 0, commits = 0;
+            var serving = Task.Run(async () =>
+            {
+                using var accepted = await listener.AcceptTcpClientAsync(ct.Token);
+                try
+                {
+                    await DeviceOverviewTls.ServeAsync(accepted, host, pin => pin == Pin(join) ? Guid.Empty : null,
+                        () => throw new Exception("Health collected hardware."), write => write(), ct.Token,
+                        () => throw new Exception("Health looked up route offers."), requireHealthScope: () =>
+                        {
+                            if (++scopeChecks == 2 && revoke) throw new AuthenticationException("Fixture scope revoked after receipt.");
+                        }, healthReceipt: () => commits++);
+                    return true;
+                }
+                catch (Exception e) when (e is IOException or AuthenticationException or InvalidDataException) { return false; }
+            });
+            using var socket = new TcpClient();
+            await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct.Token);
+            using var tls = new SslStream(socket.GetStream());
+            await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
+            {
+                TargetHost = "clover-device-overview", ClientCertificates = [join],
+                LocalCertificateSelectionCallback = (_, _, _, _, _) => join,
+                RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && Pin(cert) == Pin(host),
+                ApplicationProtocols = [new("clover-device-overview/2")],
+            }, ct.Token);
+            await tls.WriteAsync((byte[])[2, ..new byte[16]], ct.Token);
+            var frame = new byte[1];
+            Need(await tls.ReadAsync(frame, ct.Token) == 1 && frame[0] == 2, "Paired v2 health did not return exactly its status byte.");
+            await tls.WriteAsync(new[] { receipt }, ct.Token);
+            bool valid = receipt == 3 && !revoke;
+            if (valid) Need(await tls.ReadAsync(frame, ct.Token) == 1 && frame[0] == 4, "Health server must commit the receipt before sending 04.");
+            Need(await tls.ReadAsync(frame, ct.Token) == 0, "Health server must send no further bytes and close without waiting for a client half-close.");
+            Need(await serving == valid && commits == (valid ? 1 : 0), "Only an authorized 03 must commit an incoming health exchange.");
+        }
+        Console.WriteLine("PASS paired v2 health/receipt/04/EOF, including no completion on receipt-time scope revocation and no inventory or offers");
     }
 
     private static async Task AcceptV2Only(X509Certificate2 host, X509Certificate2 join, JsonElement vectors)

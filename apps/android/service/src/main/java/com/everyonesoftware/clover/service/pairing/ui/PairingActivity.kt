@@ -160,9 +160,7 @@ class PairingActivity : ComponentActivity() {
     private var networkWatchGeneration = 0
     private val overviewMain = Handler(Looper.getMainLooper())
     private val rebindOverview = Runnable {
-        if (foregroundOverview != null && resumed) {
-            cancelHardwareRequest()
-            retireOverview()
+        if (backgroundOwner == null && resumed && devicesPage(page)) {
             startServingOverview()
             resumeHardware?.invoke()
         }
@@ -170,6 +168,9 @@ class PairingActivity : ComponentActivity() {
     private var hardwareRequest: PairingCancellation? = null
     private var hardwareWork: Runnable? = null
     private var resumeHardware: (() -> Unit)? = null
+    private var healthScope: ForegroundOverview? = null
+    private var healthWatch: AutoCloseable? = null
+    private var healthViewGeneration = 0L
 
     private val requestCamera = registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (isFinishing || isDestroyed) return@registerForActivityResult
@@ -446,8 +447,11 @@ class PairingActivity : ComponentActivity() {
         openOverview(row, view, notice, moveFocus) { devices(notice, restorePeerFocus = peer) }
         selectedPeer = peer
         resumeHardware = { requestHardware(peer, view) }
-        if (backend.recoverOverview != null && Build.VERSION.SDK_INT >= 29) {
-            view.addRecoveryCard { requestHardware(peer, view) }
+        if ((backend.managedHealth || backend.recoverOverview != null) && Build.VERSION.SDK_INT >= 29) {
+            view.addRecoveryCard {
+                if (backend.managedHealth) foregroundOverview?.routeHealth?.retry(peer.fingerprint)
+                else requestHardware(peer, view)
+            }
         }
         requestHardware(peer, view)
 
@@ -732,7 +736,8 @@ class PairingActivity : ComponentActivity() {
             networkWatch = runCatching { backend.watchOverviewNetworks {
                 overviewMain.post {
                     if (watch == networkWatchGeneration && foregroundOverview != null && resumed) {
-                        overviewMain.removeCallbacks(rebindOverview)
+                        cancelHardwareRequest()
+                        retireOverview()
                         overviewMain.postDelayed(rebindOverview, 160)
                     }
                 }
@@ -767,6 +772,11 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun cancelHardwareRequest() {
+        healthViewGeneration++
+        healthScope = null
+        healthWatch?.close()
+        healthWatch = null
+        overview?.stopRouteCountdown()
         hardwareRequest?.cancel()
         hardwareRequest = null
         hardwareWork?.let(overviewIo::remove)
@@ -777,6 +787,40 @@ class PairingActivity : ComponentActivity() {
         if (!resumed || overview !== view || hardwareRequest != null) return
         if (Build.VERSION.SDK_INT < 29) {
             view.showPeer(R.string.paired_overview_unavailable)
+            return
+        }
+        if (backend.managedHealth) {
+            val scope = foregroundOverview?.takeIf { it.isOpen } ?: return
+            if (scope === healthScope) return
+            healthWatch?.close()
+            healthScope = scope
+            val generation = ++healthViewGeneration
+            view.showPeer(R.string.paired_overview_loading)
+            var wasLost = false
+            var rendered: Pair<OverviewReply, SavedConnection?>? = null
+            healthWatch = scope.routeHealth.watch(peer.fingerprint) { update ->
+                overviewMain.post {
+                    if (!resumed || isFinishing || isDestroyed || view !== overview ||
+                        generation != healthViewGeneration || healthScope !== scope || foregroundOverview !== scope || !scope.isOpen) return@post
+                    view.showRouteEvidence(update.evidence, update.checking, update.retryAt)
+                    val reply = update.reply
+                    if (reply != null) {
+                        val result = reply to update.used
+                        if (rendered != result) {
+                            rendered = result
+                            when (reply) {
+                                is OverviewReply.Snapshot -> view.showPeer(R.string.paired_overview_snapshot, reply.hardware, used = update.used)
+                                OverviewReply.SharingOff -> view.showPeer(R.string.paired_overview_disabled)
+                                OverviewReply.InventoryUnavailable -> view.showPeer(R.string.paired_overview_inventory_unavailable, used = update.used)
+                            }
+                        }
+                    } else if (update.lost && !wasLost) {
+                        rendered = null
+                        view.showPeer(R.string.paired_overview_unavailable)
+                    }
+                    wasLost = update.lost
+                }
+            }
             return
         }
         view.showPeer(R.string.paired_overview_loading)
@@ -1686,7 +1730,7 @@ class PairingActivity : ComponentActivity() {
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
                 listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
-                requestOverview = pairing::requestOverview, recoverOverview = pairing::recoverPeerOverview,
+                managedHealth = true,
                 watchOverviewNetworks = pairing::watchOverviewNetworks,
                 startPairedLan = { overview, changed, approval ->
                     if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context.applicationContext, overview, changed, approval) else null
@@ -1720,6 +1764,7 @@ internal class PairingBackend(
     val requestOverview: (PairingPeer, PairingCancellation) -> OverviewReply = { _, _ -> throw ConnectionUnavailable() },
     val serveOverview: (ForegroundOverview) -> Unit = {},
     val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
+    val managedHealth: Boolean = false,
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
     val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit, IntroducedApproval) -> PairedLanSurface?)? = null,
     val startBackgroundAvailability: (() -> Unit)? = null,

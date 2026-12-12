@@ -8,6 +8,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.RippleDrawable
 import android.net.NetworkCapabilities
+import android.os.SystemClock
 import android.view.Gravity
 import android.view.View
 import android.widget.Button
@@ -42,9 +43,13 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
     private val details = vertical()
     private val peerHardware = vertical()
     private val routeUsed = label("", 14f, muted = true).apply { visibility = GONE }
-    private val routeStatus = label("", 13f, muted = true).apply { accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE }
+    private val routeStatus = label("", 13f, muted = true)
     private val routeEvidence = vertical()
     private var routeRetry: Button? = null
+    private var retryAt: Long? = null
+    private var renderedRoutes: Pair<List<OverviewRouteEvidence>, Boolean>? = null
+    private var countdownLabels = emptyList<TextView>()
+    private val countDown = Runnable { updateRouteCountdown() }
 
     init {
         orientation = VERTICAL
@@ -75,9 +80,14 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
             }, LayoutParams(0, -2, 1f).apply { marginStart = dp(14) })
         }
         addView(hero, fullWidth())
-        details.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
-        if (peerTitle == null) details.addView(label(context.getString(R.string.this_device_loading), 14f, muted = true))
-        else details.addView(peerHardware)
+        if (peerTitle == null) {
+            details.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            details.addView(label(context.getString(R.string.this_device_loading), 14f, muted = true))
+        } else {
+            // Updating a countdown in the sibling Routes card must not announce every tick.
+            peerHardware.accessibilityLiveRegion = ACCESSIBILITY_LIVE_REGION_POLITE
+            details.addView(peerHardware)
+        }
         addView(details, fullWidth())
         ViewCompat.setAccessibilityPaneTitle(this, title)
     }
@@ -85,31 +95,54 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
     fun pairedNetwork(): LinearLayout {
         check(peerTitle != null)
         val card = card(R.string.this_device_network)
-        card.addView(label(context.getString(R.string.paired_device_saved_routes_note), 13f, muted = true))
+
         details.addView(card, fullWidth())
         return vertical().also { card.addView(it, fullWidth()) }
     }
 
     fun addRecoveryCard(retry: () -> Unit) {
-        val title = checkNotNull(peerTitle)
-        details.addView(card(R.string.paired_route_health).apply {
-            addView(label(context.getString(R.string.paired_route_direction, title), 13f, muted = true))
+        check(peerTitle != null)
+        details.addView(vertical().apply {
+            decorate()
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(heading(R.string.paired_route_health, 16f), LayoutParams(0, -2, 1f))
+                routeRetry = action(R.string.paired_route_retry, R.drawable.ic_pairing_refresh).apply {
+                    text = ""
+                    contentDescription = context.getString(R.string.paired_route_retry)
+                    tooltipText = contentDescription
+                    minWidth = 0
+                    minimumWidth = 0
+                    compoundDrawablePadding = 0
+                    val glyph = compoundDrawablesRelative[0].intrinsicWidth
+                    val inset = ((dp(48) - glyph) / 2).coerceAtLeast(0)
+                    setPaddingRelative(inset, 0, inset, 0)
+                    setOnClickListener { retry() }
+                }.also { addView(it, LayoutParams(dp(48), dp(48))) }
+            }, LayoutParams(-1, -2))
             addView(routeStatus)
             addView(routeEvidence)
-            routeRetry = action(R.string.paired_route_retry, R.drawable.ic_pairing_refresh).apply {
-                setOnClickListener { retry() }
-            }.also { addView(it) }
         }, fullWidth())
     }
 
     private fun mode(route: SavedConnection) = context.getString(
         R.string.pairing_lan)
 
-    fun showRouteEvidence(evidence: List<OverviewRouteEvidence>, searching: Boolean) {
+    fun showRouteEvidence(evidence: List<OverviewRouteEvidence>, searching: Boolean, retryAt: Long? = null) {
         routeRetry?.isEnabled = !searching
-        routeStatus.visibility = if (searching || evidence.isEmpty()) VISIBLE else GONE
+        val changedTime = this.retryAt != retryAt
+        this.retryAt = retryAt
+        val rows = evidence to searching
+        if (rows == renderedRoutes) {
+            if (changedTime) updateRouteCountdown()
+            return
+        }
+        renderedRoutes = rows
+        val countdowns = mutableListOf<TextView>()
+        routeStatus.visibility = if (evidence.isEmpty()) VISIBLE else GONE
         routeStatus.setText(if (searching) R.string.paired_route_searching else R.string.paired_route_empty)
         routeEvidence.removeAllViews()
+        if (evidence.isEmpty()) countdowns.add(label("", 13f, muted = true).also(routeEvidence::addView))
         for ((route, lastHealth) in evidence.sortedBy { it.route.mode.ordinal }) {
             val health = if (!searching && lastHealth == OverviewRouteHealth.SEARCHING)
                 OverviewRouteHealth.NEVER_VERIFIED else lastHealth
@@ -122,7 +155,35 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
                 OverviewRouteHealth.UNAVAILABLE -> R.string.paired_route_unavailable
                 OverviewRouteHealth.REJECTED -> R.string.paired_route_rejected
             }), 13f, muted = health != OverviewRouteHealth.VERIFIED))
+            if (health == OverviewRouteHealth.UNAVAILABLE || health == OverviewRouteHealth.REJECTED) {
+                countdowns.add(label("", 13f, muted = true).also(routeEvidence::addView))
+            }
         }
+        countdownLabels = countdowns
+        updateRouteCountdown()
+    }
+
+    private fun updateRouteCountdown() {
+        removeCallbacks(countDown)
+        val remaining = (retryAt ?: 0L) - SystemClock.elapsedRealtime()
+        val seconds = ((remaining + 999) / 1000).toInt()
+        for (label in countdownLabels) {
+            label.visibility = if (remaining > 0) VISIBLE else GONE
+            if (remaining > 0) label.text = resources.getQuantityString(R.plurals.paired_route_retry_in, seconds, seconds)
+        }
+        if (remaining > 0 && countdownLabels.isNotEmpty()) {
+            postDelayed(countDown, (remaining - (seconds - 1) * 1000L).coerceAtLeast(16L))
+        }
+    }
+
+    fun stopRouteCountdown() {
+        retryAt = null
+        updateRouteCountdown()
+    }
+
+    override fun onDetachedFromWindow() {
+        stopRouteCountdown()
+        super.onDetachedFromWindow()
     }
 
     fun showPeer(status: Int, specs: DeviceHardware? = null, retry: (() -> Unit)? = null, used: SavedConnection? = null) {

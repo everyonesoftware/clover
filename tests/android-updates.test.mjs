@@ -93,10 +93,10 @@ test('The device inventory excludes retired apps and checks exact Service counts
  assert.deepEqual(counts, [
   ['updates-installer', 'UpdateInstallerTest', 4], ['updates-settings', 'UpdateSettingsTest', 1],
   ['updates-restart', 'UpdateRestartTest', 5],
-  ['service-pairing', 'PairingActivityTest', 40],
+  ['service-pairing', 'PairingActivityTest', 41],
   ['service-lan-mesh', 'LanMeshDeviceTest', 1],
   ['service-paired-lan', 'PairedLanDeviceTest', 2],
-  ['service-overview-routes', 'OverviewRouteTest', 8],
+  ['service-overview-routes', 'OverviewRouteTest', 10],
   ['service-scoped-mdns', 'ScopedLanMdnsDeviceTest', 1],
   ['service-background-availability', 'BackgroundAvailabilityTest', 1],
   ['service-background-introduced-pairing', 'BackgroundIntroducedPairingTest', 2],

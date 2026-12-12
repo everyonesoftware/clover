@@ -24,7 +24,8 @@ internal interface IPairingView
     Task<bool> ConfirmDeletionAsync(string peerName);
     Task<bool> ConfirmPeerAsync(PairingChallenge challenge, CancellationToken ct);
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
-    IPairingControl Button(string text, Action action, PairingArea area = PairingArea.Commands, bool primary = false);
+    IPairingControl Button(string text, Action action, PairingArea area, bool primary = false);
+    IPairingControl RouteRetry(Action action) => Button("Retry routes", action, PairingArea.Overview);
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
     IPairingInput Edit(string name, int limit, string placeholder = "", PairingArea area = PairingArea.Body);
     IPairingControl AddDeviceBack(Action action);
