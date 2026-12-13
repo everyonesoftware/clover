@@ -26,11 +26,54 @@ internal static class DeviceOverviewWindowTests
             "The foreground surface must start for all peers while This Device is selected.");
         view.Select(TestPairingView.PeersName, 1);
         Need(view.HasText("Reading hardware"), "Selecting a peer must immediately show hardware loading.");
+        Need(view.IsEnabled("Ping A"), "A directly paired peer needs a Ping action beside route retry.");
         Need(!view.HasText("Routes from ") && !view.HasText("Saved routes don’t indicate"),
             "The route card must not repeat obsolete directional or reachability disclaimers.");
         Need(NoSharingControls(), "The paired overview must not show a local hardware sharing control.");
         var first = surface.Take();
+        view.Click("Ping A");
+        Need(view.PingPanel is { Running: false, Samples.Count: 0, Route: null } && !surface.HasPing,
+            "Disclosure must not start network traffic or predict the route.");
+        view.ActivatePing!();
+        var ping = surface.TakePing();
+        Need(ping.Peer == a && view.PingPanel is { Running: true }, "Ping must start only for the selected peer.");
+        var pinned = new ConnectionRoute(PairingMode.Lan, "192.168.75.24", 48555);
+        ping.RouteSelected!(pinned);
+        Until(() => view.PingPanel is { RouteLabel: "LAN · 192.168.75.24:48556", Samples.Count: 0 });
+        ping.Sample(TimeSpan.FromMilliseconds(12));
+        ping.Sample(null);
+        Until(() => view.PingPanel is { Samples.Count: 2 });
+        Need(view.PingPanel!.Latest == "No reply" && view.PingPanel.Best == view.PingPanel.Average &&
+            view.PingPanel.Best.StartsWith("12") && view.PingPanel.Unanswered.Contains("50") &&
+            view.PingPanel.ChartSummary.EndsWith("No reply"), "Timeout must be a chart gap, not a latency value.");
+        view.ActivatePing!();
+        Need(ping.Token.IsCancellationRequested && view.PingPanel.Stopping, "Stop must cancel and wait for worker retirement.");
+        ping.Result.SetResult(PeerPingResult.Complete);
+        Until(() => view.PingPanel is { Status: "Stopped" });
+        view.ActivatePing!();
+        var dismissed = surface.TakePing();
+        Need(view.PingPanel is { Samples.Count: 0, Route: null }, "A new run must clear existing results and the old route.");
+        view.Click("Ping A");
+        Need(dismissed.Token.IsCancellationRequested && view.PingPanel is null, "Dismiss must cancel and collapse the panel.");
+        dismissed.Sample(TimeSpan.FromMilliseconds(99));
+        dismissed.RouteSelected!(pinned);
+        dismissed.Result.SetResult(PeerPingResult.Complete);
+        view.Click("Ping A");
+        Until(() => view.PingPanel is { Running: false, Stopping: false });
+        Need(view.PingPanel is { Samples.Count: 0, Route: null }, "Reopening must not render a late result or path from the closed panel.");
+        view.ActivatePing!();
+        var incomplete = surface.TakePing();
+        incomplete.RouteSelected!(pinned);
+        incomplete.Sample(TimeSpan.FromMilliseconds(12));
+        incomplete.Result.SetResult(PeerPingResult.CompletionTimedOut);
+        Until(() => view.PingPanel is { Status: "The peer replied, but the ping did not complete before the timeout." });
+        Need(view.PingPanel is { Samples.Count: 1, Latest: "12.0 ms", Unanswered: "0%", RouteLabel: "LAN · 192.168.75.24:48556" },
+            "An incomplete authenticated exchange must leave only the prior completed measurement and no loss.");
+        view.ActivatePing!();
+        var switched = surface.TakePing();
         view.Select(TestPairingView.PeersName, 2);
+        Need(switched.Token.IsCancellationRequested && view.PingPanel is null, "Changing selection must cancel and hide the previous ping.");
+        switched.Result.SetResult(PeerPingResult.Complete);
         var second = surface.Take();
         Need(first.Peer == a && first.Token.IsCancellationRequested && second.Peer == b, "Selection must retire the previous request.");
         first.Reply.SetResult(new(DeviceOverviewStatus.Snapshot, new("STALE A", null, null, null, 0, 0, 0, 0, null)));
@@ -66,9 +109,14 @@ internal static class DeviceOverviewWindowTests
         surface.ReportRecovery(b, tail);
         Until(() => surface.HasRequest);
         var minimized = surface.Take();
+        view.Click("Ping B");
+        view.ActivatePing!();
+        var minimizedPing = surface.TakePing();
         window.SetMinimized(true);
         Need(surface.Disposed && minimized.Token.IsCancellationRequested,
             "Minimizing must cancel the pending read and retire the foreground surface.");
+        Need(minimizedPing.Token.IsCancellationRequested && view.PingPanel is null, "Minimizing must retire the active ping.");
+        minimizedPing.Result.SetResult(PeerPingResult.Complete);
         Need(NoSharingControls() && !view.IsEnabled("Retry routes") && surfaces.Count == 2,
             "Minimizing must not create a replacement or allow a request.");
         Need(view.HasText("Retry routes"), "Minimize must preserve the selected peer and its route controls.");
@@ -228,10 +276,14 @@ internal static class DeviceOverviewWindowTests
 
     private static void Need(bool ok, string description) { if (!ok) throw new Exception(description); }
     private sealed record Request(PairedDevice Peer, CancellationToken Token, TaskCompletionSource<DeviceOverviewReply> Reply, ConnectionRoute? Preferred);
+    private sealed record PingRequest(PairedDevice Peer, CancellationToken Token, Action<TimeSpan?> Sample,
+        Action<ConnectionRoute>? RouteSelected, TaskCompletionSource<PeerPingResult> Result);
     private sealed class Surface : IDeviceOverviewSurface
     {
         private readonly BlockingCollection<Request> requests = new();
+        private readonly BlockingCollection<PingRequest> pings = new();
         internal bool HasRequest => requests.Count > 0;
+        internal bool HasPing => pings.Count > 0;
 
         internal bool Disposed { get; private set; }
         internal Action? RequireBackgroundHealth { get; init; }
@@ -265,6 +317,14 @@ internal static class DeviceOverviewWindowTests
             return request.Reply.Task;
         }
         internal Request Take() => requests.TryTake(out var request, TimeSpan.FromSeconds(5)) ? request : throw new Exception("Missing request.");
-        public void Dispose() { Disposed = true; requests.Dispose(); }
+        public Task<PeerPingResult> PingAsync(PairedDevice peer, Action<TimeSpan?> sample, CancellationToken ct,
+            Action<ConnectionRoute>? routeSelected = null)
+        {
+            var request = new PingRequest(peer, ct, sample, routeSelected, new(TaskCreationOptions.RunContinuationsAsynchronously));
+            pings.Add(request);
+            return request.Result.Task;
+        }
+        internal PingRequest TakePing() => pings.TryTake(out var request, TimeSpan.FromSeconds(5)) ? request : throw new Exception("Missing ping.");
+        public void Dispose() { Disposed = true; requests.Dispose(); pings.Dispose(); }
     }
 }

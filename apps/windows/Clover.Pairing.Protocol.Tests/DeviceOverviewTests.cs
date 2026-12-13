@@ -157,8 +157,9 @@ internal static class DeviceOverviewTests
 
     private static async Task RequireHealthCompletion(X509Certificate2 host, X509Certificate2 join)
     {
-        foreach (byte[] completion in new byte[][] { [], [5], [4, 0], [4] })
+        foreach (var (completion, revoke) in new (byte[], bool)[] { ([], false), ([5], false), ([4, 0], false), ([4], false), ([4], true) })
         {
+            var clock = new HealthClock();
             using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(8));
             using var listener = new TcpListener(IPAddress.Loopback, 0);
             listener.Start();
@@ -176,22 +177,44 @@ internal static class DeviceOverviewTests
                 var request = new byte[17];
                 await tls.ReadExactlyAsync(request, ct.Token);
                 Need(request.SequenceEqual((byte[])[2, ..new byte[16]]), "Expected a role-free health request.");
+                clock.Advance(TimeSpan.FromMilliseconds(17));
                 await tls.WriteAsync(new byte[] { 2 }, ct.Token);
                 await tls.ReadExactlyAsync(request.AsMemory(0, 1), ct.Token);
                 Need(request[0] == 3, "Expected a health receipt.");
+                clock.Advance(TimeSpan.FromSeconds(30));
                 if (completion.Length > 0) await tls.WriteAsync(completion, ct.Token);
                 await tls.ShutdownAsync().WaitAsync(ct.Token);
             });
             using var socket = new TcpClient();
             await socket.ConnectAsync((IPEndPoint)listener.LocalEndpoint, ct.Token);
             bool completed = true;
-            try { await DeviceOverviewTls.ProbeAsync(socket, join, Pin(host), Guid.Empty, () => { }, ct.Token); }
-            catch (Exception e) when (e is InvalidDataException or EndOfStreamException) { completed = false; }
+            TimeSpan? rtt = null;
+            int checks = 0;
+            try
+            {
+                rtt = await DeviceOverviewTls.ProbeAsync(socket, join, Pin(host), Guid.Empty, () =>
+                {
+                    // Delays in the initial check and receipt/final checks aren't part of RTT.
+                    clock.Advance(TimeSpan.FromSeconds(10));
+                    if (++checks == 4 && revoke) throw new AuthenticationException("Scope retired at EOF.");
+                }, ct.Token, clock);
+            }
+            catch (Exception e) when (e is InvalidDataException or EndOfStreamException || revoke && e is AuthenticationException) { completed = false; }
             await serving;
-            Need(completed == completion.SequenceEqual((byte[])[4]),
-                $"Health accepted incorrect completion bytes [{Convert.ToHexString(completion)}] or rejected 04 followed by EOF.");
+            Need(completed == (!revoke && completion.SequenceEqual((byte[])[4])),
+                $"Health accepted incorrect completion bytes [{Convert.ToHexString(completion)}] or retired scope, or rejected valid completion.");
+            Need(completed ? rtt == TimeSpan.FromMilliseconds(17) && checks == 4 : rtt is null,
+                "A ping must return only the measured request/reply interval after full health completion.");
         }
-        Console.WriteLine("PASS health requires 04 followed by EOF, rejecting bare EOF, wrong marker and trailing bytes");
+        Console.WriteLine("PASS authenticated ping timing excludes setup and completion; no RTT for bare EOF, wrong marker, trailing bytes or final scope rejection");
+    }
+
+    private sealed class HealthClock : TimeProvider
+    {
+        private long time;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+        public override long GetTimestamp() => Interlocked.Read(ref time);
+        internal void Advance(TimeSpan elapsed) => Interlocked.Add(ref time, elapsed.Ticks);
     }
 
     private static async Task AcceptHealth(X509Certificate2 host, X509Certificate2 join)

@@ -1,6 +1,7 @@
 package com.everyonesoftware.clover.service.pairing
 
 import android.os.SystemClock
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.ScheduledThreadPoolExecutor
 import java.util.concurrent.TimeUnit.MILLISECONDS
@@ -19,8 +20,14 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
 
     private val entries = mutableMapOf<String, Entry>()
     private val observers = mutableMapOf<String, (RouteHealthUpdate) -> Unit>()
+    private val diagnostics = mutableMapOf<String, PingLease>()
     private var closed = false
     private var initialized = false
+
+    internal class PingLease(val cancel: PairingCancellation, private val release: (PingLease) -> Unit) : AutoCloseable {
+        val ready = CompletableFuture<Unit>()
+        override fun close() = release(this)
+    }
 
     private class Entry(val pin: String, val eligible: (SavedConnection, RouteHealthPath) -> Boolean,
         val work: (RouteHealthAttempt, PairingCancellation, (RouteHealthResult) -> Unit) -> Unit) {
@@ -91,6 +98,27 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
         }
     }
 
+    /** Wait for the current peer job to drain; do not occupy a periodic worker during a manual run. */
+    @Synchronized fun holdForPing(pin: String, cancel: PairingCancellation): PingLease? {
+        if (!live() || pin in diagnostics) return null
+        val lease = PingLease(cancel) { releasePing(pin, it) }
+        diagnostics[pin] = lease
+        val entry = entries[pin]
+        entry?.wake?.cancel(false)
+        if (entry?.cancel == null) lease.ready.complete(Unit)
+        return lease
+    }
+
+    @Synchronized private fun releasePing(pin: String, lease: PingLease) {
+        if (diagnostics[pin] !== lease) return
+        diagnostics.remove(pin)
+        entries[pin]?.takeIf { it.cancel == null }?.let { entry ->
+            val visible = pin in observers
+            queue(entry, if (entry.force || (visible && entry.pendingOverview)) 0 else
+                (entry.nextAt?.minus(clock()) ?: 0L).coerceAtLeast(0))
+        }
+    }
+
     /** Not an outbound proof and never clears a local failure. The caller checked trust and exact ingress. */
     @Synchronized fun receipt(pin: String, path: RouteHealthPath) {
         if (!live()) return
@@ -107,6 +135,7 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
         entry.wake?.cancel(false)
         val epoch = ++entry.epoch
         entry.nextAt = clock() + delay
+        if (entry.pin in diagnostics) return
         entry.wake = workers.schedule({ run(entry, epoch) }, delay, MILLISECONDS)
     }
 
@@ -116,13 +145,13 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
         fun canDefer(now: Long) = !entry.force && RouteHealthSchedule.defer(now, entry.lastOutbound, entry.lastReceipt,
             entry.path, entry.returned, entry.pin in observers, entry.failures)
         val candidate = synchronized(this) {
-            if (!live() || entry.epoch != epoch || entry.cancel != null) return
+            if (!live() || entry.epoch != epoch || entry.cancel != null || entry.pin in diagnostics) return
             if (canDefer(clock())) checkNotNull(entry.route) to checkNotNull(entry.path) else null
         }
         // Trust/disk/scope reads must never run under the scheduler gate (inbound takes trust first).
         val stillSaved = candidate?.let { (route, path) -> runCatching { entry.eligible(route, path) }.getOrDefault(false) } == true
         val attempt = synchronized(this) {
-            if (!live() || entry.epoch != epoch || entry.cancel != null) return
+            if (!live() || entry.epoch != epoch || entry.cancel != null || entry.pin in diagnostics) return
             val visible = entry.pin in observers
             val now = clock()
             if (stillSaved && candidate == (entry.route to entry.path) && canDefer(now)) {
@@ -199,6 +228,7 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
         queue(entry, delay)
         emit(entry, checking = entry.failures == 1,
             reply = result?.reply.takeIf { !cancelled && selection == entry.selection }, used = result?.route)
+        diagnostics[entry.pin]?.ready?.complete(Unit)
     }
 
     private fun emit(entry: Entry, checking: Boolean = false, reply: OverviewReply? = null, used: SavedConnection? = null) {
@@ -220,6 +250,8 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
     @Synchronized override fun close() {
         closed = true
         entries.values.forEach { it.wake?.cancel(false); it.cancel?.cancel() }
+        diagnostics.values.forEach { it.cancel.cancel() }
+        diagnostics.clear()
         entries.clear()
         observers.clear()
     }

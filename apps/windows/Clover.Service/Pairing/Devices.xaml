@@ -149,12 +149,74 @@
                 <ColumnDefinition Width="*" />
                 <ColumnDefinition Width="Auto" />
               </Grid.ColumnDefinitions>
-              <TextBlock Text="Connection routes" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
-              <StackPanel x:Name="OverviewCommands" Grid.Column="1" Visibility="Collapsed" />
+              <TextBlock Text="Network" VerticalAlignment="Center" TextWrapping="Wrap" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level3" />
+              <StackPanel x:Name="OverviewCommands" Grid.Column="1" Orientation="Horizontal" Spacing="6" Visibility="Collapsed" />
             </Grid>
             <StackPanel x:Name="Details" Spacing="8" />
             <StackPanel x:Name="RouteEvidenceRows" Spacing="8" />
             <TextBlock x:Name="RouteEvidenceNotice" TextWrapping="Wrap" Style="{StaticResource AddDeviceStatus}" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
+            <Border x:Name="PeerPingPanel" Visibility="Collapsed" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource TrayDivider}" Padding="0,12,0,0">
+              <StackPanel Spacing="9">
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel Spacing="2">
+                    <TextBlock x:Name="PeerPingTitle" TextWrapping="Wrap" FontWeight="SemiBold" Style="{StaticResource ServiceLabel}" AutomationProperties.HeadingLevel="Level4" />
+                    <TextBlock x:Name="PeerPingRoute" TextWrapping="Wrap" Style="{StaticResource AddDeviceStatus}" />
+                  </StackPanel>
+                  <TextBlock x:Name="PeerPingLatest" Grid.Column="1" VerticalAlignment="Center" FontSize="20" FontWeight="SemiBold" Foreground="{ThemeResource AddDeviceAccent}" />
+                </Grid>
+                <Border BorderThickness="1" BorderBrush="{ThemeResource TrayDivider}" Background="{ThemeResource TrayBackground}" CornerRadius="6" Padding="8">
+                  <Grid ColumnSpacing="6" AutomationProperties.AccessibilityView="Raw">
+                    <Grid.ColumnDefinitions>
+                      <ColumnDefinition Width="Auto" />
+                      <ColumnDefinition Width="*" />
+                    </Grid.ColumnDefinitions>
+                    <TextBlock x:Name="PeerPingScale" VerticalAlignment="Top" Style="{StaticResource AddDeviceStatus}" />
+                    <TextBlock Text="0 ms" VerticalAlignment="Bottom" Style="{StaticResource AddDeviceStatus}" />
+                    <Canvas x:Name="PeerPingPlotArea" Grid.Column="1" Height="88" IsHitTestVisible="False">
+                      <Path x:Name="PeerPingGridLines" StrokeThickness="1" Stroke="{ThemeResource TrayDivider}" Opacity="0.65" />
+                      <Path x:Name="PeerPingPlot" StrokeThickness="2" Stroke="{ThemeResource AddDeviceAccent}" StrokeStartLineCap="Round" StrokeEndLineCap="Round" />
+                    </Canvas>
+                  </Grid>
+                </Border>
+                <TextBlock x:Name="PeerPingChartSummary" Style="{StaticResource AddDeviceStatus}" />
+                <Grid ColumnSpacing="6">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="*" />
+                  </Grid.ColumnDefinitions>
+                  <StackPanel>
+                    <TextBlock Text="Best" Style="{StaticResource AddDeviceStatus}" />
+                    <TextBlock x:Name="PeerPingBest" Style="{StaticResource ServiceLabel}" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="1">
+                    <TextBlock Text="Average" Style="{StaticResource AddDeviceStatus}" />
+                    <TextBlock x:Name="PeerPingAverage" Style="{StaticResource ServiceLabel}" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="2">
+                    <TextBlock Text="Unanswered" Style="{StaticResource AddDeviceStatus}" TextWrapping="Wrap" />
+                    <TextBlock x:Name="PeerPingUnanswered" Style="{StaticResource ServiceLabel}" />
+                  </StackPanel>
+                </Grid>
+                <Grid ColumnSpacing="8">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <TextBlock x:Name="PeerPingStatus" TextWrapping="Wrap" VerticalAlignment="Center" Style="{StaticResource AddDeviceStatus}" />
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6">
+                    <Button x:Name="PeerPingStart" Content="Start" Style="{StaticResource ServicePrimaryButton}" />
+                    <Button x:Name="PeerPingClose" Style="{StaticResource ServiceSecondaryButton}" Width="36" Height="36" MinWidth="36" MinHeight="36" Padding="0" AutomationProperties.Name="Close ping" ToolTipService.ToolTip="Close ping">
+                      <FontIcon Glyph="&#xE711;" FontSize="14" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+              </StackPanel>
+            </Border>
             <StackPanel x:Name="DetailCommands" Spacing="6" />
           </StackPanel>
         </Border>

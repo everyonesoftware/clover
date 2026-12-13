@@ -17,6 +17,7 @@ internal sealed partial class WindowsDeviceOverview
 {
     internal static IReadOnlyList<NearbyDevice>? TestDiscoveryHints { get; set; }
     internal static Action? TestAdmission { get; set; }
+    internal static Action? TestPingConnected { get; set; }
     internal static long? TestRecoveryClock { get; set; }
     internal Task TestBackgroundWork { get { lock (gate) return backgroundRound; } }
     internal Task RunTestHealthRound()
@@ -46,6 +47,7 @@ internal sealed partial class WindowsDeviceOverview
     }
 
     static partial void BeforeTestAdmission() => TestAdmission?.Invoke();
+    static partial void AfterTestPingConnect() => TestPingConnected?.Invoke();
 
     static partial void ReadTestDiscoveryHints(IReadOnlySet<string> known, ref IReadOnlyList<NearbyDevice>? hints) =>
         hints = TestDiscoveryHints?.Where(hint => hint.Fingerprint is { } pin && known.Contains(pin)).Take(32).ToArray();

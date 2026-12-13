@@ -33,6 +33,14 @@ internal sealed class TestPairingView : IPairingView
     internal IReadOnlyList<RouteRow> RouteRows { get; private set; } = [];
     internal string? RouteNotice { get; private set; }
     public void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice) => (RouteRows, RouteNotice) = (rows, notice);
+    internal PeerPingPresentation? PingPanel { get; private set; }
+    internal Action? ActivatePing { get; private set; }
+    public IPairingControl RoutePing(string name, Action toggle, Action startStop)
+    {
+        ActivatePing = startStop;
+        return Button($"Ping {name}", toggle, PairingArea.Overview);
+    }
+    public void SetPeerPing(PeerPingPresentation? presentation, bool restoreFocus) => PingPanel = presentation;
     internal IReadOnlyList<string> DeviceRows => ((TestList)Peers).Labels;
     private readonly List<TestControl> controls = [];
     private readonly Dictionary<string, TestInput> inputs = [];

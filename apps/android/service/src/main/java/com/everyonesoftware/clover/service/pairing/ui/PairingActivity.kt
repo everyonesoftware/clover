@@ -55,6 +55,8 @@ import com.everyonesoftware.clover.service.pairing.OverviewReply
 import com.everyonesoftware.clover.service.pairing.OverviewRecoveryReport
 import com.everyonesoftware.clover.service.pairing.OverviewRouteEvidence
 import com.everyonesoftware.clover.service.pairing.PairingCancellation
+import com.everyonesoftware.clover.service.pairing.PingProgress
+import com.everyonesoftware.clover.service.pairing.PingStatus
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
 import com.everyonesoftware.clover.service.pairing.PairingDevices
@@ -110,6 +112,7 @@ class PairingActivity : ComponentActivity() {
     private lateinit var devicesScroll: ScrollView
     private var overview: ThisDeviceView? = null
     private var closeOverview: (() -> Unit)? = null
+    private var pingSheet: PeerPingSheet? = null
     private var selectedPeer: PairingPeer? = null
     @Volatile private var foregroundOverview: ForegroundOverview? = null
     private var pairedLan: PairedLanSurface? = null
@@ -291,6 +294,7 @@ class PairingActivity : ComponentActivity() {
 
     override fun onPause() {
         resumed = false
+        dismissPing()
         stopPairedLan()
         stopServingOverview()
         cancelHardwareRequest()
@@ -471,7 +475,10 @@ class PairingActivity : ComponentActivity() {
             detail?.let { text(it, container = feedback).accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
             if (feedback.childCount != 0) view.addView(feedback)
         }
-        val network = view.pairedNetwork()
+        val ping: ((View) -> Unit)? = if (canReadRoutes && Build.VERSION.SDK_INT >= 29) {
+            { anchor -> showPing(peer, view, anchor) }
+        } else null
+        val network = view.pairedNetwork(ping)
         showPeerRoutes(network, peer, if (canReadRoutes) null else emptyList(), loading = canReadRoutes)
         if (!canReadRoutes) return
         io.execute {
@@ -484,6 +491,29 @@ class PairingActivity : ComponentActivity() {
                 } else showPeerRoutes(network, peer, saved)
             }
         }
+    }
+
+    private fun showPing(peer: PairingPeer, view: ThisDeviceView, anchor: View) {
+        if (!resumed || overview !== view || selectedPeer != peer || pingSheet != null) return
+        lateinit var sheet: PeerPingSheet
+        sheet = PeerPingSheet(this, peer.name, prepare = {
+            val session = foregroundOverview?.takeIf { it.isOpen }
+            if (!resumed || overview !== view || selectedPeer != peer || session == null) null
+            else ({ cancel, progress -> backend.ping(peer, session, cancel, progress) })
+        }, dismissed = {
+            if (pingSheet === sheet) {
+                pingSheet = null
+                if (resumed && overview === view && anchor.isAttachedToWindow && !anchor.isInTouchMode) anchor.requestFocus()
+            }
+        })
+        pingSheet = sheet
+        sheet.show()
+    }
+
+    private fun dismissPing() {
+        val sheet = pingSheet
+        pingSheet = null
+        sheet?.close()
     }
 
     private fun openOverview(row: LinearLayout, view: ThisDeviceView, notice: Int?, moveFocus: Boolean, back: () -> Unit) {
@@ -503,6 +533,7 @@ class PairingActivity : ComponentActivity() {
             devicesFrame.addView(pane, LinearLayout.LayoutParams(0, -1, 1f))
             row.isSelected = true
             closeOverview = {
+                dismissPing()
                 cancelHardwareRequest()
                 resumeHardware = null
                 closeOverview = null
@@ -1445,6 +1476,7 @@ class PairingActivity : ComponentActivity() {
     }
 
     private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
+        dismissPing()
         updateView = null
         addDeviceView?.close()
         addDeviceView = null
@@ -1730,7 +1762,7 @@ class PairingActivity : ComponentActivity() {
                 reopen = pairing::reopenTrusted, refresh = pairing::refreshRoutes, addPeers = pairing::addPeers,
                 listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
-                managedHealth = true,
+                managedHealth = true, ping = pairing::ping,
                 watchOverviewNetworks = pairing::watchOverviewNetworks,
                 startPairedLan = { overview, changed, approval ->
                     if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context.applicationContext, overview, changed, approval) else null
@@ -1765,6 +1797,8 @@ internal class PairingBackend(
     val serveOverview: (ForegroundOverview) -> Unit = {},
     val recoverOverview: ((PairingPeer, ForegroundOverview, PairingCancellation, (OverviewRecoveryReport) -> Unit) -> Unit)? = null,
     val managedHealth: Boolean = false,
+    val ping: (PairingPeer, ForegroundOverview, PairingCancellation, (PingProgress) -> Unit) -> Unit =
+        { _, _, _, progress -> progress(PingProgress(emptyList(), PingStatus.NO_ROUTE)) },
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
     val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit, IntroducedApproval) -> PairedLanSurface?)? = null,
     val startBackgroundAvailability: (() -> Unit)? = null,

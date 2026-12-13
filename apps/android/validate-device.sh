@@ -56,7 +56,7 @@ fi
 if [[ "$package_help" == *clear-permission-flags* ]]; then
  adb -s "$serial" shell pm clear-permission-flags com.everyonesoftware.clover.service android.permission.CAMERA user-set user-fixed
 fi
-run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 41
+run_test service-pairing com.everyonesoftware.clover.service com.everyonesoftware.clover.service.PairingActivityTest 42
 run_test service-lan-mesh "$package" "$package.pairing.LanMeshDeviceTest" 1
 run_test service-paired-lan "$package" "$package.pairing.PairedLanDeviceTest" 2
 run_test service-overview-routes com.everyonesoftware.clover.service com.everyonesoftware.clover.service.pairing.OverviewRouteTest 10

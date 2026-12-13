@@ -26,6 +26,8 @@ internal interface IPairingView
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
     IPairingControl Button(string text, Action action, PairingArea area, bool primary = false);
     IPairingControl RouteRetry(Action action) => Button("Retry routes", action, PairingArea.Overview);
+    IPairingControl RoutePing(string name, Action toggle, Action startStop) => Button($"Ping {name}", toggle, PairingArea.Overview);
+    void SetPeerPing(PeerPingPresentation? presentation, bool restoreFocus = false) { }
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
     IPairingInput Edit(string name, int limit, string placeholder = "", PairingArea area = PairingArea.Body);
     IPairingControl AddDeviceBack(Action action);

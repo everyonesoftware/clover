@@ -185,6 +185,101 @@ internal class AndroidPairing(context: Context) {
         (learnedOverviewRoutes(enrollment) + overviewRoutes(enrollment).map { it.copy(port = DeviceOverview.PORT) })
             .filter { it.mode == PairingMode.LAN }.distinct()
 
+    @TargetApi(29)
+    fun ping(peer: PairingPeer, session: ForegroundOverview, cancel: PairingCancellation, update: (PingProgress) -> Unit) {
+        var latest = PingProgress(emptyList(), PingStatus.RUNNING)
+        fun publish(result: PingProgress) {
+            cancel.check()
+            latest = result
+            update(result)
+        }
+        try {
+            cancel.withChild { work ->
+                val lease = session.routeHealth.holdForPing(peer.fingerprint, work)
+                if (lease == null) {
+                    publish(latest.copy(status = if (session.isOpen) PingStatus.BUSY else PingStatus.ROUTE_RETIRED))
+                } else lease.use {
+                    work.awaitUntil(lease.ready, 10_000)
+                    if (!lease.ready.isDone) publish(latest.copy(status = PingStatus.BUSY))
+                    else runPeerPing(work, prepare = { preparePing(peer, session, work) }, update = ::publish)
+                }
+            }
+            if (latest.status == PingStatus.RUNNING && !session.isOpen) publish(latest.copy(status = PingStatus.ROUTE_RETIRED))
+        } catch (_: java.util.concurrent.CancellationException) {
+            if (!session.isOpen && runCatching { cancel.check() }.isSuccess) {
+                publish(latest.copy(status = PingStatus.ROUTE_RETIRED))
+            }
+        }
+    }
+
+    @TargetApi(29)
+    private fun preparePing(peer: PairingPeer, session: ForegroundOverview, work: PairingCancellation): ((PairingCancellation) -> Long)? {
+        if (!session.isOpen) throw PingRouteRetired()
+        val identity = currentIdentity()
+        // Translate authorization failures only from local trust reads, never from the peer exchange.
+        fun <T> localEnrollment(read: () -> T): T = try { read() } catch (_: ConnectionRejected) { throw PingRouteRetired() }
+        val enrollment = localEnrollment {
+            if (peer.isRoleFree) peerTrust.enrollment(peer) { identity.fingerprint }.takeIf { it.generation != null }
+            else overviewEnrollment(peer, identity)
+        } ?: return null
+        // Read the original saved records, not just their normalized health endpoint. Any route
+        // removal or replacement retires this run, even if the replacement has the same host.
+        fun saved() = localEnrollment {
+            withOverviewEnrollment(enrollment, identity) {
+                (learnedOverviewRoutes(enrollment) + overviewRoutes(enrollment)).filter { it.mode == PairingMode.LAN }.distinct()
+            }
+        }
+        val candidates = saved()
+        val path = try {
+            work.withChild { choice ->
+                Socket(Proxy.NO_PROXY).use { unused ->
+                    choice.run(unused, DeviceOverview.DEADLINE_MS, ::ConnectionUnavailable) {
+                        candidates.firstNotNullOfOrNull { route ->
+                            choice.check()
+                            val target = overviewTarget(route) ?: return@firstNotNullOfOrNull null
+                            val resolved = if (target.address != null) {
+                                automaticLan.select(target.address)?.let { target.address to it }
+                            } else try { resolveOverviewLan(target, choice) } catch (_: ConnectionUnavailable) { null }
+                            resolved?.takeUnless { (_, scope) -> scope.network in overviewBlocked }
+                                ?.let { (remote, scope) -> route to RouteHealthPath(remote, scope) }
+                        }
+                    }
+                }
+            }
+        } catch (_: ConnectionUnavailable) { null } ?: return null
+        val (route, scoped) = path
+        val target = PairingTarget.saved(checkNotNull(scoped.remote.hostAddress), DeviceOverview.PORT, PairingMode.LAN)
+        val key = identity.keyManager()
+        return { sample ->
+            fun recheck() {
+                if (!session.isOpen || scoped.scope.network in overviewBlocked ||
+                    automaticLan.select(scoped.remote) != scoped.scope || route !in saved()) throw PingRouteRetired()
+            }
+            recheck()
+            val verification = ConnectionVerification(diagnostic = true)
+            try {
+                connectTrusted(target, sample, DeviceOverview.DEADLINE_MS, exactLan = scoped.scope,
+                    beforeDial = ::recheck, verification = verification) { socket, _, current, verify ->
+                    TrustedConnection.health(socket, key, identity.certificate, enrollment.peer, sample, verify) {
+                        recheck()
+                        current()
+                    }
+                }.also {
+                    recheck()
+                    sample.check()
+                }
+            } catch (failure: IOException) {
+                // A monitor retirement or a revoked enrollment is not a timeout gap, even if
+                // it races the socket deadline or the previous path returns before revalidation.
+                try { sample.checkNetwork() } catch (_: IOException) { throw PingRouteRetired() }
+                recheck()
+                // The deadline can fire concurrently with reading a valid 02. Settle its classification
+                // after the read has returned so an observed reply cannot become a loss gap.
+                throw if (failure is PingNoReply) verification.timedOut() else failure
+            }
+        }
+    }
+
     internal fun overviewTarget(route: SavedConnection): PairingTarget? = route.copy(port = DeviceOverview.PORT)
         .target().takeIf { it.mode == PairingMode.LAN || it.address?.hostAddress == route.host }
 
@@ -773,20 +868,21 @@ internal class AndroidPairing(context: Context) {
     private fun <T> connectTrusted(target: PairingTarget, cancellation: PairingCancellation, timeout: Long,
         exactLan: AutomaticLanPath.Scope? = null,
         beforeDial: () -> Unit = {},
+        verification: ConnectionVerification = ConnectionVerification(),
         operation: (Socket, InetAddress, () -> Unit, ConnectionVerification) -> T): T {
-        val verification = ConnectionVerification()
         return Socket(Proxy.NO_PROXY).use { socket ->
-            cancellation.run(socket, timeout, verification::interrupted) {
+            cancellation.run(socket, timeout, verification::timedOut) {
                 fun exchange(remote: InetAddress, local: InetAddress, checkPath: () -> Unit): T {
                     try {
                         socket.bind(InetSocketAddress(local, 0))
                         beforeDial()
                         checkPath()
+                        verification.dialing()
                         socket.connect(InetSocketAddress(remote, target.port), timeout.toInt())
                     } catch (_: SocketException) {
                         throw ConnectionUnavailable()
                     } catch (_: SocketTimeoutException) {
-                        throw ConnectionUnavailable()
+                        throw verification.timedOut()
                     }
                     checkPath()
                     socket.soTimeout = timeout.toInt()

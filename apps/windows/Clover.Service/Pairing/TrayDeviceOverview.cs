@@ -95,6 +95,8 @@ internal sealed class TrayDeviceOverview : IDisposable
             WithLifetime(ct, token => owner.surface.RequestAsync(peer, token));
         public Task<DeviceOverviewReply> RecheckAsync(PairedDevice peer, ConnectionRoute? preferred, CancellationToken ct) =>
             WithLifetime(ct, token => owner.surface.RecheckAsync(peer, preferred, token));
+        public Task<PeerPingResult> PingAsync(PairedDevice peer, Action<TimeSpan?> sample, CancellationToken ct,
+            Action<ConnectionRoute>? routeSelected = null) => WithLifetime(ct, token => owner.surface.PingAsync(peer, sample, token, routeSelected));
         public void SetVisiblePeer(PairedDevice? peer)
         {
             lock (gate)

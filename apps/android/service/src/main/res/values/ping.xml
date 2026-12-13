@@ -1,0 +1,28 @@
+<resources>
+    <string name="ping_title">Ping %1$s</string>
+    <string name="ping_direct_lan">Direct LAN</string>
+    <string name="ping_latest">Latest round trip</string>
+    <string name="ping_start">Start</string>
+    <string name="ping_stop">Stop</string>
+    <string name="ping_close">Close ping</string>
+    <string name="ping_best">Best</string>
+    <string name="ping_average">Average</string>
+    <string name="ping_unanswered">Unanswered</string>
+    <string name="ping_ms">%1$s ms</string>
+    <string name="ping_empty">—</string>
+    <string name="ping_no_reply">No reply</string>
+    <string name="ping_chart_empty">Round-trip chart: no samples yet</string>
+    <string name="ping_chart_summary">Round-trip chart, first to latest: %1$s</string>
+    <string name="ping_axis_label">Ping %1$d</string>
+    <string name="ping_ready">Measure up to %1$d Clover round trips.</string>
+    <string name="ping_running">Pinging · %1$d of %2$d</string>
+    <string name="ping_complete">Complete · %1$d pings</string>
+    <string name="ping_stopped">Stopped</string>
+    <string name="ping_no_route">No verified saved LAN route is available for this device.</string>
+    <string name="ping_retired">The saved LAN path changed or is no longer available.</string>
+    <string name="ping_unavailable">Couldn’t connect on the saved LAN path.</string>
+    <string name="ping_rejected">Couldn’t verify the paired device or its reply.</string>
+    <string name="ping_incomplete">The paired device replied, but the exchange didn’t complete.</string>
+    <string name="ping_busy">A connection check is still finishing. Try again.</string>
+    <color name="ping_no_reply_color">#F2C787</color>
+</resources>

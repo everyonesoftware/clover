@@ -13,6 +13,7 @@ import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLException
 import javax.net.ssl.SSLSocket
@@ -27,10 +28,23 @@ internal class ConnectionUnavailable : IOException("The saved connection is unre
 internal class ConnectionRejected : IOException("The connection did not authenticate the paired Windows PC and Clover network.")
 
 /** After TLS presents a certificate, an unfinished check is no longer safe to retry elsewhere. */
-internal class ConnectionVerification {
+internal class ConnectionVerification(private val diagnostic: Boolean = false) {
+    private enum class Phase { SCOPING, DIALING, REQUESTED, REPLIED }
     private val certificateSeen = AtomicBoolean()
+    private val phase = AtomicReference(Phase.SCOPING)
     fun sawCertificate() { certificateSeen.set(true) }
     fun interrupted(): IOException = if (certificateSeen.get()) ConnectionRejected() else ConnectionUnavailable()
+    fun dialing() { phase.set(Phase.DIALING) }
+    fun requestingHealth() { phase.set(Phase.REQUESTED) }
+    fun receivedHealth() { phase.set(Phase.REPLIED) }
+    fun checkDiagnosticStop(cancellation: PairingCancellation) { if (diagnostic) cancellation.check() }
+    fun incompleteHealth(): IOException = if (diagnostic) PingIncomplete() else ConnectionRejected()
+    fun timedOut(): IOException = if (!diagnostic) interrupted() else when (phase.get()) {
+        Phase.SCOPING -> interrupted()
+        Phase.DIALING -> if (certificateSeen.get()) interrupted() else PingNoReply()
+        Phase.REQUESTED -> PingNoReply()
+        Phase.REPLIED -> PingIncomplete()
+    }
 }
 
 internal object TrustedConnection {
@@ -83,17 +97,29 @@ internal object TrustedConnection {
 
     @TargetApi(29)
     fun health(socket: Socket, key: X509KeyManager, certificate: X509Certificate, peer: PairingPeer,
-        cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit) =
+        cancellation: PairingCancellation, verification: ConnectionVerification, recheck: () -> Unit): Long =
         authenticated(socket, key, certificate, peer, cancellation, verification, arrayOf(DeviceOverview.RECOVERY_ALPN)) { input, output, _ ->
             recheck()
-            output.write(DeviceOverview.request(peer.networkId, DeviceOverview.HEALTH))
+            val request = DeviceOverview.request(peer.networkId, DeviceOverview.HEALTH)
+            verification.requestingHealth()
+            val started = System.nanoTime()
+            output.write(request)
             output.flush()
-            if (input.read() != DeviceOverview.HEALTH) throw ConnectionRejected()
+            val response = input.read()
+            val elapsed = System.nanoTime() - started
+            if (response != DeviceOverview.HEALTH) {
+                if (response == -1 && socket.isClosed) verification.checkDiagnosticStop(cancellation)
+                throw ConnectionRejected()
+            }
+            verification.receivedHealth()
             recheck()
             output.write(DeviceOverview.RECEIPT)
             output.flush()
-            if (input.read() != DeviceOverview.HEALTH_COMPLETE || input.read() != -1) throw ConnectionRejected()
+            val completion = input.read()
+            if (completion == -1) throw verification.incompleteHealth()
+            if (completion != DeviceOverview.HEALTH_COMPLETE || input.read() != -1) throw ConnectionRejected()
             recheck()
+            elapsed
         }
 
     @TargetApi(29)
@@ -119,11 +145,15 @@ internal object TrustedConnection {
             cancellation.check()
             return operation(tls.inputStream, tls.outputStream, protocol).also { cancellation.check() }
         } catch (_: SocketTimeoutException) {
-            throw verification.interrupted()
+            verification.checkDiagnosticStop(cancellation)
+            throw verification.timedOut()
         } catch (_: SocketException) {
+            verification.checkDiagnosticStop(cancellation)
             throw verification.interrupted()
         } catch (_: SSLException) {
             // A TLS alert, certificate rejection or invalid TLS is not route unreachability.
+            // Conscrypt can report an SSL error when our deadline closes its underlying socket.
+            if (socket.isClosed) verification.checkDiagnosticStop(cancellation)
             throw ConnectionRejected()
         } finally {
             runCatching { socket.close() }

@@ -19,7 +19,7 @@ If a LAN device reports that it cannot receive pairing requests, its row says **
 Select a paired device in **Devices** to request a fresh hardware snapshot. The
 same cards as **This Device** show the model, system storage, CPU, RAM, sensors
 and system specs reported by the peer. The snapshot names the route it used;
-**Connection routes** shows the latest directional checks from this PC, not a
+**Network** shows the latest directional checks from this PC, not a
 continuous connection. The tray checks saved LAN paths to directly paired peers
 while it is running, even when Devices is closed. It checks a visible peer more
 often, confirms transport loss before showing it, and backs off while a peer
@@ -27,6 +27,15 @@ is unavailable. The route row shows when the next retry is due. A verified
 recovery refreshes the visible hardware details; routine health checks do not
 read hardware. The square **Retry routes** button also works without a saved
 route. Clover does not keep remote snapshots on disk.
+
+The pulse button beside **Retry routes** opens **Ping** underneath the LAN routes.
+Choose **Start** for up to ten sequential round trips on one saved, verified LAN
+path. Ping displays the exact LAN address and TCP port it uses. It measures the
+authenticated Clover request/reply, not ICMP, TLS setup, or VPN latency. Unanswered
+requests appear as gaps and do not affect best or average. If a peer replies but
+the exchange times out before completion, the run stops without recording delay
+or counting the reply as unanswered. Closing the panel, selecting another device
+or hiding Devices stops the run.
 
 Directly paired devices can request this PC’s read-only hardware overview as long
 as Clover is running in the tray, including while Devices is closed, minimized, or

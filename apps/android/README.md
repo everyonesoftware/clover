@@ -39,10 +39,17 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater Settings **1**, updater restart **5**, pairing UI and socket
-fixtures **41**, empty mesh join UI **1**, paired LAN **2**, overview routes and health **10**,
+fixtures **42**, empty mesh join UI **1**, paired LAN **2**, overview routes and health **10**,
 background availability **1**, and background introduced pairing **2**, plus scoped
 mDNS **1** on API 34 and later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
+
+After installing those APKs on an explicitly owned, Wi-Fi-associated AVD, run
+`node apps/android/validate-saved-ping.mjs <serial> <avd-name>` against the synthetic
+host-loopback peer. It verifies the production scoped client, authenticated replies,
+an unanswered timeout gap, and retirement on route or enrollment replacement.
+An authenticated reply without completion stops the run without adding RTT or loss. This
+does not establish physical LAN connectivity or cross-platform interoperability.
 
 ## Release build
 
@@ -79,7 +86,11 @@ Select a paired device to request its current hardware details. On a phone its
 overview opens as a separate page; on a wide screen it opens beside the list.
 The **Routes to this device** card shows authenticated connection status and has a
 refresh icon labeled **Retry routes**. The **Network** card keeps saved routes and
-connection actions visible even if the request fails. A hardware snapshot is not
+connection actions visible even if the request fails. From **Network**, open **Ping**
+and select **Start** to measure up to ten authenticated Clover round trips over one
+verified saved LAN path. Ping is not ICMP or a VPN check; it excludes connection and
+TLS setup, and unanswered samples appear as gaps. **Stop**, closing the sheet,
+switching devices, or hiding Clover ends the run. A hardware snapshot is not
 live reachability; Clover fetches fresh details when a visible route recovers.
 
 While Clover is running, any directly paired device can read

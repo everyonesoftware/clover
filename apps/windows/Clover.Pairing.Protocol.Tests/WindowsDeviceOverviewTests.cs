@@ -23,7 +23,7 @@ internal static class WindowsDeviceOverviewTests
 
         async Task Exercise(string behavior)
         {
-            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            using var ct = new CancellationTokenSource(TimeSpan.FromSeconds(30));
             var legacy = behavior == "legacy coordinator";
             var mode = PairingMode.Lan;
             var serverAddress = IPAddress.Parse("127.0.77.1");
@@ -73,6 +73,32 @@ internal static class WindowsDeviceOverviewTests
                 await Reject(() => Fetch(client, legacy ? Guid.Empty : Guid.NewGuid(), clientAddress), "wrong network scope");
                 await Reject(() => Fetch(client, scope, IPAddress.Parse("127.0.1.2")), "off-link source");
                 Need(collections == 0, "Rejected request collected hardware.");
+                if (behavior == "role-free with routes")
+                {
+                    var samples = new List<TimeSpan?>();
+                    var selectedRoutes = new List<ConnectionRoute>();
+                    var observedFirst = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var run = sender.PingAsync(server, sample => { samples.Add(sample); observedFirst.TrySetResult(); }, ct.Token,
+                        selectedRoutes.Add);
+                    await observedFirst.Task.WaitAsync(ct.Token);
+                    Need(await sender.PingAsync(server, _ => throw new Exception("A run is already active."), ct.Token) == PeerPingResult.Busy,
+                        "The owner must not start a second manual run while the first is waiting for its next sample.");
+                    Need(await run == PeerPingResult.Complete &&
+                        samples.Count == 10 && samples.All(sample => sample.HasValue), "Expected ten authenticated saved-LAN ping samples.");
+                    Need(selectedRoutes.SequenceEqual([forward]), "The run must announce the one pinned saved path, not the loopback fixture endpoint.");
+                    samples.Clear();
+                    Need(await sender.PingAsync(server, sample =>
+                    {
+                        samples.Add(sample);
+                        reachable = false;
+                    }, ct.Token) == PeerPingResult.ScopeChanged && samples.Count == 1 && samples[0].HasValue,
+                        "A retired path must end the ping run without a fallback or a fabricated lost sample.");
+                    Need(await sender.PingAsync(server, _ => throw new Exception("No scoped path."), ct.Token) ==
+                        PeerPingResult.NoRoute, "Ping must explain that no saved LAN path is eligible.");
+                    reachable = true;
+                    Need(collections == 0, "Ping collected hardware.");
+                    Console.WriteLine("PASS saved-LAN ping: ten samples, single owner run, exact path retirement, no unscoped route or inventory");
+                }
                 var reply = await sender.RequestAsync(server, ct.Token);
                 Need(reply.Hardware == hardware && collections == 1, $"{behavior}: paired peer did not receive a snapshot by default.");
                 Need((await Fetch(another, scope, clientAddress)).Hardware == hardware && collections == 2,
@@ -152,6 +178,75 @@ internal static class WindowsDeviceOverviewTests
                 }
                 catch (SocketException error) when (error.SocketErrorCode == SocketError.ConnectionRefused) { }
                 Console.WriteLine($"PASS production overview listener and requester: {behavior}");
+                if (behavior == "role-free with routes")
+                {
+                    using var stalled = new TcpListener(serverAddress, DeviceOverviewWire.Port);
+                    stalled.Start();
+                    using var stopOnGap = CancellationTokenSource.CreateLinkedTokenSource(ct.Token);
+                    var gap = new TaskCompletionSource<TimeSpan?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                    var unanswered = sender.PingAsync(server, sample => { gap.TrySetResult(sample); stopOnGap.Cancel(); }, stopOnGap.Token);
+                    using var held = await stalled.AcceptTcpClientAsync(ct.Token); // Never answer TLS.
+                    Need(await gap.Task.WaitAsync(ct.Token) is null, "A bounded transport timeout must publish a gap, not milliseconds.");
+                    try { await unanswered; throw new Exception("Cancellation after the gap must retire the run."); }
+                    catch (OperationCanceledException) when (stopOnGap.IsCancellationRequested) { }
+                    Console.WriteLine("PASS stalled scoped TCP/TLS produces one unanswered sample and cancellation stops the run");
+
+                    foreach (bool sendCompletion in new[] { false, true })
+                    {
+                        var unexpectedSample = new TaskCompletionSource<TimeSpan?>(TaskCreationOptions.RunContinuationsAsynchronously);
+                        using var stopAfterSample = CancellationTokenSource.CreateLinkedTokenSource(ct.Token);
+                        var unfinished = sender.PingAsync(server, value =>
+                        {
+                            unexpectedSample.TrySetResult(value);
+                            stopAfterSample.Cancel();
+                        }, stopAfterSample.Token);
+                        using var accepted = await stalled.AcceptTcpClientAsync(ct.Token);
+                        using var tls = new SslStream(accepted.GetStream());
+                        await tls.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
+                        {
+                            ServerCertificateContext = SslStreamCertificateContext.Create(host, null, offline: true),
+                            ClientCertificateRequired = true,
+                            RemoteCertificateValidationCallback = (_, cert, _, _) => cert is not null && DeviceOverviewTls.Pin(cert) == peer.Fingerprint,
+                            ApplicationProtocols = [new("clover-device-overview/2")],
+                        }, ct.Token);
+                        var request = new byte[17];
+                        await tls.ReadExactlyAsync(request, ct.Token);
+                        Need(request.SequenceEqual(DeviceOverviewWire.Request(scope, health: true)), "Expected only the scoped health request.");
+                        await tls.WriteAsync(new byte[] { 2 }, ct.Token);
+                        await tls.ReadExactlyAsync(request.AsMemory(0, 1), ct.Token);
+                        Need(request[0] == 3, "Expected the client to acknowledge the authenticated 02.");
+                        if (sendCompletion) await tls.WriteAsync(new byte[] { 4 }, ct.Token);
+                        // Hold the TLS stream open past the deadline: no 04 in one case, and no EOF in either.
+                        Need(await Task.WhenAny(unfinished, unexpectedSample.Task).WaitAsync(ct.Token) == unfinished &&
+                            !unexpectedSample.Task.IsCompleted && await unfinished == PeerPingResult.CompletionTimedOut,
+                            "An authenticated reply with a stalled completion must not count as an unanswered sample or publish RTT.");
+                    }
+                    Console.WriteLine("PASS authenticated Ping completion/EOF deadlines publish neither loss nor RTT");
+
+                    foreach (bool reEnroll in new[] { false, true })
+                    {
+                        WindowsDeviceOverview.TestPingConnected = () =>
+                        {
+                            if (!reEnroll) { reachable = false; return; }
+                            clientState.RemovePeerEnrollment(server.Fingerprint, ct.Token);
+                            var replacement = new PairingPeer(server.Name, server.Fingerprint);
+                            var generation = clientState.SavePeerEnrollment(replacement, client, ct.Token);
+                            clientState.PublishPeerRoutes(replacement, client, generation, [forward], ct.Token, () => { });
+                        };
+                        try
+                        {
+                            var retiredPing = sender.PingAsync(server, _ => throw new Exception("A retired run published a sample."), ct.Token);
+                            using var accepted = await stalled.AcceptTcpClientAsync(ct.Token);
+                            var onWire = new byte[1];
+                            Need(await accepted.GetStream().ReadAsync(onWire, ct.Token) == 0,
+                                "After TCP connect, a retired binding or enrollment must close before sending even a TLS ClientHello.");
+                            Need(await retiredPing == (reEnroll ? PeerPingResult.Rejected : PeerPingResult.ScopeChanged),
+                                "Retirement must be reported, not counted as unanswered or retried.");
+                        }
+                        finally { WindowsDeviceOverview.TestPingConnected = null; reachable = true; }
+                    }
+                    Console.WriteLine("PASS Ping rechecks the exact route and original enrollment after TCP, before TLS bytes");
+                }
 
                 async Task RejectDuringRead(Action retire, string description)
                 {

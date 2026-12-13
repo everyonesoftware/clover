@@ -24,7 +24,8 @@ internal static class DevicesXamlContract
             !view.Contains("title.ResetToDefault();", StringComparison.Ordinal))
             throw new Exception("Devices captions must distinguish inactive windows and defer to Windows in high contrast.");
         var local = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "PairingWindow.LocalDevice.cs"));
-        foreach (var source in new[] { view, local })
+        var ping = File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "PairingWindow.Ping.cs"));
+        foreach (var source in new[] { view, local, ping.Replace("C<ShapePath>", "C<Path>", StringComparison.Ordinal) })
             foreach (Match binding in Regex.Matches(source, "C<([A-Za-z]+)>\\(\"([A-Za-z]+)\"\\)"))
                 RequireType(binding.Groups[2].Value, binding.Groups[1].Value);
         var heading = root.Descendants().Single(e => (string?)e.Attribute(x + "Name") == "DevicesHeading");
@@ -50,6 +51,19 @@ internal static class DevicesXamlContract
         RequireType("SettingsButton", "Button");
         var overview = Named("DeviceSummary");
         var network = Named("PeerNetworkCard");
+        RequireType("PeerPingPanel", "Border");
+        RequireType("PeerPingRoute", "TextBlock");
+        if (!Named("PeerPingRoute").Ancestors().Contains(Named("PeerPingPanel")) ||
+            !ping.Contains("C<TextBlock>(\"PeerPingRoute\").Text = presentation.RouteLabel;", StringComparison.Ordinal))
+            throw new Exception("The exact pinned LAN address belongs inside the Ping panel.");
+        if (Named("PeerPingPanel").Parent != Named("RouteEvidenceRows").Parent ||
+            !Named("PeerPingPanel").ElementsBeforeSelf().Contains(Named("RouteEvidenceRows")) ||
+            (string?)Named("PeerPingPanel").Attribute("Visibility") != "Collapsed" ||
+            Named("PeerPingPanel").Descendants(ui + "ComboBox").Any())
+            throw new Exception("Ping belongs under the saved route rows, collapsed by default, with no VPN selector.");
+        if ((string?)Named("OverviewCommands").Attribute("Orientation") != "Horizontal" ||
+            Named("PeerPingPanel").Descendants().Any(element => element.Attribute("AutomationProperties.LiveSetting") is not null))
+            throw new Exception("Ping and Retry need one action row, and samples must not use a live announcement region.");
         RequireType("DeviceSnapshotStatus", "TextBlock");
         RequireType("OverviewCommands", "StackPanel");
         var hardware = Named("LocalDeviceDetails");

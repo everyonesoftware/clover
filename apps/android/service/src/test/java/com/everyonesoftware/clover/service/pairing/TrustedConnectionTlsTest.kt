@@ -221,10 +221,16 @@ class TrustedConnectionTlsTest {
                 PairingCancellation(), ConnectionVerification(), recheck)
         }
         val checks = java.util.concurrent.atomic.AtomicInteger()
+        var elapsed: Any? = null
         withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
             completion = byteArrayOf(4)) { port ->
-            health(port) { checks.incrementAndGet() }
+            elapsed = health(port) {
+                // Neither the initial authorization nor the post-response authorization is RTT.
+                Thread.sleep(if (checks.incrementAndGet() == 1) 700 else 350)
+            }
         }
+        org.junit.Assert.assertTrue("Successful health must return a measured RTT below the post-reply delay: $elapsed",
+            (elapsed as? Long)?.let { it in 0 until 700_000_000L } == true)
         assertEquals(3, checks.get())
         for (completion in listOf(byteArrayOf(), byteArrayOf(5), byteArrayOf(4, 0))) {
             withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
@@ -234,6 +240,36 @@ class TrustedConnectionTlsTest {
         }
         withCoordinator(true, byteArrayOf(), protocol = DeviceOverview.ALPN, expectRequest = false) { port ->
             assertThrows(ConnectionRejected::class.java) { health(port) }
+        }
+        withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
+            completion = byteArrayOf(4)) { port ->
+            var authorization = 0
+            assertThrows(ConnectionRejected::class.java) {
+                health(port) { if (++authorization == 3) throw ConnectionRejected() }
+            }
+            assertEquals(3, authorization)
+        }
+    }
+
+    @Test fun pingStopsWithoutRttOrLossWhenTheAuthenticatedReplyNeverCompletes() {
+        for ((completion, holdOpen) in listOf(byteArrayOf() to false, byteArrayOf() to true, byteArrayOf(4) to true)) {
+            withCoordinator(true, byteArrayOf(2), protocol = DeviceOverview.RECOVERY_ALPN, health = true,
+                completion = completion, holdCompletionOpen = holdOpen) { port ->
+                val updates = mutableListOf<PingProgress>()
+                runPeerPing(PairingCancellation(), prepare = { { sample ->
+                    val verification = ConnectionVerification(diagnostic = true)
+                    Socket(loopback, port).use { raw ->
+                        sample.run(raw, 2_000, verification::timedOut) {
+                            TrustedConnection.health(raw, client.manager, client.certificate,
+                                PairingPeer("Peer", host.pin, network), sample, verification) {}
+                        }
+                    }
+                } }, update = updates::add)
+                val end = updates.single()
+                assertEquals(PingStatus.INCOMPLETE, end.status)
+                assertEquals(emptyList<Long?>(), end.samples)
+                assertEquals(null, end.unansweredPercent)
+            }
         }
     }
 
@@ -472,7 +508,7 @@ class TrustedConnectionTlsTest {
 
     private fun withCoordinator(enrolled: Boolean, response: ByteArray, expectRequest: Boolean = true,
         protocol: String = "storage-connection/1", health: Boolean = false, completion: ByteArray = byteArrayOf(),
-        action: (Int) -> Unit) {
+        holdCompletionOpen: Boolean = false, action: (Int) -> Unit) {
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
             override fun checkClientTrusted(chain: Array<out X509Certificate>?, type: String?) {
@@ -500,6 +536,7 @@ class TrustedConnectionTlsTest {
                             assertEquals(3, tls.inputStream.read())
                             tls.outputStream.write(completion)
                             tls.outputStream.flush()
+                            if (holdCompletionOpen) assertEquals(-1, tls.inputStream.read())
                         }
                     } else {
                         assertThrows(java.io.IOException::class.java) { tls.startHandshake() }

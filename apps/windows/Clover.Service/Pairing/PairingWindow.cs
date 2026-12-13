@@ -66,6 +66,7 @@ internal sealed partial class PairingWindow : IDisposable
                 // Native flyout/dialog own Escape while open. Never route it to the underlying window.
                 if (key.Key != VirtualKey.Escape || view.HasOpenPopup) return;
                 key.Handled = true;
+                if (view.DismissPeerPing()) return;
                 if (backFromSettings?.Invoke() != true) Close();
             };
             var handle = WindowNative.GetWindowHandle(next);

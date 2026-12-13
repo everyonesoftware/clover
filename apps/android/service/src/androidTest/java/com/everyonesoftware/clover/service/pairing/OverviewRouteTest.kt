@@ -91,13 +91,81 @@ class OverviewRouteTest {
                 try {
                     Socket(loopback, server.localPort).use { raw ->
                         raw.soTimeout = 4_000
-                        TrustedConnection.health(raw, clientKey, clientCert, respondent, PairingCancellation(), ConnectionVerification()) {}
+                        val elapsed = TrustedConnection.health(raw, clientKey, clientCert, respondent,
+                            PairingCancellation(), ConnectionVerification()) {}
+                        assertTrue("Authenticated health returned a monotonic round trip: $elapsed", elapsed in 0..3_000_000_000L)
                     }
                     assertEquals(caller, receipt.get(4, TimeUnit.SECONDS))
                 } finally {
                     serving.get(6, TimeUnit.SECONDS)
                 }
             }
+        }
+        if (InstrumentationRegistry.getArguments().getString("exerciseScopedSavedPing") == "true") {
+            scopedSavedPing(identity, fixture)
+        }
+    }
+
+    private fun scopedSavedPing(identity: DeviceIdentity, fixture: X509Certificate) = withFixture { context ->
+        val peer = PairingPeer("Saved LAN fixture", sha256(fixture.encoded).hex(), emptyNetwork)
+        val trust = PeerTrust(context)
+        val enrollment = trust.save(identity.fingerprint, peer, null)
+        val store = ConnectionStore(context)
+        val route = SavedConnection(PairingMode.LAN, "10.0.2.2", AutomaticRouteSetup.PORT)
+        val alternate = route.copy(host = "10.0.2.3")
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        val lan = AutomaticLanPath(connectivity, LanRouteExclusions(connectivity))
+        assertNotNull("The emulator needs an exact on-link path to its host fixture", lan.select(checkNotNull(route.target().address)))
+        store.savePeer(enrollment, PairingCancellation(), listOf(route)) {}
+        val pin = File(context.cacheDir, "ping-fixture-client-pin")
+        val ready = File(context.cacheDir, "ping-fixture-ready")
+        val scope = ForegroundOverview()
+        try {
+            pin.writeText(identity.fingerprint.hex())
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+            while (!ready.exists() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
+            assertTrue("The authorized host fixture did not start", ready.exists())
+            val results = mutableListOf<PingProgress>()
+            AndroidPairing(context).ping(peer, scope, PairingCancellation()) { update ->
+                results.add(update)
+                // Replacing the route after two authenticated readings and one timeout must
+                // end the run before there is any attempt on the new saved route.
+                if (update.status == PingStatus.RUNNING && update.samples.size == 3) {
+                    store.savePeer(enrollment, PairingCancellation(), listOf(alternate)) {}
+                }
+            }
+            val end = results.last()
+            assertEquals(PingStatus.ROUTE_RETIRED, end.status)
+            assertEquals(3, end.samples.size)
+            assertNotNull(end.samples[0])
+            assertNull(end.samples[1])
+            assertNotNull(end.samples[2])
+            assertEquals(33, end.unansweredPercent)
+            assertEquals(listOf(alternate), ConnectionStore(context).readPeer(enrollment))
+            assertTrue(ConnectionStore(context).readRecovery(enrollment).isEmpty())
+
+            store.savePeer(enrollment, PairingCancellation(), listOf(route)) {}
+            results.clear()
+            AndroidPairing(context).ping(peer, scope, PairingCancellation()) { update ->
+                results.add(update)
+                if (update.status == PingStatus.RUNNING && update.samples.size == 1) {
+                    trust.remove({ identity.fingerprint }, peer.fingerprint)
+                    val replacement = trust.save(identity.fingerprint, peer, null)
+                    assertNotEquals(enrollment.generation, replacement.generation)
+                    store.savePeer(replacement, PairingCancellation(), listOf(route)) {}
+                }
+            }
+            val received = results.first().samples.single()
+            assertNotNull(received)
+            assertEquals(PingProgress(listOf(received), PingStatus.ROUTE_RETIRED), results.last())
+
+            results.clear()
+            AndroidPairing(context).ping(peer, scope, PairingCancellation(), results::add)
+            assertEquals(listOf(PingProgress(emptyList(), PingStatus.INCOMPLETE)), results)
+        } finally {
+            scope.retire()()
+            pin.delete()
+            ready.delete()
         }
     }
 
@@ -112,6 +180,9 @@ class OverviewRouteTest {
         var checked = false
         var closed = false
         try {
+            val updates = mutableListOf<PingProgress>()
+            pairing.ping(peer, session, PairingCancellation(), updates::add)
+            assertEquals(listOf(PingProgress(emptyList(), PingStatus.NO_ROUTE)), updates)
             pairing.serveOverviews(session, open = { mode, local, device, admits, live, _ ->
                 if (mode != PairingMode.LAN || local != scope.local || device != scope.device) null else {
                     assertFalse(local.isAnyLocalAddress)

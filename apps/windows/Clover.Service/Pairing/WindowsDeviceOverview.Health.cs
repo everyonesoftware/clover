@@ -22,6 +22,7 @@ internal sealed partial class WindowsDeviceOverview
     }
 
     private const int VisibleHealthMs = 5_000, IdleHealthMs = 60_000, OutboundLimitMs = 110_000;
+    private const int MaxHealthWorkers = 4;
     private static readonly int[] LostHealthMs = [1_000, 2_000, 5_000, 10_000];
     private readonly Dictionary<string, PeerCheck> healthChecks = new(StringComparer.Ordinal);
     private readonly Dictionary<string, Task> runningHealth = new(StringComparer.Ordinal);
@@ -87,8 +88,8 @@ internal sealed partial class WindowsDeviceOverview
 
     private void ArmHealth()
     {
-        if (healthTimer is null || IsRetired || scopeWork.IsCancellationRequested || runningHealth.Count >= 4) return;
-        long due = healthChecks.Where(x => !runningHealth.ContainsKey(x.Key) && !readingOverviews.ContainsKey(x.Key))
+        if (healthTimer is null || IsRetired || scopeWork.IsCancellationRequested || HealthSlotsUsed >= MaxHealthWorkers) return;
+        long due = healthChecks.Where(x => !HealthBusy(x.Key))
             .Select(x => x.Value.Due).DefaultIfEmpty(long.MaxValue).Min();
         healthTimer.Change(due == long.MaxValue ? Timeout.Infinite : (int)Math.Clamp(due - RecoveryClock(), 0, int.MaxValue), Timeout.Infinite);
     }
@@ -102,8 +103,8 @@ internal sealed partial class WindowsDeviceOverview
             var ct = scopeWork.Token;
             foreach (var (pin, check) in healthChecks.OrderBy(x => x.Value.Due))
             {
-                if (runningHealth.Count >= 4 || check.Due > now) break;
-                if (readingOverviews.ContainsKey(pin) || runningHealth.ContainsKey(pin)) continue;
+                if (HealthSlotsUsed >= MaxHealthWorkers || check.Due > now) break;
+                if (HealthBusy(pin)) continue;
                 var peer = admissions[pin].Peer;
                 runningHealth.Add(pin, Task.Run(() => CheckPeerAsync(peer, check, ct)));
             }

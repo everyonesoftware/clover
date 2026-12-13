@@ -6,6 +6,9 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
+internal sealed class HealthCompletionTimeoutException(OperationCanceledException cause)
+    : OperationCanceledException("The peer replied, but the health exchange did not complete before the deadline.", cause);
+
 internal static class DeviceOverviewTls
 {
     private static readonly SslApplicationProtocol V1 = new("clover-device-overview/1");
@@ -14,19 +17,22 @@ internal static class DeviceOverviewTls
 
     internal static async Task<DeviceOverviewReply> FetchAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
         Action requireScope, CancellationToken ct, bool requireV2 = false)
-        => (await ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2, health: false).ConfigureAwait(false))!;
+        => (await ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2, health: false).ConfigureAwait(false)).Reply!;
 
-    internal static Task ProbeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
-        Action requireScope, CancellationToken ct) => ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2: true, health: true);
+    internal static async Task<TimeSpan> ProbeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
+        Action requireScope, CancellationToken ct, TimeProvider? clock = null) =>
+        (await ExchangeAsync(socket, identity, pin, scope, requireScope, ct, requireV2: true, health: true, clock).ConfigureAwait(false)).RoundTrip;
 
-    private static async Task<DeviceOverviewReply?> ExchangeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
-        Action requireScope, CancellationToken ct, bool requireV2, bool health)
+    private static async Task<(DeviceOverviewReply? Reply, TimeSpan RoundTrip)> ExchangeAsync(TcpClient socket, X509Certificate2 identity, string pin, Guid scope,
+        Action requireScope, CancellationToken ct, bool requireV2, bool health, TimeProvider? clock = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         var token = deadline.Token;
         int sawCertificate = 0;
         using var tls = new SslStream(socket.GetStream());
+        if (health) requireScope();
+        token.ThrowIfCancellationRequested();
         try
         {
             await tls.AuthenticateAsClientAsync(new SslClientAuthenticationOptions
@@ -53,30 +59,42 @@ internal static class DeviceOverviewTls
         if (Verify(tls, identity) != pin) throw new AuthenticationException("The device identity did not match enrollment.");
         bool version2 = tls.NegotiatedApplicationProtocol == V2;
         if (requireV2 && !version2) throw new AuthenticationException("A new overview route requires protocol version 2.");
+        var request = DeviceOverviewWire.Request(scope, health);
         requireScope();
-        await tls.WriteAsync(DeviceOverviewWire.Request(scope, health), token).ConfigureAwait(false);
+        token.ThrowIfCancellationRequested();
+        clock ??= TimeProvider.System;
+        long sentAt = health ? clock.GetTimestamp() : 0;
+        await tls.WriteAsync(request, token).ConfigureAwait(false);
         if (health)
         {
             var frame = new byte[1];
             await tls.ReadExactlyAsync(frame, token).ConfigureAwait(false);
+            var roundTrip = clock.GetElapsedTime(sentAt);
             if (frame[0] != 2) throw new InvalidDataException("Invalid device health response.");
-            token.ThrowIfCancellationRequested();
+            try
+            {
+                token.ThrowIfCancellationRequested();
+                requireScope();
+                frame[0] = 3;
+                await tls.WriteAsync(frame, token).ConfigureAwait(false);
+                await tls.FlushAsync(token).ConfigureAwait(false);
+                if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 1 || frame[0] != 4)
+                    throw new InvalidDataException("Missing or invalid device health completion.");
+                if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 0)
+                    throw new InvalidDataException("Unexpected bytes after device health completion.");
+                token.ThrowIfCancellationRequested();
+            }
+            catch (OperationCanceledException error) when (token.IsCancellationRequested && error.CancellationToken == token)
+            {
+                throw new HealthCompletionTimeoutException(error);
+            }
             requireScope();
-            frame[0] = 3;
-            await tls.WriteAsync(frame, token).ConfigureAwait(false);
-            await tls.FlushAsync(token).ConfigureAwait(false);
-            if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 1 || frame[0] != 4)
-                throw new InvalidDataException("Missing or invalid device health completion.");
-            if (await tls.ReadAsync(frame, token).ConfigureAwait(false) != 0)
-                throw new InvalidDataException("Unexpected bytes after device health completion.");
-            token.ThrowIfCancellationRequested();
-            requireScope();
-            return null;
+            return (null, roundTrip);
         }
         var reply = await DeviceOverviewWire.ReadAsync(tls, token, version2).ConfigureAwait(false);
         token.ThrowIfCancellationRequested();
         requireScope();
-        return reply;
+        return (reply, default);
     }
 
     internal static async Task ServeAsync(TcpClient socket, X509Certificate2 identity, Func<string, Guid?> authorize,

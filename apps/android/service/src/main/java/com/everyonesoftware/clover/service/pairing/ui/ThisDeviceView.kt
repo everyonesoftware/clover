@@ -92,10 +92,19 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         ViewCompat.setAccessibilityPaneTitle(this, title)
     }
 
-    fun pairedNetwork(): LinearLayout {
-        check(peerTitle != null)
-        val card = card(R.string.this_device_network)
-
+    fun pairedNetwork(ping: ((View) -> Unit)? = null): LinearLayout {
+        val peer = checkNotNull(peerTitle)
+        val card = vertical().apply {
+            decorate()
+            addView(LinearLayout(context).apply {
+                gravity = Gravity.CENTER_VERTICAL
+                addView(heading(R.string.this_device_network, 16f), LayoutParams(0, -2, 1f))
+                if (ping != null) {
+                    addView(squareAction(R.string.ping_title, R.drawable.ic_pairing_pulse,
+                        context.getString(R.string.ping_title, peer), ping), LayoutParams(dp(48), dp(48)))
+                }
+            }, LayoutParams(-1, -2))
+        }
         details.addView(card, fullWidth())
         return vertical().also { card.addView(it, fullWidth()) }
     }
@@ -107,18 +116,9 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(heading(R.string.paired_route_health, 16f), LayoutParams(0, -2, 1f))
-                routeRetry = action(R.string.paired_route_retry, R.drawable.ic_pairing_refresh).apply {
-                    text = ""
-                    contentDescription = context.getString(R.string.paired_route_retry)
-                    tooltipText = contentDescription
-                    minWidth = 0
-                    minimumWidth = 0
-                    compoundDrawablePadding = 0
-                    val glyph = compoundDrawablesRelative[0].intrinsicWidth
-                    val inset = ((dp(48) - glyph) / 2).coerceAtLeast(0)
-                    setPaddingRelative(inset, 0, inset, 0)
-                    setOnClickListener { retry() }
-                }.also { addView(it, LayoutParams(dp(48), dp(48))) }
+                routeRetry = squareAction(R.string.paired_route_retry, R.drawable.ic_pairing_refresh,
+                    context.getString(R.string.paired_route_retry)) { retry() }
+                    .also { addView(it, LayoutParams(dp(48), dp(48))) }
             }, LayoutParams(-1, -2))
             addView(routeStatus)
             addView(routeEvidence)
@@ -340,6 +340,19 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         }
         addView(toggle, LayoutParams(-1, -2))
         addView(body)
+    }
+
+    private fun squareAction(title: Int, icon: Int, name: String, run: (View) -> Unit) = action(title, icon).apply {
+        text = ""
+        contentDescription = name
+        tooltipText = name
+        minWidth = 0
+        minimumWidth = 0
+        compoundDrawablePadding = 0
+        val glyph = compoundDrawablesRelative[0].intrinsicWidth
+        val inset = ((dp(48) - glyph) / 2).coerceAtLeast(0)
+        setPaddingRelative(inset, 0, inset, 0)
+        setOnClickListener(run)
     }
 
     private fun action(title: Int, icon: Int = 0) = Button(context).apply {

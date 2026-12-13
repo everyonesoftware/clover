@@ -34,6 +34,7 @@ internal sealed partial class PairingWindow
                 ?? throw new InvalidOperationException("The Devices layout is missing.");
             using var reader = new StreamReader(resource);
             var layout = root = (Grid)XamlReader.Load(reader.ReadToEnd());
+            AttachPing(layout);
             peers = new ViewList(C<ListView>("PeerList"), deviceRows: true);
             C<Grid>("LocalQuickSpecs").SizeChanged += (_, args) =>
             {
@@ -145,6 +146,7 @@ internal sealed partial class PairingWindow
 
         public void ClearDetails()
         {
+            ResetPing();
             ClearLocalDevice();
             C<ScrollViewer>("DetailScroll").ChangeView(null, 0, null, disableAnimation: true);
             var retiring = menu;

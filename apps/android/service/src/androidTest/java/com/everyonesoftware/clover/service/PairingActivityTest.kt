@@ -77,6 +77,8 @@ import com.everyonesoftware.clover.service.pairing.PairingPeer
 import com.everyonesoftware.clover.service.pairing.PairingTarget
 import com.everyonesoftware.clover.service.pairing.PairingTrust
 import com.everyonesoftware.clover.service.pairing.PairingUncertain
+import com.everyonesoftware.clover.service.pairing.PingProgress
+import com.everyonesoftware.clover.service.pairing.PingStatus
 import com.everyonesoftware.clover.service.pairing.PeerCandidate
 import com.everyonesoftware.clover.service.pairing.PeerLanSession
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
@@ -102,6 +104,7 @@ import java.net.DatagramSocket
 import java.nio.ByteBuffer
 import java.nio.file.Files
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
@@ -494,6 +497,86 @@ class PairingActivityTest {
                 assertFalse(rebound.isOpen)
                 assertNull(scopeChanged.get())
             } finally { finish.countDown() }
+        }
+    }
+
+    @Test fun pingOpensFromNetworkWithoutReplacingRouteRetry() {
+        val started = java.util.concurrent.atomic.AtomicInteger()
+        val retired = LinkedBlockingQueue<Int>()
+        fixture(PairingBackend(list = { listOf(peer) }, managedHealth = true, ping = { selected, _, cancel, report ->
+            assertEquals(peer, selected)
+            val run = started.incrementAndGet()
+            if (run == 1) report(PingProgress(emptyList(), PingStatus.NO_ROUTE)) else {
+                if (run == 2) report(PingProgress(listOf(4_000_000L, 5_000_000L, null, 6_000_000L, 7_000_000L, null), PingStatus.RUNNING))
+                try { cancel.await(CompletableFuture<Unit>()) } catch (_: java.util.concurrent.CancellationException) {
+                    // A worker returning after retirement must not update a stopped/replacement sheet.
+                    report(PingProgress(listOf(999_000_000L), PingStatus.COMPLETE))
+                    retired.add(run)
+                }
+            }
+        }))
+        val automation = instrumentation.uiAutomation
+        fun capture(name: String) {
+            if (InstrumentationRegistry.getArguments().getString("capturePeerPing") != "true") return
+            instrumentation.waitForIdleSync()
+            SystemClock.sleep(250) // Give the compositor time to present the already-verified state.
+            val screenshot = checkNotNull(automation.takeScreenshot())
+            java.io.File(instrumentation.targetContext.cacheDir, name).outputStream().use {
+                check(screenshot.compress(Bitmap.CompressFormat.PNG, 100, it))
+            }
+            screenshot.recycle()
+        }
+        launch().use { scenario ->
+            scenario.awaitText(peer.name)
+            scenario.tap(peer.name)
+            scenario.awaitText("Network")
+            capture("clover-ping-cards.png")
+            scenario.onActivity { activity ->
+                val root = activity.window.decorView
+                val retry = root.views<Button>().single { it.contentDescription == "Retry routes" }
+                val pulse = root.views<Button>().singleOrNull { it.contentDescription == "Ping ${peer.name}" }
+                assertNotNull("A paired device needs a Ping shortcut in Network", pulse)
+                checkNotNull(pulse)
+                val edge = (48 * pulse.resources.displayMetrics.density + .5f).toInt()
+                assertEquals(edge, pulse.width)
+                assertEquals(edge, pulse.height)
+                assertEquals(pulse.contentDescription, pulse.tooltipText)
+                assertTrue((pulse.parent as View).hasText("Network"))
+                assertTrue((retry.parent as View).hasText("Routes to this device"))
+                pulse.performClick()
+            }
+            waitFor { popupNode("Start") != null && popupTextContains("Ping ${peer.name}") && popupTextContains("Direct LAN") }
+            assertFalse(popupTextContains("VPN"))
+            assertEquals(0, started.get())
+            clickPopup("Start")
+            waitFor { popupTextContains("No verified saved LAN route") && popupNode("Start") != null }
+            clickPopup("Start")
+            waitFor { popupTextContains("No reply") && popupTextContains("33%") && popupNode("Stop") != null }
+            assertTrue(checkNotNull(automation.rootInActiveWindow).findNodes().any {
+                it.contentDescription?.toString()?.startsWith("Round-trip chart, first to latest:") == true &&
+                    it.contentDescription?.contains("No reply") == true && it.contentDescription?.contains("4") == true
+            })
+            capture("clover-ping-sheet.png")
+            clickPopup("Stop")
+            assertEquals(2, retired.poll(5, TimeUnit.SECONDS))
+            waitFor { popupNode("Stopped") != null && popupNode("Start") != null }
+            assertFalse(popupTextContains("999"))
+            clickPopup("Start")
+            waitFor { started.get() == 3 && popupNode("Stop") != null }
+            waitFor {
+                automation.rootInActiveWindow?.findNodes()
+                    ?.firstOrNull { it.contentDescription == "Close ping" }
+                    ?.performAction(AccessibilityNodeInfo.ACTION_CLICK) == true
+            }
+            assertEquals(3, retired.poll(5, TimeUnit.SECONDS))
+            waitFor { !popupTextContains("Latest round trip") }
+            scenario.click("Ping ${peer.name}")
+            clickPopup("Start")
+            waitFor { started.get() == 4 }
+            scenario.moveToState(Lifecycle.State.CREATED)
+            assertEquals(4, retired.poll(5, TimeUnit.SECONDS))
+            scenario.moveToState(Lifecycle.State.RESUMED)
+            waitFor { !popupTextContains("Latest round trip") }
         }
     }
 

@@ -29,10 +29,13 @@ internal sealed partial class PairingWindowController
         internal Action? RefreshOverviewRoutes { get; set; }
         internal Action<ConnectionRoute>? RecoverOverview { get; set; }
         internal Action? RefreshOverviewForNetworkChange { get; set; }
+        internal Action? RetirePing { get; set; }
 
         internal void RetireRead()
         {
             CancelOverviewRead();
+            RetirePing?.Invoke();
+            RetirePing = null;
             PauseOverview = ResumeOverview = RefreshOverviewRoutes = RefreshOverviewForNetworkChange = null;
             RecoverOverview = null;
         }
@@ -353,6 +356,7 @@ internal sealed partial class PairingWindowController
         bool readingRoutes = false, routesDirty = false, reached = false;
         ConnectionRoute? lastReachableRoute = null;
         ConnectionRoute? pendingRecovery = null;
+        var ping = SetupPing(page, peer, CurrentOverview);
         var retry = view.RouteRetry(OnCurrentPage(() =>
         {
             if (CurrentOverview() && !page.Confirming) overview?.RetryRoutes(peer);
@@ -382,6 +386,7 @@ internal sealed partial class PairingWindowController
         };
         page.PauseOverview = () =>
         {
+            page.RetirePing?.Invoke();
             pendingRecovery = null;
             reached = false;
             lastReachableRoute = null;
@@ -393,7 +398,11 @@ internal sealed partial class PairingWindowController
         Request();
         RefreshRoutes();
 
-        void UpdateRetry() => retry.Enabled = overview is not null && page.OverviewRead is null;
+        void UpdateRetry()
+        {
+            retry.Enabled = overview is not null && page.OverviewRead is null;
+            ping.Enabled = overview is not null;
+        }
 
         void ScheduleCountdown(int remainingMs)
         {
@@ -527,6 +536,96 @@ internal sealed partial class PairingWindowController
     }
 
     private static string RouteMode(PairingMode mode) => "LAN";
+
+    private IPairingControl SetupPing(DevicesPage page, PairedDevice peer, Func<bool> current)
+    {
+        const string ready = "Ready · up to 10 pings";
+        bool open = false, discarded = false;
+        var samples = new List<TimeSpan?>();
+        ConnectionRoute? route = null;
+        CancellationTokenSource? run = null;
+        void Render(string status, bool running = false, bool stopping = false) =>
+            view.SetPeerPing(new(samples.ToArray(), status, running, stopping, route));
+
+        var action = view.RoutePing(peer.Name, Toggle, StartStop);
+        page.RetirePing = () => Dismiss(restoreFocus: false);
+        return action;
+
+        void Toggle()
+        {
+            if (!current() || page.Confirming || overview is null) return;
+            if (open) { Dismiss(restoreFocus: true); return; }
+            open = true;
+            Render(run is null ? ready : "Stopping…", stopping: run is not null);
+        }
+
+        void Dismiss(bool restoreFocus)
+        {
+            if (!open) return;
+            open = false;
+            discarded = true;
+            samples.Clear();
+            route = null;
+            run?.Cancel();
+            view.SetPeerPing(null, restoreFocus);
+        }
+
+        void StartStop()
+        {
+            if (!open || !current() || page.Confirming || overview is not { } surface) return;
+            if (run is { } pending)
+            {
+                pending.Cancel();
+                Render("Stopping…", stopping: true);
+                return;
+            }
+            samples.Clear();
+            route = null;
+            run = new CancellationTokenSource();
+            discarded = false;
+            Render("Pinging…", running: true);
+            _ = ReadAsync(surface, run);
+        }
+
+        async Task ReadAsync(IDeviceOverviewSurface surface, CancellationTokenSource pending)
+        {
+            var token = pending.Token;
+            PeerPingResult result;
+            try
+            {
+                result = await surface.PingAsync(peer, sample => Progress(() => samples.Add(sample)), token,
+                    pinned => Progress(() => route = pinned)).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) { result = PeerPingResult.ScopeChanged; }
+            catch (Exception) { result = PeerPingResult.Rejected; }
+            post(() =>
+            {
+                pending.Dispose();
+                if (!ReferenceEquals(run, pending)) return;
+                run = null;
+                if (!open || !current()) return;
+                if (token.IsCancellationRequested || !ReferenceEquals(overview, surface))
+                    Render(discarded ? ready : "Stopped");
+                else Render(result switch
+                {
+                    PeerPingResult.Complete => $"Complete · {samples.Count} pings",
+                    PeerPingResult.NoRoute => "No verified saved LAN route.",
+                    PeerPingResult.ScopeChanged => "The saved LAN route is no longer available.",
+                    PeerPingResult.CompletionTimedOut => "The peer replied, but the ping did not complete before the timeout.",
+                    PeerPingResult.Busy => "Another ping is still finishing. Try again.",
+                    _ => "Couldn’t verify the peer or its reply.",
+                });
+            });
+
+            void Progress(Action update) => post(() =>
+            {
+                if (!ReferenceEquals(run, pending) || !open || !current() || token.IsCancellationRequested ||
+                    !ReferenceEquals(overview, surface)) return;
+                update();
+                Render("Pinging…", running: true);
+            });
+        }
+    }
 
     private async Task ShowVerifiedPeerRoutesAsync(DevicesPage page, PairedDevice peer, int version)
     {
