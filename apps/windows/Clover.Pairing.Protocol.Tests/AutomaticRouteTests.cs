@@ -18,6 +18,8 @@ internal static class AutomaticRouteTests
         await RefreshScopeLossAsync();
         await InitiatorScopeLossAsync();
         await RefreshOutcomesAsync();
+        await RefreshSuppressedIpAsync(suppressBeforeOffer: false);
+        await RefreshSuppressedIpAsync(suppressBeforeOffer: true);
         await WireRejectionsAsync();
         await RejectWrongReservedPortAsync();
         Console.WriteLine("PASS v2 pairing: reciprocal and one-way authenticated route saves, gated replay, pin isolation, port closure and malformed Ready rejection");
@@ -238,6 +240,66 @@ internal static class AutomaticRouteTests
             }
             finally { Directory.Delete(root, recursive: true); }
             Console.WriteLine("PASS trusted refresh preserves distinct mixed verification outcomes and only replaces verified routes");
+        }
+
+        async Task RefreshSuppressedIpAsync(bool suppressBeforeOffer)
+        {
+            string root = Path.Combine(Path.GetTempPath(), "clover-refresh-suppressed-" + Guid.NewGuid().ToString("N"));
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var ct = deadline.Token;
+            var target = new TrustRecord("Host", Pin(hostIdentity), PairingState.HostedNetworkId(hostIdentity), true);
+            var state = new PairingState(root, _ => new X509Certificate2(joinIdentity));
+            var generation = state.Save(target, joinIdentity);
+            var offered = new ConnectionRoute(PairingMode.Lan, "192.168.99.2", AutomaticRouteSetup.Port);
+            var kept = offered with { Host = "192.168.99.3" };
+            var store = new TrustedRoutes(root, state, (_, _, _, _, _) => Task.CompletedTask);
+            int probes = 0;
+            var refresh = new TrustedRoutes(root, state, (route, _, _, _, _) =>
+            {
+                Need(route == offered, "Refresh probed a different route than the offered endpoint.");
+                Interlocked.Increment(ref probes);
+                return Task.CompletedTask;
+            });
+            try
+            {
+                await store.CheckAndSaveAsync(kept, joinIdentity, target, generation, ct);
+                var overview = PairingState.OverviewRoute(offered.Host);
+                store.PublishOverview(overview, joinIdentity, target, generation, ct, () => { });
+                if (suppressBeforeOffer) Suppress();
+
+                var (host, join) = await connect(ct);
+                using (host)
+                using (join)
+                {
+                    PairingRouteOutcome? outcome = null;
+                    var work = AutomaticRouteSetup.RunAsync(join.GetStream(), false, joinIdentity, target,
+                        generation, refresh, () => [], _ => [], result => outcome = result, ct, publishAfterDone: true);
+                    var stream = host.GetStream();
+                    await stream.WriteAsync(Convert.FromHexString("520101C0A86302BDAB"), ct);
+                    var response = new byte[3];
+                    var read = stream.ReadExactlyAsync(response, ct).AsTask();
+                    if (await Task.WhenAny(read, work) == work) await work;
+                    await read;
+                    Need(response.SequenceEqual(Convert.FromHexString("520044")), "A suppressed LAN offer must not prevent refresh Done.");
+                    Need(Volatile.Read(ref probes) == (suppressBeforeOffer ? 0 : 1), "Refresh did not respect suppression at probe admission.");
+                    if (!suppressBeforeOffer) Suppress();
+                    await stream.WriteAsync(new byte[] { 0x44 }, ct);
+                    await work;
+                    Need(outcome is { Completed: true, Attempted: 1, Saved: 0, Lan: RouteVerification.Unavailable },
+                        $"Refresh must finish without reporting a suppressed LAN route as saved or verified: {outcome}.");
+                }
+                var reopened = new PairingState(root, _ => new X509Certificate2(joinIdentity));
+                Need(new TrustedRoutes(root, reopened, (_, _, _, _, _) => throw new InvalidOperationException())
+                    .List(target).SequenceEqual([kept]), "A suppressed LAN offer must not replace the prior trusted-check route.");
+            }
+            finally { Directory.Delete(root, recursive: true); }
+            Console.WriteLine($"PASS trusted refresh completes Done with no saved LAN route when suppressed {(suppressBeforeOffer ? "before the offer" : "after verification")}");
+
+            void Suppress() => state.WithPeer(target, (active, peer, id) =>
+            {
+                state.ChangeOverviewIp(active, peer.Fingerprint, peer.NetworkId, id, store.List(peer), offered.Host, null, ct, () => { });
+                return true;
+            });
         }
 
         async Task ReciprocalAsync(bool joinCanListen = true)

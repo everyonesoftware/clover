@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="peer_ip_add">Add IP address</string>
+    <string name="peer_ip_edit">Edit IP address</string>
+    <string name="peer_ip_edit_named">Edit %1$s</string>
+    <string name="peer_ip_remove">Remove</string>
+    <string name="peer_ip_remove_named">Remove %1$s</string>
+    <string name="peer_ip_remove_title">Remove IP address?</string>
+    <string name="peer_ip_remove_help">Clover will stop trying %1$s on this device. %2$s stays paired. Add the address again to use it.</string>
+    <string name="peer_ip_refresh">Refresh</string>
+    <string name="peer_ip_heading">IP addresses</string>
+    <string name="peer_ip_empty">No saved IP addresses</string>
+    <string name="peer_ip_loading">Loading saved IP addresses…</string>
+    <string name="peer_ip_local_only">Clover finds addresses automatically. Changes apply only on this device.</string>
+    <string name="peer_ip_automatic">Automatic</string>
+    <string name="peer_ip_manual">Manual</string>
+    <string name="peer_ip_save">Verify and save</string>
+    <string name="peer_ip_field">IPv4 address</string>
+    <string name="peer_ip_example">192.168.1.42</string>
+    <string name="peer_ip_sheet_help">Enter the paired device’s IPv4 address on your local network.</string>
+    <string name="peer_ip_verifying">Verifying this address…</string>
+    <string name="peer_ip_invalid">Enter one local IPv4 address, without a hostname or port.</string>
+    <string name="peer_ip_off_link">This address isn’t on a reachable local Wi-Fi or Ethernet network.</string>
+    <string name="peer_ip_unreachable">Clover couldn’t reach the paired device at this address.</string>
+    <string name="peer_ip_rejected">Clover couldn’t confirm that this address belongs to the paired device.</string>
+    <string name="peer_ip_duplicate">This IP address is already saved.</string>
+    <string name="peer_ip_changed">The pairing or address changed. Reopen this device and try again.</string>
+    <string name="peer_ip_limit">Clover reached the limit for saved IP address changes.</string>
+    <string name="peer_ip_read_failed">Couldn’t read saved IP addresses. Try Refresh.</string>
+    <string name="peer_ip_write_failed">Couldn’t save the IP address change.</string>
+</resources>

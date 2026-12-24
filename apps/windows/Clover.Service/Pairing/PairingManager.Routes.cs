@@ -11,7 +11,7 @@ internal sealed partial class PairingManager
     internal PairingRouteOutcome? LastRouteSetup { get; private set; }
 
     internal PeerRoutes ListRoutes(PairedDevice peer) => peer.NetworkId == Guid.Empty
-        ? new(state.ListPeerRoutes(peer.Fingerprint), false)
+        ? state.ListPeerRouteDetails(peer.Fingerprint)
         : Routes.ListForPeer(ToTrust(peer));
 
     internal Task<ConnectionRoute> AddRouteAsync(PairedDevice peer, PairingEndpoint endpoint, string address, int port, CancellationToken ct) =>

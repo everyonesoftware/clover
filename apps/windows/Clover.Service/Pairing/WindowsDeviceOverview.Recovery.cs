@@ -71,9 +71,11 @@ internal sealed partial class WindowsDeviceOverview
     private void Observe(PairedDevice peer, Enrollment enrollment, ConnectionRoute route, RouteEvidence evidence, CancellationToken ct,
         Action? requireScope = null, RecoveryJob? recovery = null)
     {
-        bool notify = WithEnrollment(peer, (_, active) =>
+        bool notify = WithEnrollment(peer, (persisted, active) =>
         {
             if (active != enrollment || (recovery is null && !listRoutes(peer).Routes.Contains(route))) return false;
+            if (recovery is not null && state.ReadIpPreferences(persisted, peer.Fingerprint, peer.NetworkId, active.Generation)
+                .Suppressed.Contains(route.Host)) return false;
             lock (gate)
             {
                 var pin = peer.Fingerprint;
@@ -370,9 +372,10 @@ internal sealed partial class WindowsDeviceOverview
                         var (reply, requireScope) = await FetchRouteAsync(peer, job.Enrollment, route, identity, ct,
                             requireStored: false, source).ConfigureAwait(false);
                         if (reply.Status == DeviceOverviewStatus.SharingOff) continue;
-                        WithEnrollment(peer, (_, active) =>
+                        WithEnrollment(peer, (persisted, active) =>
                         {
                             if (active != job.Enrollment) throw Rejected();
+                            state.ReadIpPreferences(persisted, peer.Fingerprint, peer.NetworkId, active.Generation).RequireAutomatic(route.Host);
                             lock (gate)
                             {
                                 if (IsRetired || ct.IsCancellationRequested || !jobs.TryGetValue(peer.Fingerprint, out var current) ||

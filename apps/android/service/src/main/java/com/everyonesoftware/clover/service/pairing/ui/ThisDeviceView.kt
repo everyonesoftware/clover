@@ -92,16 +92,29 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
         ViewCompat.setAccessibilityPaneTitle(this, title)
     }
 
-    fun pairedNetwork(ping: ((View) -> Unit)? = null): LinearLayout {
+    var ipEvidence: ((List<OverviewRouteEvidence>) -> Unit)? = null
+    var addIpButton: View? = null
+        private set
+
+    fun pairedNetwork(ping: ((View) -> Unit)? = null, add: ((View) -> Unit)? = null, refresh: (() -> Unit)? = null): LinearLayout {
         val peer = checkNotNull(peerTitle)
         val card = vertical().apply {
             decorate()
             addView(LinearLayout(context).apply {
                 gravity = Gravity.CENTER_VERTICAL
                 addView(heading(R.string.this_device_network, 16f), LayoutParams(0, -2, 1f))
+                if (add != null) {
+                    addIpButton = squareAction(R.string.peer_ip_add, R.drawable.ic_pairing_plus,
+                        context.getString(R.string.peer_ip_add), add).also { addView(it, LayoutParams(dp(48), dp(48))) }
+                }
                 if (ping != null) {
                     addView(squareAction(R.string.ping_title, R.drawable.ic_pairing_pulse,
                         context.getString(R.string.ping_title, peer), ping), LayoutParams(dp(48), dp(48)))
+                }
+                if (refresh != null) {
+                    routeRetry = squareAction(R.string.peer_ip_refresh, R.drawable.ic_pairing_refresh,
+                        context.getString(R.string.paired_route_retry)) { refresh() }
+                        .also { addView(it, LayoutParams(dp(48), dp(48))) }
                 }
             }, LayoutParams(-1, -2))
         }
@@ -130,6 +143,7 @@ internal class ThisDeviceView(context: Context, private val columns: Boolean, pr
 
     fun showRouteEvidence(evidence: List<OverviewRouteEvidence>, searching: Boolean, retryAt: Long? = null) {
         routeRetry?.isEnabled = !searching
+        ipEvidence?.let { render -> render(evidence); return }
         val changedTime = this.retryAt != retryAt
         this.retryAt = retryAt
         val rows = evidence to searching

@@ -28,6 +28,8 @@ internal interface IDeviceOverviewSurface : IDisposable
     Task<DeviceOverviewReply> RecheckAsync(PairedDevice peer, ConnectionRoute? preferred, CancellationToken ct) => RequestAsync(peer, ct);
     void SetVisiblePeer(PairedDevice? peer) { }
     void RetryRoutes(PairedDevice peer) { }
+    Task<string?> ChangeIpAsync(PairedDevice peer, string? previous, string? address, CancellationToken ct) =>
+        Task.FromResult<string?>("Couldn’t change the saved IP address.");
     Task<PeerPingResult> PingAsync(PairedDevice peer, Action<TimeSpan?> sample, CancellationToken ct, Action<ConnectionRoute>? routeSelected = null) =>
         Task.FromResult(PeerPingResult.NoRoute);
     RouteHealth Health(PairedDevice peer) => RouteHealth.Empty;

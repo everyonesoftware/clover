@@ -14,7 +14,7 @@ internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port)
 {
     public bool OverviewOnly { get; init; }
 }
-internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd);
+internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd, IReadOnlyList<string>? ManualIps = null);
 internal sealed class ConnectionUnavailableException(string message) : IOException(message);
 
 internal sealed class PairingUncertainException(string message, Exception cause) : IOException(message, cause);

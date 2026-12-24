@@ -51,6 +51,11 @@ an unanswered timeout gap, and retirement on route or enrollment replacement.
 An authenticated reply without completion stops the run without adding RTT or loss. This
 does not establish physical LAN connectivity or cross-platform interoperability.
 
+Run `node apps/android/validate-peer-ip-edit.mjs <serial> <avd-name>` on the
+same owned emulator to verify the production IP editor against a synthetic
+mutual-TLS peer on host loopback. It counts the exact TCP attempts and tests
+authenticated add, replacement, removal, re-add, a wrong peer and cancellation.
+
 ## Release build
 
 Use the committed-history count from `node scripts/release.mjs version` and the
@@ -119,6 +124,14 @@ unreachable. Reopen Clover after Android stops it; Clover does not start at boot
 
 Pairing requires Android 10 or later. Open **Clover** on Android and open Clover from the system tray on Windows.
 
+Under a directly paired device’s **Network**, use **Add IP address** to enter one
+on-link Wi-Fi or Ethernet IPv4 address. Clover verifies the paired identity over
+TCP 48556 before saving it locally. Edit replaces an address only after the new
+one verifies. Remove keeps the device paired and stops trying that address from
+this phone; automatic discovery cannot restore it unless you verify and add it
+again. **Automatic** and **Manual** identify where each saved address came from,
+not whether the device is currently reachable.
+
 On the same local network, open **Devices → Add device** on both devices (the **+** beside the Devices heading). Select the other device from the nearby list, then confirm the same six digits on both screens. Some Android kernels don’t let Clover open a safely scoped TCP listener. When Local Network discovery still works, start pairing from that phone; it cannot receive requests. Other Clover versions that understand this capability show the phone without a request button. At least one device must be able to receive requests on the local network, including when using QR. Pairing saves the two device identities without assigning a coordinator or granting file access. If both devices support automatic route setup, each then checks scoped LAN endpoints and saves only the routes it verified. Select the peer in **Devices** to see those saved endpoints. They are not live status indicators. Existing pairings are not backfilled.
 
 An introduced device with a verified direct LAN connection has a **Pair** action next to its name. Open **Devices** to initiate. The receiver can keep **Devices** open or, if Android allows pairing alerts, tap the private Clover pairing request notification to review the pending code. Both people must still approve the same six digits. New-device pairing still requires **Add Device**. Introduced pairing uses the verified LAN address only; a failed attempt does not fall back to discovery or another pairing method. **Introduced by** identifies the saved peer on the shortest trusted introduction path, not a relay. After confirmed pairing the device appears as an ordinary paired device without the introduction label.
@@ -145,7 +158,7 @@ To let Windows contact the phone later, open **Connection tools** under the pair
 
 To start refresh from the phone instead, open a temporary refresh listener for it in Windows Clover Service, then choose **Connection tools → Refresh routes** in Android and enter the displayed endpoint. Android and Windows can independently verify LAN routes advertised on TCP 48555. Android saves only locally verified routes after both peers exchange Done and keeps the previous route if the new one did not verify. Refresh does not pair again or change trust. To retire trust and all associated routes on the phone, choose **Remove pairing** and confirm; this does not change the PC or any files.
 
-In Windows Clover Service, open the temporary LAN trusted connections listener. On Android, select **Add connection** under the paired PC, enter the displayed endpoint, and select **Save connection**. A successful mutual certificate and Clover network check saves or replaces the LAN address on this phone; no new pairing code is needed. Cancel stops the save if publication has not started; once publication begins, Clover reports the actual save result. Removing a connection leaves the PC paired. Historical unsupported routes are not used.
+For the legacy trusted-connection protocol, open the temporary LAN trusted connections listener in Windows Clover Service. On Android, select **Connection tools → Add connection** under the paired PC, enter the displayed endpoint, and select **Save connection**. A successful mutual certificate and Clover network check saves or replaces the LAN address on this phone; no new pairing code is needed. Use **Add IP address** instead to explicitly restore a removed IP. Historical unsupported routes are not used.
 
 **Test connections** checks the saved LAN route. A certificate or authenticated reply failure stops the check. The result reports whether the route passed this check; it is not an online indicator and does not enable transfers. See the [trusted connection contract](../../contracts/device-connections.md).
 

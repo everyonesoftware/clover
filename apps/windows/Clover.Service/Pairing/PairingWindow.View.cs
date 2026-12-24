@@ -26,6 +26,9 @@ internal interface IPairingView
     IPairingText Label(string text, PairingArea area = PairingArea.Body, PairingTextStyle style = PairingTextStyle.Normal);
     IPairingControl Button(string text, Action action, PairingArea area, bool primary = false);
     IPairingControl RouteRetry(Action action) => Button("Retry routes", action, PairingArea.Overview);
+    IPairingControl RouteAdd(Action action) => Button("Add IP address", action, PairingArea.Overview);
+    Task<bool> EditPeerIpAsync(string? previous, bool remove, Func<string?, CancellationToken, Task<string?>> submit,
+        CancellationToken ct) => Task.FromResult(false);
     IPairingControl RoutePing(string name, Action toggle, Action startStop) => Button($"Ping {name}", toggle, PairingArea.Overview);
     void SetPeerPing(PeerPingPresentation? presentation, bool restoreFocus = false) { }
     IPairingList List(string name, double height, PairingArea area = PairingArea.Body);
@@ -39,7 +42,8 @@ internal interface IPairingView
 
 internal enum PairingArea { Body, Commands, Detail, DetailCommands, Overview, DeviceStatus, LocalNetwork, QrCode, Manual }
 internal enum PairingTextStyle { Normal, Heading }
-internal sealed record RouteRow(string Mode, string? Address, string Status, RouteEvidence Evidence);
+internal sealed record RouteRow(string Mode, string? Address, string Status, RouteEvidence Evidence,
+    string? Source = null, Action? Edit = null, Action? Remove = null);
 internal interface IPairingControl
 {
     bool Enabled { get; set; }

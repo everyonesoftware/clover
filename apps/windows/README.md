@@ -28,6 +28,14 @@ recovery refreshes the visible hardware details; routine health checks do not
 read hardware. The square **Retry routes** button also works without a saved
 route. Clover does not keep remote snapshots on disk.
 
+For a directly paired device, **Network → +** adds a local IPv4 address even
+when the current connection is unavailable. Enter just the address, without a
+hostname or port. Clover verifies the exact on-link address against the existing
+pairing before saving it. Use the row’s **Edit** or **Remove** button to replace
+or stop using an address on this PC. If an edit fails, the old address stays
+saved. Clover won’t automatically restore a removed or replaced address for
+that pairing; use **+** to explicitly verify and re-add it. The device stays paired.
+
 The pulse button beside **Retry routes** opens **Ping** underneath the LAN routes.
 Choose **Start** for up to ten sequential round trips on one saved, verified LAN
 path. Ping displays the exact LAN address and TCP port it uses. It measures the
@@ -86,6 +94,10 @@ Run each executable harness using `dotnet run --project apps/windows/<suite> -c 
 - `Clover.Tray.Tests`: lifecycle, exact-path stop signal, native tray structures and isolated registry tests.
 - `Clover.Update.Tests`: production controller/backend, verified manifests and package bytes, updater notes and real Devices XAML. Optional `-- --live` does a read-only production inventory check without installing anything.
 - `Clover.Pairing.Protocol.Tests`, `Clover.Pairing.Discovery.Tests`, `Clover.Pairing.State.Tests` and `Clover.Pairing.Window.Tests`: dedicated peer, native Windows and UI-controller harnesses.
+
+Run `dotnet run --project apps/windows/Clover.Pairing.Protocol.Tests -c Release -- --manual-overview-ip`
+for the authenticated IP editing fixture with disposable state and loopback
+Schannel sockets. It does not contact real peers or verify physical LAN scope.
 
 To run Devices activation and Quit ordering regressions in a scratch-only WinUI process (no installation, Explorer registration, or live peers), use a fresh `$scratch` directory:
 

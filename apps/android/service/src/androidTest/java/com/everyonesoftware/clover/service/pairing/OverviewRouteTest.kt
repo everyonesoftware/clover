@@ -104,6 +104,69 @@ class OverviewRouteTest {
         if (InstrumentationRegistry.getArguments().getString("exerciseScopedSavedPing") == "true") {
             scopedSavedPing(identity, fixture)
         }
+        if (InstrumentationRegistry.getArguments().getString("exerciseScopedIpEditing") == "true") {
+            scopedIpEditing(identity, fixture)
+        }
+    }
+
+    private fun scopedIpEditing(identity: DeviceIdentity, fixture: X509Certificate) = withFixture { context ->
+        val peer = PairingPeer("Manual IP fixture", sha256(fixture.encoded).hex(), emptyNetwork)
+        val other = PairingPeer("Other synthetic peer", "AB".repeat(32), emptyNetwork)
+        val trust = PeerTrust(context)
+        val enrollment = trust.save(identity.fingerprint, peer, null)
+        val otherEnrollment = trust.save(identity.fingerprint, other, null)
+        val store = ConnectionStore(context)
+        val target = "10.0.2.2"
+        val old = SavedConnection(PairingMode.LAN, "10.0.2.3", AutomaticRouteSetup.PORT)
+        val connectivity = context.getSystemService(ConnectivityManager::class.java)
+        assertNotNull(AutomaticLanPath(connectivity, LanRouteExclusions(connectivity)).select(checkNotNull(overviewIpAddress(target))))
+        val pin = File(context.cacheDir, "ip-edit-fixture-pin")
+        val ready = File(context.cacheDir, "ip-edit-fixture-ready")
+        val held = File(context.cacheDir, "ip-edit-fixture-held")
+        val scope = ForegroundOverview()
+        val pairing = AndroidPairing(context)
+        fun await(file: File) {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 15_000
+            while (!file.exists() && android.os.SystemClock.elapsedRealtime() < deadline) Thread.sleep(50)
+            assertTrue("Host fixture did not reach ${file.name}", file.exists())
+        }
+        try {
+            pin.writeText(identity.fingerprint.hex())
+            await(ready)
+            assertTrue(pairing.peerIps(peer).rows.isEmpty())
+            assertEquals(PeerIpProblem.OFF_LINK, assertThrows(PeerIpEditError::class.java) {
+                pairing.changePeerIp(enrollment, null, "192.168.212.177", scope, PairingCancellation())
+            }.problem)
+            val added = pairing.changePeerIp(enrollment, null, target, scope, PairingCancellation())
+            assertEquals(listOf(PeerIpRow(target, true)), added.rows)
+            assertEquals(added, AndroidPairing(context).peerIps(peer))
+            assertEquals(PeerIpProblem.DUPLICATE, assertThrows(PeerIpEditError::class.java) {
+                pairing.changePeerIp(enrollment, null, target, scope, PairingCancellation())
+            }.problem)
+            store.savePeer(otherEnrollment, PairingCancellation(), listOf(old)) {}
+            assertEquals(PeerIpProblem.REJECTED, assertThrows(PeerIpEditError::class.java) {
+                pairing.changePeerIp(otherEnrollment, old.host, target, scope, PairingCancellation())
+            }.problem)
+            assertEquals(listOf(PeerIpRow(old.host, false)), pairing.peerIps(other).rows)
+            pairing.changePeerIp(enrollment, target, null, scope, PairingCancellation())
+            store.savePeer(enrollment, PairingCancellation(), listOf(old)) {}
+            assertEquals(added, pairing.changePeerIp(enrollment, old.host, target, scope, PairingCancellation()))
+            assertFalse(store.overviewRouteAllowed(enrollment, old.host))
+            val cancellation = PairingCancellation()
+            val pending = FutureTask { pairing.changePeerIp(enrollment, target, target, scope, cancellation) }
+            Thread(pending).apply { isDaemon = true; start() }
+            try {
+                await(held)
+                cancellation.cancel()
+                val failed = assertThrows(java.util.concurrent.ExecutionException::class.java) { pending.get(5, TimeUnit.SECONDS) }
+                assertTrue(failed.cause is java.util.concurrent.CancellationException)
+                assertEquals(added, AndroidPairing(context).peerIps(peer))
+            } finally { cancellation.cancel() }
+            val removed = pairing.changePeerIp(enrollment, target, null, scope, PairingCancellation())
+            assertTrue(removed.rows.isEmpty())
+            assertFalse(store.overviewRouteAllowed(enrollment, target))
+            assertEquals(added, pairing.changePeerIp(enrollment, null, target, scope, PairingCancellation()))
+        } finally { scope.retire()(); pin.delete(); ready.delete(); held.delete() }
     }
 
     private fun scopedSavedPing(identity: DeviceIdentity, fixture: X509Certificate) = withFixture { context ->
@@ -279,14 +342,71 @@ class OverviewRouteTest {
             surface.retire()()
             assertThrows(ConnectionRejected::class.java) { save(surface, first.copy(host = "192.168.40.4")) }
             assertEquals(listOf(first, second, third), ConnectionStore(context).readRecovery(enrollment))
+            val bootstrap = first.copy(port = AutomaticRouteSetup.PORT)
+            store.savePeer(enrollment, PairingCancellation(), listOf(bootstrap)) {}
+            store.savePeer(otherEnrollment, PairingCancellation(), listOf(bootstrap)) {}
+            val pairing = AndroidPairing(context)
+            assertEquals(listOf(first.host, second.host, third.host), pairing.peerIps(peer).rows.map { it.host })
+            val active = ForegroundOverview()
+            val edited = first.copy(host = "192.168.40.100")
+            try {
+                for (invalid in listOf("192.168.40.010", "example.test", "192.168.40.100:48556", "127.0.0.1", "100.64.0.1")) {
+                    assertEquals(PeerIpProblem.INVALID, assertThrows(PeerIpEditError::class.java) {
+                        pairing.changePeerIp(enrollment, first.host, invalid, active, PairingCancellation())
+                    }.problem)
+                }
+                assertEquals(PeerIpProblem.DUPLICATE, assertThrows(PeerIpEditError::class.java) {
+                    pairing.changePeerIp(enrollment, first.host, second.host, active, PairingCancellation())
+                }.problem)
+                assertThrows(java.io.IOException::class.java) {
+                    store.changeOverviewIp(enrollment, first.host, edited.host, PairingCancellation()) {
+                        throw java.io.IOException("Refuse publication after staging")
+                    }
+                }
+                val cancelled = PairingCancellation()
+                assertThrows(java.util.concurrent.CancellationException::class.java) {
+                    store.changeOverviewIp(enrollment, first.host, edited.host, cancelled) { commit ->
+                        cancelled.cancel()
+                        commit()
+                    }
+                }
+                assertEquals(listOf(first, second, third), ConnectionStore(context).readOverviewRoutes(enrollment))
+                val removed = pairing.changePeerIp(enrollment, first.host, null, active, PairingCancellation())
+                assertEquals(listOf(second.host, third.host), removed.rows.map { it.host })
+                assertEquals("Aggregate route consumers must not see a suppressed bootstrap address",
+                    listOf(second, third), pairing.routes(peer))
+                assertEquals(removed, ConnectionStore(context).readOverviewIps(enrollment))
+                assertEquals(listOf(bootstrap), store.readPeer(enrollment))
+                assertEquals(listOf(first, second, third), store.readRecovery(enrollment))
+                assertEquals(listOf(PeerIpRow(first.host, false)), pairing.peerIps(other).rows)
+                assertThrows(ConnectionRejected::class.java) { save(active, first) }
+                val late = first.copy(host = "192.168.40.4")
+                store.savePeer(enrollment, PairingCancellation(), listOf(late.copy(port = AutomaticRouteSetup.PORT))) {}
+                // A test-only reentrant gate places removal after recovery staged, before rename.
+                assertThrows(ConnectionRejected::class.java) {
+                    store.recover(enrollment, late, PairingCancellation()) { commit ->
+                        store.changeOverviewIp(enrollment, late.host, null, PairingCancellation()) { it() }
+                        commit()
+                    }
+                }
+                assertFalse(store.readRecovery(enrollment).contains(late))
+                // Only a verified manual write, represented by the final store call here, clears a tombstone.
+                val restored = store.changeOverviewIp(enrollment, null, first.host, PairingCancellation()) { it() }
+                assertEquals(PeerIpRow(first.host, true), restored.rows.first())
+                assertEquals(restored, ConnectionStore(context).readOverviewIps(enrollment))
+            } finally { active.retire()() }
             // Leave the old route bytes on disk intentionally and enrol the same leaf again.
             trust.remove(identify, peer.fingerprint)
             val renewed = trust.save(identify(), peer, null)
             assertNotEquals(enrollment.generation, renewed.generation)
             assertTrue(ConnectionStore(context).readRecovery(renewed).isEmpty())
+            assertTrue(ConnectionStore(context).readOverviewIps(renewed).rows.isEmpty())
             val resumed = ForegroundOverview()
             try {
                 assertThrows(java.io.IOException::class.java) { save(resumed, first) }
+                assertThrows(PeerIpEditError::class.java) {
+                    pairing.changePeerIp(enrollment, first.host, null, resumed, PairingCancellation())
+                }
                 assertTrue(ConnectionStore(context).readRecovery(renewed).isEmpty())
             } finally { resumed.retire()() }
         } finally { surface.retire()() }

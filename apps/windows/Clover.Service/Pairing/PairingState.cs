@@ -97,7 +97,74 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
     }
 
     internal IReadOnlyList<ConnectionRoute> ListPeerRoutes(string fingerprint) =>
-        ReadPeerRoutes(fingerprint).Where(r => r.Mode == PairingMode.Lan).ToArray();
+        ListPeerRouteDetails(fingerprint).Routes;
+
+    internal PeerRoutes ListPeerRouteDetails(string fingerprint) => WithPeerEnrollment(fingerprint, (identity, generation) =>
+        ReadIpPreferences(identity, fingerprint, Guid.Empty, generation).Apply(ReadPeerRoutes(fingerprint), canAdd: false));
+
+    // The legacy and role-free stores share this local-only overlay. Read and write it
+    // under the same enrollment gate as trust and automatic route publication.
+    internal sealed record IpPreferences(string LocalFingerprint, string PeerFingerprint, Guid Network, Guid? Generation,
+        string[] Manual, string[] Suppressed)
+    {
+        internal PeerRoutes Apply(IEnumerable<ConnectionRoute> automatic, bool canAdd) => new(
+            (ConnectionRoute[])[.. Manual.Select(OverviewRoute), .. automatic.Where(r => r.Mode == PairingMode.Lan &&
+                !Suppressed.Contains(r.Host) && !(r.OverviewOnly && Manual.Contains(r.Host)))], canAdd, Manual);
+
+        internal void RequireAutomatic(string host)
+        {
+            if (Suppressed.Contains(host)) throw new OverviewIpException("This IP address was removed on this PC.");
+        }
+    }
+
+    internal static ConnectionRoute OverviewRoute(string host) =>
+        new(PairingMode.Lan, host, PairingDiscovery.OverviewPort) { OverviewOnly = true };
+
+    private const int MaxManualIps = 8, MaxSuppressedIps = 256;
+
+    private string IpPreferencePath(string pin, Guid network, Guid? generation) => Path.Combine(directory, generation is { } id
+        ? $"overview-ip-preferences-{id:N}.json" : $"overview-ip-preferences-{network:N}-{pin}.json");
+
+    internal IpPreferences ReadIpPreferences(X509Certificate2 identity, string pin, Guid network, Guid? generation)
+    {
+        string local = identity.GetCertHashString(HashAlgorithmName.SHA256);
+        try
+        {
+            var saved = JsonSerializer.Deserialize<IpPreferences>(
+                PairingFiles.Read(IpPreferencePath(pin, network, generation), 8 * 1024), PeerJson);
+            if (saved is null || saved.LocalFingerprint != local || saved.PeerFingerprint != pin || saved.Network != network ||
+                saved.Generation != generation || !Valid(saved.Manual, MaxManualIps) || !Valid(saved.Suppressed, MaxSuppressedIps) ||
+                saved.Manual.Intersect(saved.Suppressed).Any()) throw new IOException("Saved IP preferences do not match this enrollment.");
+            return saved;
+        }
+        catch (FileNotFoundException) { return new(local, pin, network, generation, [], []); }
+        catch (DirectoryNotFoundException) { return new(local, pin, network, generation, [], []); }
+        catch (JsonException error) { throw new IOException("Could not read saved IP preferences.", error); }
+
+        static bool Valid(string[]? values, int limit) => values is not null && values.Length <= limit &&
+            values.Distinct().Count() == values.Length && values.All(value => value is not null && RecoveredRoutes.Valid(OverviewRoute(value)));
+    }
+
+    // The caller holds the enrollment gate and supplies the current aggregate, not a UI snapshot.
+    internal void ChangeOverviewIp(X509Certificate2 identity, string pin, Guid network, Guid? generation,
+        IReadOnlyList<ConnectionRoute> routes, string? previous, ConnectionRoute? verified, CancellationToken ct, Action requireScope)
+    {
+        ct.ThrowIfCancellationRequested();
+        var preferences = ReadIpPreferences(identity, pin, network, generation);
+        if (previous is not null && (!RecoveredRoutes.Valid(OverviewRoute(previous)) || !routes.Any(r => r.Host == previous)))
+            throw new OverviewIpException("This IP address is no longer saved.");
+        if (verified is not null && (!RecoveredRoutes.Valid(verified) || (verified.Host != previous && routes.Any(r => r.Host == verified.Host))))
+            throw new OverviewIpException("This IP address is already saved.");
+        var manual = preferences.Manual.Where(ip => ip != previous && ip != verified?.Host).ToList();
+        var suppressed = preferences.Suppressed.Where(ip => ip != verified?.Host).ToHashSet(StringComparer.Ordinal);
+        if (previous is not null && previous != verified?.Host) suppressed.Add(previous);
+        if (verified is not null) manual.Insert(0, verified.Host);
+        if (manual.Count > MaxManualIps) throw new OverviewIpException("Too many manual IP addresses. Remove one first.");
+        if (suppressed.Count > MaxSuppressedIps) throw new OverviewIpException("Clover cannot remember another removed IP address.");
+        var updated = preferences with { Manual = manual.ToArray(), Suppressed = suppressed.Order(StringComparer.Ordinal).ToArray() };
+        PairingFiles.Write(IpPreferencePath(pin, network, generation), JsonSerializer.SerializeToUtf8Bytes(updated, PeerJson),
+            replace: true, ct, beforePublish: requireScope);
+    }
 
     private IReadOnlyList<ConnectionRoute> ReadPeerRoutes(string fingerprint) =>
         WithPeerEnrollment<IReadOnlyList<ConnectionRoute>>(fingerprint, (identity, generation) =>
@@ -129,6 +196,8 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
                 throw new IOException("The peer enrollment changed during route verification.");
             ct.ThrowIfCancellationRequested();
             if (!AutomaticRouteSetup.ValidRoutes(routes)) throw new InvalidDataException("Invalid verified peer routes.");
+            var preferences = ReadIpPreferences(persisted, peer.Fingerprint, Guid.Empty, generation);
+            routes = routes.Where(route => !preferences.Suppressed.Contains(route.Host)).ToArray();
             if (routes.Count == 0) requireScope();
             else PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
                 new SavedPeerRoutes(local, peer.Fingerprint, generation,
@@ -146,6 +215,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
         if (active != generation || local != identity.GetCertHashString(HashAlgorithmName.SHA256)) throw MissingPeer();
         if (!RecoveredRoutes.Valid(route)) throw new InvalidDataException("Invalid verified overview route.");
         ct.ThrowIfCancellationRequested();
+        ReadIpPreferences(persisted, fingerprint, Guid.Empty, generation).RequireAutomatic(route.Host);
         var saved = ReadPeerRoutes(fingerprint);
         var updated = RecoveredRoutes.Prefer(route, saved);
         if (!saved.SequenceEqual(updated)) PairingFiles.Write(PeerRoutePath(generation), JsonSerializer.SerializeToUtf8Bytes(
@@ -185,6 +255,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
             // Keep even an empty snapshot bound to the persisted identity.
             WritePeerEnrollments(saved, ct);
             if (retired != Guid.Empty) PairingFiles.TryDelete(PeerRoutePath(retired));
+            PairingFiles.TryDelete(IpPreferencePath(fingerprint, Guid.Empty, retired == Guid.Empty ? null : retired));
         }
     }
 
@@ -285,6 +356,7 @@ internal sealed class PairingState(string directory, Func<bool, X509Certificate2
                 PairingFiles.TryDelete(RoutePath(directory, retired));
             }
             else if (retired is { } generation) PairingFiles.TryDelete(HostedRoutePath(directory, generation));
+            PairingFiles.TryDelete(IpPreferencePath(removed.Fingerprint, removed.NetworkId, retired));
         }
     }
 

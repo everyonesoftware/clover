@@ -1,5 +1,6 @@
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
 
 namespace Clover.Service.Pairing;
 
@@ -62,24 +63,50 @@ internal sealed partial class PairingWindow
         public void SetConnectionRoutes(IReadOnlyList<RouteRow> rows, string? notice)
         {
             var host = C<StackPanel>("RouteEvidenceRows");
+            var focused = host.XamlRoot is { } current ? FocusManager.GetFocusedElement(current) as Button : null;
+            string? focusName = focused?.Tag as string;
+            Button? restore = null;
             host.Children.Clear();
             foreach (var row in rows)
             {
+                if (row.Address is null)
+                {
+                    host.Children.Add(new TextBlock { Text = row.Status, Style = ServiceStyle("AddDeviceStatus"), TextWrapping = TextWrapping.Wrap });
+                    continue;
+                }
                 var grid = new Grid { ColumnSpacing = 8, Padding = new Thickness(0, 4, 0, 4) };
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
                 grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
                 var endpoint = new StackPanel { Spacing = 2 };
-                endpoint.Children.Add(new TextBlock { Text = row.Mode, Style = ServiceStyle("ServiceLabel"), FontWeight = Microsoft.UI.Text.FontWeights.SemiBold });
-                if (row.Address is not null) endpoint.Children.Add(new TextBlock
-                    { Text = row.Address, Style = ServiceStyle("AddDeviceStatus"), TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                endpoint.Children.Add(new TextBlock { Text = row.Address, Style = ServiceStyle("ServiceLabel"),
+                    FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true });
+                endpoint.Children.Add(new TextBlock { Text = row.Source, Style = ServiceStyle("AddDeviceStatus"), TextWrapping = TextWrapping.Wrap });
                 grid.Children.Add(endpoint);
                 var evidence = new TextBlock { Text = row.Status, TextWrapping = TextWrapping.Wrap,
-                    HorizontalAlignment = HorizontalAlignment.Right, TextAlignment = TextAlignment.Right,
+                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, TextAlignment = TextAlignment.Right,
                     Style = ServiceStyle(row.Evidence == RouteEvidence.Verified ? "ServiceLabel" : "AddDeviceStatus") };
                 Grid.SetColumn(evidence, 1);
                 grid.Children.Add(evidence);
+                if (row.Edit is { } edit && row.Remove is { } remove)
+                {
+                    var actions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4, VerticalAlignment = VerticalAlignment.Center };
+                    AddAction($"Edit {row.Address}", Symbol.Edit, edit);
+                    AddAction($"Remove {row.Address}", Symbol.Delete, remove);
+                    Grid.SetColumn(actions, 2);
+                    grid.Children.Add(actions);
+
+                    void AddAction(string label, Symbol icon, Action action)
+                    {
+                        var button = IpAction(label, icon, action);
+                        button.Tag = label;
+                        if (focusName == label) restore = button;
+                        actions.Children.Add(button);
+                    }
+                }
                 host.Children.Add(grid);
             }
+            restore?.Focus(FocusState.Keyboard);
             var status = C<TextBlock>("RouteEvidenceNotice");
             status.Text = notice ?? "";
             status.Visibility = notice is null ? Visibility.Collapsed : Visibility.Visible;

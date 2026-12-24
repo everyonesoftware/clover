@@ -9,6 +9,7 @@ internal data class OverviewRecoveryReport(val reply: OverviewReply?, val used: 
 internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancellation, discoveryOnly: Boolean = false,
     discover: () -> List<LanRecovery.Candidate>,
     probe: (SavedConnection, Boolean, AutomaticLanPath.Scope?, PairingCancellation) -> TrustedConnection.OverviewExchange,
+    allowCandidate: (SavedConnection) -> Boolean = { true },
     report: (OverviewRecoveryReport) -> Unit) {
     val evidence = linkedMapOf<SavedConnection, OverviewRouteHealth>()
     val ordered = saved.distinct().sortedBy { it.mode.ordinal }
@@ -56,7 +57,7 @@ internal fun recoverOverview(saved: List<SavedConnection>, cancel: PairingCancel
         val pending = PairingMode.entries.associateWith { ArrayDeque<Pair<SavedConnection, AutomaticLanPath.Scope?>>() }
         val queued = mutableSetOf<SavedConnection>()
         fun enqueue(route: SavedConnection, scope: AutomaticLanPath.Scope? = null) {
-            if (DeviceOverview.recoveryAddress(route) != null &&
+            if (DeviceOverview.recoveryAddress(route) != null && allowCandidate(route) &&
                 evidence[route] in listOf(null, OverviewRouteHealth.NEVER_VERIFIED) &&
                 queued.count { it.mode == route.mode } < ConnectionRecord.RECOVERY_LIMIT_PER_MODE && queued.add(route)) {
                 pending.getValue(route.mode).addLast(route to scope)

@@ -252,7 +252,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
 
     private async Task<(DeviceOverviewReply Reply, Action RequireLiveScope)> FetchRouteAsync(PairedDevice peer,
         Enrollment enrollment, ConnectionRoute route, X509Certificate2 identity, CancellationToken ct,
-        bool requireStored, PairingLanScope? source = null)
+        bool requireStored, PairingLanScope? source = null, bool manual = false)
     {
         var candidates = network.Current(route.Mode);
         if (source is { } exact) candidates = candidates.Where(e => e.Scope == exact).ToArray();
@@ -260,10 +260,12 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
         // The partial call has no production implementation and is erased in the shipping assembly.
         if (fixtureNetwork is not null) TranslateTestDestination(route, ref destination);
         bool strict = !requireStored || route.OverviewOnly;
-        using var socket = await ConnectAsync(destination, candidates, ct, strict).ConfigureAwait(false);
+        IPAddress? selectedAddress = null;
+        using var socket = await ConnectAsync(destination, candidates, ct, strict, (address, _) => selectedAddress = address,
+            () => RequireEnrollment(selectedAddress!)).ConfigureAwait(false);
         const string retired = "The selected overview transport was retired.";
         if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
-            remote.Port != DeviceOverviewWire.Port)
+            remote.Port != DeviceOverviewWire.Port || !remote.Address.Equals(selectedAddress))
             throw new IOException(retired);
         var bound = candidates.FirstOrDefault(endpoint => endpoint.Scope.Address.Equals(local.Address)) ?? throw new IOException(retired);
         bool ScopeLive() => InScope(bound, remote.Address, network.Current(route.Mode), strict);
@@ -278,11 +280,18 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
             bool scoped = ScopeLive();
             if (!scoped && !beforeTls) throw new IOException(retired);
             // Transport loss must not mask revoked enrollment or an explicitly retired saved route.
-            WithEnrollment(peer, (_, active) => active == enrollment && (!requireStored || listRoutes(peer).Routes.Contains(route))
-                ? true : throw new IOException("The overview enrollment or route was retired."));
+            if (!RequireEnrollment(remote.Address)) throw new IOException(retired);
             ct.ThrowIfCancellationRequested();
             if (!scoped) throw new ConnectionUnavailableException(retired);
         }
+
+        bool RequireEnrollment(IPAddress address) => WithEnrollment(peer, (current, active) =>
+        {
+            if (active != enrollment || requireStored && !listRoutes(peer).Routes.Contains(route))
+                throw new IOException("The overview enrollment or route was retired.");
+            return manual || !state.ReadIpPreferences(current, peer.Fingerprint, peer.NetworkId, active.Generation)
+                .Suppressed.Contains(strict ? route.Host : address.ToString());
+        });
     }
 
     static partial void TranslateTestDestination(ConnectionRoute route, ref ConnectionRoute destination);
@@ -298,7 +307,7 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
     }
 
     private async Task<TcpClient> ConnectAsync(ConnectionRoute route, IReadOnlyList<PairingEndpoint> candidates, CancellationToken ct, bool strict,
-        Action<IPAddress, PairingLanScope>? pathSelected = null)
+        Action<IPAddress, PairingLanScope>? pathSelected = null, Func<bool>? allowConnect = null)
     {
         try
         {
@@ -311,7 +320,10 @@ internal sealed partial class WindowsDeviceOverview(PairingState state, Func<Pai
                 return current.Select(e => e.Scope).ToArray();
             }
             return await PairingDiscovery.ConnectAsync(route.Host, Scopes, DeviceOverviewWire.Port,
-                TimeSpan.FromSeconds(4), ct, route.Mode, beforeConnect: strict ? scope => Scopes().Contains(scope) : null,
+                TimeSpan.FromSeconds(4), ct, route.Mode, beforeConnect: scope =>
+                {
+                    return (allowConnect?.Invoke() ?? true) && (!strict || Scopes().Contains(scope));
+                },
                 pathSelected: pathSelected).ConfigureAwait(false);
         }
         catch (Exception error) when (error is NoScopedPairingRouteException or SocketException or TimeoutException)

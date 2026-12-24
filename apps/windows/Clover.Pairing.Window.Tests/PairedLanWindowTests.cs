@@ -18,7 +18,7 @@ internal static class PairedLanWindowTests
             "The Devices list must keep the separate direct pair and show the automatically learned peer");
         view.Select(TestPairingView.PeersName, 2);
         Check(view.HasText("Direct LAN not verified") && !view.HasText("Hardware details") &&
-            !view.Actions().Any(a => a is "More device actions" or "Delete device" or "Retry routes" or "Refresh routes"),
+            !view.Actions().Any(a => a is "More device actions" or "Delete device" or "Add IP address" or "Retry routes" or "Refresh routes"),
             "An unchecked learned peer must have no pair-only hardware, route or deletion commands");
         Check(!view.IsEnabled("Pair"), "An unchecked learned device cannot initiate pairing");
         source.Set(new PairedLanDevice("100", "Learned PC", true, "TOWER"));

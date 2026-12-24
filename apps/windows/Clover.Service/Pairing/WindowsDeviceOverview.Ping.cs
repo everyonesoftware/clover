@@ -69,7 +69,8 @@ internal sealed partial class WindowsDeviceOverview
                 TimeSpan? roundTrip;
                 try
                 {
-                    using var socket = await ConnectAsync(destination, binding, budget.Token, strict: true).ConfigureAwait(false);
+                    using var socket = await ConnectAsync(destination, binding, budget.Token, strict: true,
+                        allowConnect: () => { RequirePath(); return true; }).ConfigureAwait(false);
                     AfterTestPingConnect();
                     if (socket.Client.LocalEndPoint is not IPEndPoint local || !local.Address.Equals(path.Endpoint.Scope.Address) ||
                         socket.Client.RemoteEndPoint is not IPEndPoint remote || !remote.Address.Equals(path.Remote) ||

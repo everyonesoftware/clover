@@ -154,6 +154,7 @@
             </Grid>
             <StackPanel x:Name="Details" Spacing="8" />
             <StackPanel x:Name="RouteEvidenceRows" Spacing="8" />
+            <TextBlock Text="Clover finds addresses automatically. Changes here apply only on this PC." TextWrapping="Wrap" Style="{StaticResource AddDeviceStatus}" />
             <TextBlock x:Name="RouteEvidenceNotice" TextWrapping="Wrap" Style="{StaticResource AddDeviceStatus}" Visibility="Collapsed" AutomationProperties.LiveSetting="Polite" />
             <Border x:Name="PeerPingPanel" Visibility="Collapsed" BorderThickness="0,1,0,0" BorderBrush="{ThemeResource TrayDivider}" Padding="0,12,0,0">
               <StackPanel Spacing="9">

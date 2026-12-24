@@ -53,6 +53,12 @@ if (args is ["--overview-surface"])
     await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
     return;
 }
+if (args is ["--manual-overview-ip"])
+{
+    await ManualOverviewIpTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
+    return;
+}
+await ManualOverviewIpTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 await DeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);
 await WindowsDeviceOverviewTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity, Environment.GetEnvironmentVariable("CLOVER_TEST_OVERVIEW_CASE"));
 await RouteRecoveryTests.RunAsync(hostIdentity, joinIdentity, CreateIdentity);

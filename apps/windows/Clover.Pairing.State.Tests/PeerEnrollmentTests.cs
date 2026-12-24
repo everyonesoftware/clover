@@ -13,6 +13,16 @@ internal static class PeerEnrollmentTests
         Require(Reopen().ListPeerEnrollments().Count == 0, "First run should not have peer enrollments.");
         Reopen().SavePeerEnrollment(peer, identity, default);
         Require(Reopen().ListPeerEnrollments().SequenceEqual([peer]), "Role-free peer enrollment must survive reopening.");
+        var generation = Reopen().WithPeerEnrollment(peer.Fingerprint, (_, active) => active)!.Value;
+        var bootstrap = new ConnectionRoute(PairingMode.Lan, "192.168.20.40", 48555);
+        Reopen().PublishPeerRoutes(peer, identity, generation, [bootstrap], default, () => { });
+        string preferences = Path.Combine(root, $"overview-ip-preferences-{generation:N}.json");
+        File.WriteAllBytes(preferences, JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            LocalFingerprint = identity.GetCertHashString(HashAlgorithmName.SHA256), PeerFingerprint = peer.Fingerprint,
+            Network = Guid.Empty, Generation = generation, Manual = Array.Empty<string>(), Suppressed = new[] { bootstrap.Host },
+        }));
+        Require(Reopen().ListPeerRoutes(peer.Fingerprint).Count == 0, "An enrollment-scoped removal must suppress the saved bootstrap address after reopening.");
         Require(Reopen().List().Count == 0 && !File.Exists(Path.Combine(root, "peers.json")), "Peer enrollment must not initialize legacy trust.");
         using (var reopened = Reopen().OpenIdentity(out var legacy))
             Require(legacy.Count == 0 && reopened.RawData.SequenceEqual(identity.RawData), "Role-free enrollment must not appear as legacy trust.");

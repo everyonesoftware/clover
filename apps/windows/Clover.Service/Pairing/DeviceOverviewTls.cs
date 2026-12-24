@@ -6,6 +6,8 @@ using System.Security.Cryptography.X509Certificates;
 
 namespace Clover.Service.Pairing;
 
+internal sealed class OverviewWrongPeerException() : AuthenticationException("The device at this address does not match the pairing.");
+
 internal sealed class HealthCompletionTimeoutException(OperationCanceledException cause)
     : OperationCanceledException("The peer replied, but the health exchange did not complete before the deadline.", cause);
 
@@ -30,6 +32,7 @@ internal static class DeviceOverviewTls
         deadline.CancelAfter(TimeSpan.FromSeconds(5));
         var token = deadline.Token;
         int sawCertificate = 0;
+        bool wrongPeer = false;
         using var tls = new SslStream(socket.GetStream());
         if (health) requireScope();
         token.ThrowIfCancellationRequested();
@@ -43,12 +46,15 @@ internal static class DeviceOverviewTls
                 RemoteCertificateValidationCallback = (_, cert, _, _) =>
                 {
                     Interlocked.Exchange(ref sawCertificate, 1);
-                    return cert is not null && Pin(cert) == pin;
+                    wrongPeer = cert is not null && Pin(cert) != pin;
+                    return cert is not null && !wrongPeer;
                 },
                 CertificateChainPolicy = ChainPolicy(), EnabledSslProtocols = Versions, ApplicationProtocols = health ? [V2] : [V2, V1],
                 AllowTlsResume = false, AllowRenegotiation = false,
             }, token).ConfigureAwait(false);
         }
+        catch (Exception error) when (wrongPeer && error is AuthenticationException or IOException)
+        { ct.ThrowIfCancellationRequested(); throw new OverviewWrongPeerException(); }
         catch (OperationCanceledException error) when (!ct.IsCancellationRequested && deadline.IsCancellationRequested && Volatile.Read(ref sawCertificate) == 0)
         { throw new ConnectionUnavailableException("The peer did not present a TLS identity before the deadline.", error); }
         catch (IOException error) when (Volatile.Read(ref sawCertificate) == 0 && error.InnerException is null or SocketException)

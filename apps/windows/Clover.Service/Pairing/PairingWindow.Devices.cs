@@ -30,12 +30,17 @@ internal sealed partial class PairingWindowController
         internal Action<ConnectionRoute>? RecoverOverview { get; set; }
         internal Action? RefreshOverviewForNetworkChange { get; set; }
         internal Action? RetirePing { get; set; }
+        internal Action? RetireIpEditor { get; set; }
+        internal Action? ReloadLegacyRoutes { get; set; }
 
         internal void RetireRead()
         {
             CancelOverviewRead();
             RetirePing?.Invoke();
             RetirePing = null;
+            RetireIpEditor?.Invoke();
+            RetireIpEditor = null;
+            ReloadLegacyRoutes = null;
             PauseOverview = ResumeOverview = RefreshOverviewRoutes = RefreshOverviewForNetworkChange = null;
             RecoverOverview = null;
         }
@@ -356,13 +361,18 @@ internal sealed partial class PairingWindowController
         bool readingRoutes = false, routesDirty = false, reached = false;
         ConnectionRoute? lastReachableRoute = null;
         ConnectionRoute? pendingRecovery = null;
+        CancellationTokenSource? editor = null;
+        Action? addIp = null;
+        var add = view.RouteAdd(() => addIp?.Invoke());
         var ping = SetupPing(page, peer, CurrentOverview);
         var retry = view.RouteRetry(OnCurrentPage(() =>
         {
             if (CurrentOverview() && !page.Confirming) overview?.RetryRoutes(peer);
         }));
+        addIp = () => OpenIpEditor(null, remove: false);
         page.RefreshOverviewRoutes = RefreshRoutes;
-        page.ResumeOverview = () => Request();
+        page.ResumeOverview = () => { UpdateRetry(); Request(); };
+        page.RetireIpEditor = () => editor?.Cancel();
         page.RefreshOverviewForNetworkChange = () =>
         {
             page.CancelOverviewRead();
@@ -387,6 +397,7 @@ internal sealed partial class PairingWindowController
         page.PauseOverview = () =>
         {
             page.RetirePing?.Invoke();
+            page.RetireIpEditor?.Invoke();
             pendingRecovery = null;
             reached = false;
             lastReachableRoute = null;
@@ -400,8 +411,47 @@ internal sealed partial class PairingWindowController
 
         void UpdateRetry()
         {
+            add.Enabled = overview is not null;
             retry.Enabled = overview is not null && page.OverviewRead is null;
             ping.Enabled = overview is not null;
+        }
+
+        void OpenIpEditor(string? previous, bool remove)
+        {
+            if (!CurrentOverview() || page.Confirming || editor is not null || overview is not { } surface) return;
+            var operation = editor = new CancellationTokenSource();
+            _ = EditAsync();
+
+            async Task EditAsync()
+            {
+                bool changed = false;
+                try
+                {
+                    changed = await view.EditPeerIpAsync(previous, remove,
+                        (address, ct) => surface.ChangeIpAsync(peer, previous, remove ? null : address ?? "", ct), operation.Token).ConfigureAwait(false);
+                }
+                finally
+                {
+                    post(() =>
+                    {
+                        editor = null;
+                        operation.Dispose();
+                        if (!CurrentOverview() || !ReferenceEquals(overview, surface)) return;
+                        if (changed)
+                        {
+                            page.CancelOverviewRead();
+                            page.RetirePing?.Invoke();
+                            lastReachableRoute = pendingRecovery = null;
+                            reached = false;
+                            add.Focus();
+                            view.SetPairedHardware("Reading hardware details…", null);
+                            Request(recheck: true);
+                            page.ReloadLegacyRoutes?.Invoke();
+                        }
+                        RefreshRoutes();
+                    });
+                }
+            }
         }
 
         void ScheduleCountdown(int remainingMs)
@@ -489,6 +539,7 @@ internal sealed partial class PairingWindowController
                 if (!CurrentDetail(page, peer, version)) return;
                 readingRoutes = false;
                 if (!ReferenceEquals(overview, surface)) { routesDirty = false; RefreshRoutes(); return; }
+                if (editor is not null) { routesDirty = false; return; }
                 page.CancelOverviewCheck();
                 if (CurrentOverview() && reached && lastReachableRoute is { } used &&
                     health.Observed.GetValueOrDefault((used.Mode, used.Host)) == RouteEvidence.Unavailable)
@@ -505,7 +556,7 @@ internal sealed partial class PairingWindowController
                 if (saved is not null)
                 {
                     var routes = saved.Routes.Where(r => r.Mode == PairingMode.Lan).DistinctBy(r => r.Host).ToArray();
-                    if (routes.Length == 0) rows.Add(new("LAN", null, "Never verified", RouteEvidence.NeverVerified));
+                    if (routes.Length == 0) rows.Add(new("LAN", null, "No saved IP addresses.", RouteEvidence.NeverVerified));
                     foreach (var route in routes)
                     {
                         var evidence = health.Observed.GetValueOrDefault((PairingMode.Lan, route.Host));
@@ -523,7 +574,12 @@ internal sealed partial class PairingWindowController
                             _ => "Saved · Not checked this session",
                         };
                         if (!checking && lost && seconds > 0) countdown = true;
-                        rows.Add(new("LAN", route.Host, status, evidence));
+                        bool ip = System.Net.IPAddress.TryParse(route.Host, out var parsed) && route.Host == parsed.ToString() &&
+                            PairingLanScope.TryCreate(parsed, 31, 1, out _);
+                        rows.Add(new("LAN", route.Host, status, evidence,
+                            saved.ManualIps?.Contains(route.Host) == true ? "Manual" : "Automatic",
+                            ip ? () => OpenIpEditor(route.Host, remove: false) : null,
+                            ip ? () => OpenIpEditor(route.Host, remove: true) : null));
                     }
                 }
                 string? note = saved is null ? "Couldn’t read routes for this device." : health.Searching
@@ -731,18 +787,26 @@ internal sealed partial class PairingWindowController
             });
         }, PairingArea.DetailCommands);
         remove.Visible = add.Enabled = refresh.Enabled = test.Enabled = remove.Enabled = false;
+        int routeLoad = 0;
+        page.ReloadLegacyRoutes = () => _ = LoadAsync();
         _ = LoadAsync();
 
         async Task LoadAsync()
         {
+            int load = ++routeLoad;
             PeerRoutes? saved = null;
             try { saved = await Task.Run(() => pairing.ListRoutes(peer)).ConfigureAwait(false); }
             catch { /* The peer or local state may have changed; do not present stale routes. */ }
             post(() =>
             {
-                if (!CurrentDetail(page, peer, version)) return;
+                if (load != routeLoad || !CurrentDetail(page, peer, version)) return;
+                var selected = list.SelectedIndex >= 0 && list.SelectedIndex < displayed.Count ? displayed[list.SelectedIndex] : null;
+                list.Clear();
+                displayed.Clear();
                 if (saved is null)
                 {
+                    canAdd = false;
+                    list.Visible = list.Enabled = add.Enabled = refresh.Enabled = test.Enabled = remove.Enabled = remove.Visible = false;
                     status.Text = "Couldn't read routes for this device. Refresh to try again.";
                     return;
                 }
@@ -754,7 +818,7 @@ internal sealed partial class PairingWindowController
                 canAdd = saved.CanAdd;
                 add.Enabled = refresh.Enabled = canAdd;
                 test.Enabled = remove.Enabled = list.Enabled = list.Visible = remove.Visible = displayed.Count > 0;
-                if (displayed.Count > 0) list.SelectedIndex = 0;
+                if (displayed.Count > 0) list.SelectedIndex = Math.Max(0, displayed.IndexOf(selected!));
                 status.Text = !canAdd ? "Delete this pairing and pair again with current versions to add routes."
                     : displayed.Count == 0 ? "No routes from this PC." : "";
             });

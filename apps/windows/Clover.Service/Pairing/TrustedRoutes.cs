@@ -10,7 +10,9 @@ internal sealed record ConnectionRoute(PairingMode Mode, string Host, int Port)
     public bool OverviewOnly { get; init; }
 }
 internal sealed record CoordinatorRoutes(TrustRecord Coordinator, IReadOnlyList<ConnectionRoute> Routes);
-internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd);
+internal sealed record PeerRoutes(IReadOnlyList<ConnectionRoute> Routes, bool CanAdd, IReadOnlyList<string>? ManualIps = null);
+
+internal sealed class OverviewIpException(string message) : IOException(message);
 
 // Overview verification proves its own ALPN and port, not a temporary check.
 internal static class RecoveredRoutes
@@ -42,16 +44,15 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
     private sealed record SavedRoutes(string LocalFingerprint, string CoordinatorFingerprint, Guid Network, ConnectionRoute[] Routes);
     internal CoordinatorRoutes List()
     {
-        using var identity = OpenCoordinator(out var peer, out var generation);
-        return new(peer, Active(Read(identity, peer, generation)));
+        using var identity = OpenCoordinator(out var peer, out _);
+        return new(peer, ListForPeer(peer).Routes);
     }
 
-    internal IReadOnlyList<ConnectionRoute> List(TrustRecord peer) => state.WithPeer(peer, (identity, current, generation) =>
-        Active(Read(identity, current, generation)));
+    internal IReadOnlyList<ConnectionRoute> List(TrustRecord peer) => ListForPeer(peer).Routes;
 
     internal PeerRoutes ListForPeer(TrustRecord peer) => state.WithPeer(peer, (identity, current, generation) =>
-        new PeerRoutes(Active(Read(identity, current, generation)), SupportsRoutes(current, generation)));
-    private static ConnectionRoute[] Active(ConnectionRoute[] routes) => routes.Where(r => r.Mode == PairingMode.Lan).ToArray();
+        state.ReadIpPreferences(identity, current.Fingerprint, current.NetworkId, generation)
+            .Apply(Read(identity, current, generation), SupportsRoutes(current, generation)));
 
     private static bool SupportsRoutes(TrustRecord peer, Guid? generation) => peer.IsCoordinator || generation.HasValue;
 
@@ -62,7 +63,8 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         Guid? generation, CancellationToken ct, PairingEndpoint? selected = null)
     {
         await VerifyAsync(route, identity, peer, generation, ct, selected).ConfigureAwait(false);
-        PublishVerified(new[] { route }, identity, peer, generation, ct);
+        PublishVerified(new[] { route }, identity, peer, generation, ct,
+            () => state.ReadIpPreferences(identity, peer.Fingerprint, peer.NetworkId, generation).RequireAutomatic(route.Host));
     }
 
     internal async Task VerifyAsync(ConnectionRoute route, X509Certificate2 identity, TrustRecord peer,
@@ -71,26 +73,33 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         ct.ThrowIfCancellationRequested();
         if (route.Mode != PairingMode.Lan) throw new PairingEndpointException("Only local network connections are supported.");
         if (!SupportsRoutes(peer, generation)) throw new PairingEndpointException(OlderPairingNotice);
-        if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
+        state.WithPeer(peer, (active, current, currentGeneration) =>
+        {
+            if (currentGeneration != generation || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
+            state.ReadIpPreferences(active, current.Fingerprint, current.NetworkId, currentGeneration).RequireAutomatic(route.Host);
+            return true;
+        });
         await check(route, selected, identity, peer, ct).ConfigureAwait(false);
     }
 
-    internal void PublishVerified(IReadOnlyCollection<ConnectionRoute> verified, X509Certificate2 identity, TrustRecord peer,
+    internal int PublishVerified(IReadOnlyCollection<ConnectionRoute> verified, X509Certificate2 identity, TrustRecord peer,
         Guid? generation, CancellationToken ct, Action? requireScope = null)
     {
-        state.WithPeer(peer, (active, current, activeGeneration) =>
+        return state.WithPeer(peer, (active, current, activeGeneration) =>
         {
             if (generation != activeGeneration || Fingerprint(active) != Fingerprint(identity)) throw ChangedPeer();
             ct.ThrowIfCancellationRequested();
             if (verified.Any(route => route.Mode != PairingMode.Lan)) throw new InvalidDataException("Invalid verified LAN route.");
+            var preferences = state.ReadIpPreferences(active, current.Fingerprint, current.NetworkId, activeGeneration);
+            verified = verified.Where(route => !preferences.Suppressed.Contains(route.Host)).ToArray();
             if (verified.Count == 0)
             {
                 requireScope?.Invoke();
-                return true;
+                return 0;
             }
             var saved = Read(active, current, activeGeneration);
             Publish(active, current, activeGeneration, verified.Aggregate(saved, (kept, route) => RecoveredRoutes.Prefer(route, kept)), ct, requireScope);
-            return true;
+            return verified.Count;
         });
     }
 
@@ -101,6 +110,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
             throw ChangedPeer();
         if (!RecoveredRoutes.Valid(verified)) throw new InvalidDataException("Invalid verified overview route.");
         ct.ThrowIfCancellationRequested();
+        state.ReadIpPreferences(active, current.Fingerprint, current.NetworkId, currentGeneration).RequireAutomatic(verified.Host);
         var saved = Read(active, current, currentGeneration);
         var updated = RecoveredRoutes.Prefer(verified, saved);
         if (!saved.SequenceEqual(updated)) Publish(active, current, currentGeneration, updated, ct, requireScope);
@@ -117,9 +127,7 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
         var parsed = PairingDiscovery.ParseManualAddress(address, port, mode);
         var route = new ConnectionRoute(mode, parsed.Host, parsed.Port);
         using var identity = OpenCoordinator(out var peer, out var generation);
-        var saved = Read(identity, peer, generation);
-        await check(route, endpoint, identity, peer, ct).ConfigureAwait(false);
-        Write(identity, peer, generation, RecoveredRoutes.Prefer(route, saved), ct);
+        await CheckAndSaveAsync(route, identity, peer, generation, ct, endpoint).ConfigureAwait(false);
         return route;
     }
 
@@ -140,15 +148,19 @@ internal sealed class TrustedRoutes(string directory, PairingState state,
 
     private async Task<ConnectionRoute> TestAsync(X509Certificate2 identity, TrustRecord peer, Guid? generation, CancellationToken ct)
     {
-        var routes = Active(Read(identity, peer, generation)).Where(route => !route.OverviewOnly).ToArray();
+        var routes = state.WithPeer(peer, (active, current, currentGeneration) => currentGeneration != generation || Fingerprint(active) != Fingerprint(identity)
+            ? throw ChangedPeer() : state.ReadIpPreferences(active, current.Fingerprint, current.NetworkId, currentGeneration)
+                .Apply(Read(active, current, currentGeneration), false).Routes.Where(route => !route.OverviewOnly).ToArray());
         if (routes.Length == 0) throw new ConnectionUnavailableException("No connections are saved. Add a connection first.");
         foreach (var route in routes)
         {
             ct.ThrowIfCancellationRequested();
+            if (!ListForPeer(peer).Routes.Contains(route)) continue;
             try { await check(route, null, identity, peer, ct).ConfigureAwait(false); }
             catch (ConnectionUnavailableException) { continue; }
             ct.ThrowIfCancellationRequested();
             if (!IsCurrent(identity, peer, generation)) throw ChangedPeer();
+            if (!ListForPeer(peer).Routes.Contains(route)) continue;
             return route;
         }
         ct.ThrowIfCancellationRequested();

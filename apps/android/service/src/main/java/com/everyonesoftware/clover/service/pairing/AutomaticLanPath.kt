@@ -116,7 +116,10 @@ internal class AutomaticLanPath(private val connectivity: ConnectivityManager, p
     }
 
     @RequiresApi(29)
-    fun monitorIngress(selected: Scope, remote: InetAddress, lost: () -> Unit): AutoCloseable {
+    fun monitorIngress(selected: Scope, remote: InetAddress, lost: () -> Unit): AutoCloseable = monitorPath(selected, remote, lost)
+
+    @RequiresApi(29)
+    fun monitorPath(selected: Scope, remote: InetAddress, lost: () -> Unit): AutoCloseable {
         val ready = CompletableFuture<Boolean>()
         val subscription = try {
             monitor(selected, remote, { ready.complete(true) }, { ready.complete(false); lost() })

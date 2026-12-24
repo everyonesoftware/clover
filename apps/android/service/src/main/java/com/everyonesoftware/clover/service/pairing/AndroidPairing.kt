@@ -63,10 +63,80 @@ internal class AndroidPairing(context: Context) {
     private fun currentPin() = currentIdentity().fingerprint
 
     fun routes(peer: PairingPeer): List<SavedConnection> {
-        if (!peer.isRoleFree) return connections.read(knownCoordinator(peer).first)
+        if (!peer.isRoleFree) return connections.readTrustedRoutes(knownCoordinator(peer).first)
         val enrollment = peerTrust.enrollment(peer, ::currentPin)
         if (enrollment.generation == null) return emptyList()
-        return peerTrust.withCurrent(enrollment, ::currentPin) { connections.readPeer(enrollment) }
+        return peerTrust.withCurrent(enrollment, ::currentPin) { connections.readOverviewRoutes(enrollment) }
+    }
+
+    fun peerIps(peer: PairingPeer): PeerIpSnapshot {
+        val identity = currentIdentity()
+        val enrollment = overviewEnrollment(peer, identity)
+        return withOverviewEnrollment(enrollment, identity) { connections.readOverviewIps(enrollment) }
+    }
+
+    @TargetApi(29)
+    fun changePeerIp(enrollment: PairingEnrollment, old: String?, new: String?, session: ForegroundOverview,
+        cancel: PairingCancellation): PeerIpSnapshot {
+        if (Build.VERSION.SDK_INT < 29 || !session.isOpen) throw PeerIpEditError(PeerIpProblem.CHANGED)
+        val identity = currentIdentity()
+        val remote = new?.let { overviewIpAddress(it) ?: throw PeerIpEditError(PeerIpProblem.INVALID) }
+        fun <T> enrolled(body: () -> T): T = try { withOverviewEnrollment(enrollment, identity, body) }
+        catch (_: ConnectionRejected) { throw PeerIpEditError(PeerIpProblem.CHANGED) }
+        fun current() {
+            cancel.check()
+            if (!session.isOpen) throw PeerIpEditError(PeerIpProblem.CHANGED)
+        }
+        enrolled { current(); connections.checkOverviewIpChange(enrollment, old, new) }
+        val scope = remote?.let { address ->
+            automaticLan.select(address)?.takeUnless { it.network in overviewBlocked }
+                ?: throw PeerIpEditError(PeerIpProblem.OFF_LINK)
+        }
+        fun livePath() {
+            current()
+            if (remote != null && (scope == null || scope.network in overviewBlocked || automaticLan.select(remote) != scope)) {
+                throw PeerIpEditError(PeerIpProblem.OFF_LINK)
+            }
+        }
+        fun commit() = enrolled {
+            connections.changeOverviewIp(enrollment, old, new, cancel) { publish ->
+                session.publish { livePath(); publish() }
+            }
+        }
+        fun updateHealth() = session.routeHealth.addressesChanged(enrollment.peer.fingerprint, old.takeUnless { it == new })
+        if (remote == null || scope == null) return commit().also { updateHealth() }
+        // The connector owns the socket monitor. Keep a separate exact-path observation
+        // until the preference rename, so a path loss during staging cannot publish.
+        val watch = try { automaticLan.monitorPath(scope, remote) { cancel.networkLost(PeerIpEditError(PeerIpProblem.OFF_LINK)) } }
+        catch (_: ConnectionRejected) { throw PeerIpEditError(PeerIpProblem.OFF_LINK) }
+        val result = watch.use {
+            val target = overviewIpRoute(checkNotNull(new)).target()
+            val key = identity.keyManager()
+            try {
+                cancel.withChild { attempt ->
+                    fun recheck() = enrolled { livePath(); attempt.check(); attempt.checkNetwork() }
+                    val reply = connectTrusted(target, attempt, DeviceOverview.DEADLINE_MS, exactLan = scope,
+                        beforeDial = ::recheck) { socket, _, path, verification ->
+                        recheck()
+                        TrustedConnection.overview(socket, key, identity.certificate, enrollment.peer, attempt, verification) {
+                            recheck()
+                            path()
+                        }
+                    }
+                    attempt.checkNetwork()
+                    if (reply == OverviewReply.SharingOff) throw ConnectionRejected()
+                }
+            } catch (_: ConnectionUnavailable) {
+                livePath()
+                throw PeerIpEditError(PeerIpProblem.UNREACHABLE)
+            } catch (_: ConnectionRejected) {
+                livePath()
+                throw PeerIpEditError(PeerIpProblem.REJECTED)
+            }
+            commit()
+        }
+        updateHealth()
+        return result
     }
 
     @TargetApi(29)
@@ -78,7 +148,8 @@ internal class AndroidPairing(context: Context) {
         var reply: OverviewReply? = null
         TrustedConnection.check(saved, cancellation) { route, attempt ->
             val target = overviewTarget(route) ?: throw ConnectionUnavailable()
-            connectTrusted(target, attempt, DeviceOverview.DEADLINE_MS) { socket, _, path, verification ->
+            connectTrusted(target, attempt, DeviceOverview.DEADLINE_MS, remoteAllowed = { requireOverviewIp(enrollment, it) }) {
+                socket, _, path, verification ->
                 fun recheck() = withOverviewEnrollment(enrollment, identity) {
                     if (route !in overviewRoutes(enrollment)) throw ConnectionRejected()
                     attempt.check()
@@ -109,7 +180,7 @@ internal class AndroidPairing(context: Context) {
         val key = identity.keyManager()
         // A damaged recovery record must not make previously installed manual routes unusable.
         fun learned() = learnedOverviewRoutes(enrollment)
-        fun saved() = (learned() + overviewRoutes(enrollment).map { it.copy(port = DeviceOverview.PORT) }).distinct()
+        fun saved() = healthRoutes(enrollment)
         val initial = withOverviewEnrollment(enrollment, identity, ::saved)
         fun current() {
             cancellation.check()
@@ -118,7 +189,8 @@ internal class AndroidPairing(context: Context) {
         current()
         // Maintenance starts a new scoped discovery request, not a fallback from a rejected saved route.
         // The old address may now belong to someone else. Only independently observed addresses qualify.
-        recoverOverview(initial, cancellation, discoveryOnly = discoveryOnly, discover = {
+        recoverOverview(initial, cancellation, discoveryOnly = discoveryOnly,
+            allowCandidate = { connections.overviewRouteAllowed(enrollment, it.host) }, discover = {
             current()
             withOverviewEnrollment(enrollment, identity) {}
             cancellation.awaitUntil(session.lanRecovery, 700)
@@ -126,18 +198,23 @@ internal class AndroidPairing(context: Context) {
                 .orEmpty()
         }, probe = { route, candidate, exactLan, attempt ->
             current()
-            withOverviewEnrollment(enrollment, identity) { attempt.check() }
+            fun checkRoute() = withOverviewEnrollment(enrollment, identity) {
+                attempt.check()
+                if (!connections.overviewRouteAllowed(enrollment, route.host) || (!candidate && route !in saved())) {
+                    throw ConnectionRejected()
+                }
+            }
+            checkRoute()
             val target = overviewTarget(route) ?: throw ConnectionUnavailable()
             val lan = exactLan ?: target.address?.let { automaticLan.select(it) ?: throw ConnectionUnavailable() }
             connectTrusted(target, attempt, DeviceOverview.DEADLINE_MS, exactLan = lan, beforeDial = {
                 current()
-                withOverviewEnrollment(enrollment, identity) { attempt.check() }
-            }) { socket, remote, path, verification ->
+                checkRoute()
+            }, remoteAllowed = { requireOverviewIp(enrollment, it) }) { socket, remote, path, verification ->
                 fun check() {
                     current()
-                    attempt.check()
+                    checkRoute()
                     path()
-                    if (!candidate && route !in saved()) throw ConnectionRejected()
                 }
                 val exchange = TrustedConnection.overviewWithOffers(socket, key, identity.certificate, enrollment.peer,
                     attempt, verification, requireRecovery = candidate) { withOverviewEnrollment(enrollment, identity, ::check) }
@@ -147,7 +224,7 @@ internal class AndroidPairing(context: Context) {
                     try {
                         withOverviewEnrollment(enrollment, identity) {
                             // Do not turn a removable explicit route into an undeletable duplicate.
-                            val explicit = overviewRoutes(enrollment).any { it.copy(port = DeviceOverview.PORT) == route }
+                            val explicit = route in saved() && route !in learned()
                             if ((candidate && !explicit) || route in learned()) {
                                 connections.recover(enrollment, route, attempt) { commit ->
                                     session.publish { check(); commit() }
@@ -175,15 +252,17 @@ internal class AndroidPairing(context: Context) {
         if (enrollment.peer.isRoleFree) peerTrust.withCurrent(enrollment, { requireSessionIdentity(identity).fingerprint }, body)
         else trust.withCurrent(enrollment, { requireSessionIdentity(identity) }, body)
 
-    private fun overviewRoutes(enrollment: PairingEnrollment): List<SavedConnection> =
-        if (enrollment.peer.isRoleFree) connections.readPeer(enrollment) else connections.read(enrollment)
+    private fun overviewRoutes(enrollment: PairingEnrollment): List<SavedConnection> = connections.readOverviewRoutes(enrollment)
+
+    private fun requireOverviewIp(enrollment: PairingEnrollment, remote: InetAddress) {
+        if (!connections.overviewRouteAllowed(enrollment, checkNotNull(remote.hostAddress))) throw ConnectionRejected()
+    }
 
     private fun learnedOverviewRoutes(enrollment: PairingEnrollment): List<SavedConnection> =
         try { connections.readRecovery(enrollment) } catch (_: IOException) { emptyList() }
 
     private fun healthRoutes(enrollment: PairingEnrollment) =
-        (learnedOverviewRoutes(enrollment) + overviewRoutes(enrollment).map { it.copy(port = DeviceOverview.PORT) })
-            .filter { it.mode == PairingMode.LAN }.distinct()
+        overviewRoutes(enrollment).filter { it.mode == PairingMode.LAN }.map { it.copy(port = DeviceOverview.PORT) }
 
     @TargetApi(29)
     fun ping(peer: PairingPeer, session: ForegroundOverview, cancel: PairingCancellation, update: (PingProgress) -> Unit) {
@@ -226,7 +305,7 @@ internal class AndroidPairing(context: Context) {
         // removal or replacement retires this run, even if the replacement has the same host.
         fun saved() = localEnrollment {
             withOverviewEnrollment(enrollment, identity) {
-                (learnedOverviewRoutes(enrollment) + overviewRoutes(enrollment)).filter { it.mode == PairingMode.LAN }.distinct()
+                overviewRoutes(enrollment).filter { it.mode == PairingMode.LAN }
             }
         }
         val candidates = saved()
@@ -240,7 +319,8 @@ internal class AndroidPairing(context: Context) {
                             val resolved = if (target.address != null) {
                                 automaticLan.select(target.address)?.let { target.address to it }
                             } else try { resolveOverviewLan(target, choice) } catch (_: ConnectionUnavailable) { null }
-                            resolved?.takeUnless { (_, scope) -> scope.network in overviewBlocked }
+                            resolved?.takeUnless { (remote, scope) -> scope.network in overviewBlocked ||
+                                !connections.overviewRouteAllowed(enrollment, checkNotNull(remote.hostAddress)) }
                                 ?.let { (remote, scope) -> route to RouteHealthPath(remote, scope) }
                         }
                     }
@@ -253,7 +333,8 @@ internal class AndroidPairing(context: Context) {
         return { sample ->
             fun recheck() {
                 if (!session.isOpen || scoped.scope.network in overviewBlocked ||
-                    automaticLan.select(scoped.remote) != scoped.scope || route !in saved()) throw PingRouteRetired()
+                    automaticLan.select(scoped.remote) != scoped.scope || route !in saved() ||
+                    !connections.overviewRouteAllowed(enrollment, checkNotNull(scoped.remote.hostAddress))) throw PingRouteRetired()
             }
             recheck()
             val verification = ConnectionVerification(diagnostic = true)
@@ -383,12 +464,14 @@ internal class AndroidPairing(context: Context) {
             searching: Boolean = false, rows: Map<SavedConnection, OverviewRouteHealth> = evidence) =
             withOverviewEnrollment(enrollment, identity) {
                 cancel.check()
+                val currentRoutes = routes().toSet()
+                if (route != null && route !in currentRoutes) throw ConnectionRejected()
                 session.publish {
-                    if (route != null && route !in routes()) throw ConnectionRejected()
                     if (path != null && (path.scope.network in overviewBlocked || automaticLan.select(path.remote) != path.scope)) {
                         throw ConnectionRejected()
                     }
-                    publish(RouteHealthResult(route, path, rows.map { (key, health) -> OverviewRouteEvidence(key, health) },
+                    publish(RouteHealthResult(route, path, rows.filterKeys { it in currentRoutes }
+                        .map { (key, health) -> OverviewRouteEvidence(key, health) },
                         reply, searching))
                 }
             }
@@ -425,7 +508,8 @@ internal class AndroidPairing(context: Context) {
                         if (!session.isOpen || route !in routes()) throw ConnectionRejected()
                         child.check()
                     }
-                    connectTrusted(target, child, DeviceOverview.DEADLINE_MS, exactLan = exact, beforeDial = ::recheckRoute) {
+                    connectTrusted(target, child, DeviceOverview.DEADLINE_MS, exactLan = exact, beforeDial = ::recheckRoute,
+                        remoteAllowed = { requireOverviewIp(enrollment, it) }) {
                         socket, remote, current, verify ->
                         TrustedConnection.health(socket, key, identity.certificate, enrollment.peer, child, verify) {
                             recheckRoute()
@@ -657,7 +741,7 @@ internal class AndroidPairing(context: Context) {
             probe = { route, child ->
                 try {
                     checkControl()
-                    verifiedScopes[route] = probePeerRoute(control, enrollment.peer, identity, route, child)
+                    verifiedScopes[route] = probePeerRoute(control, enrollment, identity, route, child)
                     current()
                 } catch (error: ConnectionRejected) {
                     throw error
@@ -668,9 +752,9 @@ internal class AndroidPairing(context: Context) {
                 }
             },
             checkControl = ::checkControl)
-        val live = result.verified.filter { verifiedScopes[it]?.invoke() == true }
-        if (live.isNotEmpty()) peerTrust.withCurrent(enrollment, ::currentPin) {
-            connections.savePeer(enrollment, phase, live) {
+        if (result.verified.isNotEmpty()) peerTrust.withCurrent(enrollment, ::currentPin) {
+            val live = result.verified.filter { verifiedScopes[it]?.invoke() == true }
+            if (live.isNotEmpty()) connections.savePeer(enrollment, phase, live) {
                 checkControl()
                 if (live.any { verifiedScopes[it]?.invoke() != true }) throw ConnectionUnavailable()
             }
@@ -678,14 +762,15 @@ internal class AndroidPairing(context: Context) {
     }
 
     @TargetApi(29)
-    private fun probePeerRoute(control: PeerLanRouteControl, peer: PairingPeer, identity: DeviceIdentity, route: SavedConnection,
+    private fun probePeerRoute(control: PeerLanRouteControl, enrollment: PairingEnrollment, identity: DeviceIdentity, route: SavedConnection,
         cancellation: PairingCancellation): () -> Boolean {
         val target = route.target()
         val scope = selectPeerProbeScope(route, control.remote, automaticLan::select, control.binding::matches)
-        val isLive = { automaticLan.select(control.remote) == scope }
-        connectTrusted(target, cancellation, TrustedConnection.ROUTE_DEADLINE_MS, exactLan = scope) { socket, _, _, verification ->
+        val isLive = { connections.overviewRouteAllowed(enrollment, route.host) && automaticLan.select(control.remote) == scope }
+        connectTrusted(target, cancellation, TrustedConnection.ROUTE_DEADLINE_MS, exactLan = scope,
+            remoteAllowed = { requireOverviewIp(enrollment, it) }) { socket, _, _, verification ->
             if (socket.localAddress != control.binding.local || !isLive()) throw ConnectionUnavailable()
-            TrustedConnection.authenticate(socket, identity.keyManager(), identity.certificate, peer, cancellation, verification)
+            TrustedConnection.authenticate(socket, identity.keyManager(), identity.certificate, enrollment.peer, cancellation, verification)
         }
         if (!isLive()) throw ConnectionUnavailable()
         return isLive
@@ -696,8 +781,9 @@ internal class AndroidPairing(context: Context) {
             require(target.offer == null)
             val (stored, identity) = knownCoordinator(peer)
             val route = SavedConnection(target.mode, target.host, target.port)
-            cancellation.withChild { child -> probe(stored.peer, identity, route, child) }
+            cancellation.withChild { child -> probe(stored, identity, route, child) }
             trust.withCurrent(stored, ::currentIdentity) {
+                if (!connections.overviewRouteAllowed(stored, route.host)) throw ConnectionRejected()
                 connections.update(stored, cancellation) { current -> current.filterNot { it.mode == route.mode } + route }
             }
             route
@@ -722,9 +808,9 @@ internal class AndroidPairing(context: Context) {
 
     fun checkConnection(peer: PairingPeer, cancellation: PairingCancellation): SavedConnection = withConnectionAdmission {
         val (stored, identity) = knownCoordinator(peer)
-        TrustedConnection.check(connections.read(stored), cancellation) { route, child ->
+        TrustedConnection.check(connections.readTrustedRoutes(stored), cancellation) { route, child ->
             trust.withCurrent(stored, ::currentIdentity) { child.check() }
-            probe(stored.peer, identity, route, child)
+            probe(stored, identity, route, child)
             trust.withCurrent(stored, ::currentIdentity) { child.check() }
         }
     }
@@ -734,9 +820,10 @@ internal class AndroidPairing(context: Context) {
         withConnectionAdmission {
             require(target.offer == null && target.port != AutomaticRouteSetup.PORT)
             val (enrollment, identity) = knownCoordinator(peer)
-            val saved = connections.read(enrollment)
+            val saved = connections.readTrustedRoutes(enrollment)
             val result = cancellation.withChild { child ->
-                connectTrusted(target, child, TrustedConnection.REFRESH_DEADLINE_MS) { socket, remote, path, verify ->
+                connectTrusted(target, child, TrustedConnection.REFRESH_DEADLINE_MS,
+                    remoteAllowed = { requireOverviewIp(enrollment, it) }) { socket, remote, path, verify ->
                     TrustedConnection.refresh(socket, identity.keyManager(), identity.certificate,
                         enrollment.peer, child, verify) { input, output ->
                         path()
@@ -773,7 +860,7 @@ internal class AndroidPairing(context: Context) {
         val control = port != AutomaticRouteSetup.PORT
         val completed = CompletableFuture<AutomaticRouteSetup.Exchange>()
         val listener = if (!control) openCheckListener(mode, remote, port, stored, identity, cancellation, allowed) else {
-            val saved = connections.read(stored)
+            val saved = connections.readTrustedRoutes(stored)
             val responder = TrustedConnection.Responder(identity.keyManager(serveChecks = true), identity.certificate, stored.peer)
             openScopedListener(mode, remote, port, live = allowed, control = true) respond@{ socket, withPath ->
                 if (completed.isDone) return@respond
@@ -815,8 +902,9 @@ internal class AndroidPairing(context: Context) {
     private fun publishRoutes(enrollment: PairingEnrollment, cancellation: PairingCancellation, verified: List<SavedConnection>) {
         trust.withCurrent(enrollment, ::currentIdentity) {
             cancellation.check()
-            if (verified.isNotEmpty()) connections.update(enrollment, cancellation) { previous ->
-                previous.filter { old -> verified.none { it.mode == old.mode } } + verified
+            val allowed = verified.filter { connections.overviewRouteAllowed(enrollment, it.host) }
+            if (allowed.isNotEmpty()) connections.update(enrollment, cancellation) { previous ->
+                previous.filter { old -> allowed.none { it.mode == old.mode } } + allowed
             }
         }
     }
@@ -858,10 +946,11 @@ internal class AndroidPairing(context: Context) {
     }
 
     @TargetApi(29)
-    private fun probe(peer: PairingPeer, identity: DeviceIdentity, route: SavedConnection, cancellation: PairingCancellation) =
-        connectTrusted(route.target(), cancellation, TrustedConnection.ROUTE_DEADLINE_MS) {
+    private fun probe(enrollment: PairingEnrollment, identity: DeviceIdentity, route: SavedConnection, cancellation: PairingCancellation) =
+        connectTrusted(route.target(), cancellation, TrustedConnection.ROUTE_DEADLINE_MS,
+            remoteAllowed = { requireOverviewIp(enrollment, it) }) {
             socket, _, _, verification ->
-        TrustedConnection.authenticate(socket, identity.keyManager(), identity.certificate, peer, cancellation, verification)
+        TrustedConnection.authenticate(socket, identity.keyManager(), identity.certificate, enrollment.peer, cancellation, verification)
     }
 
     @TargetApi(29)
@@ -869,14 +958,16 @@ internal class AndroidPairing(context: Context) {
         exactLan: AutomaticLanPath.Scope? = null,
         beforeDial: () -> Unit = {},
         verification: ConnectionVerification = ConnectionVerification(),
+        remoteAllowed: (InetAddress) -> Unit = {},
         operation: (Socket, InetAddress, () -> Unit, ConnectionVerification) -> T): T {
         return Socket(Proxy.NO_PROXY).use { socket ->
             cancellation.run(socket, timeout, verification::timedOut) {
                 fun exchange(remote: InetAddress, local: InetAddress, checkPath: () -> Unit): T {
+                    fun check() { remoteAllowed(remote); checkPath() }
                     try {
                         socket.bind(InetSocketAddress(local, 0))
                         beforeDial()
-                        checkPath()
+                        check()
                         verification.dialing()
                         socket.connect(InetSocketAddress(remote, target.port), timeout.toInt())
                     } catch (_: SocketException) {
@@ -884,10 +975,10 @@ internal class AndroidPairing(context: Context) {
                     } catch (_: SocketTimeoutException) {
                         throw verification.timedOut()
                     }
-                    checkPath()
+                    check()
                     socket.soTimeout = timeout.toInt()
-                    return operation(socket, remote, checkPath, verification).also {
-                        checkPath()
+                    return operation(socket, remote, ::check, verification).also {
+                        check()
                         cancellation.check()
                     }
                 }
@@ -1040,7 +1131,7 @@ internal class AndroidPairing(context: Context) {
     private fun routeProbe(enrollment: PairingEnrollment, identity: DeviceIdentity): (SavedConnection, PairingCancellation) -> Unit =
         { route, child ->
             trust.withCurrent(enrollment, ::currentIdentity) { child.check() }
-            probe(enrollment.peer, identity, route, child)
+            probe(enrollment, identity, route, child)
         }
 
     @TargetApi(29)

@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Clover · Device IP addresses</title>
+<style>
+:root{color-scheme:dark;background:#151917;color:#eaf3f8;font:15px/1.45 'Segoe UI',sans-serif;--muted:#b5c1ba;--line:#3c4840;--accent:#ace0ba;--scale:.5;--phone-w:195px;--phone-h:433.3333px}*{box-sizing:border-box}body{margin:0}button,input,select{font:inherit;color:inherit}button,select{cursor:pointer}button{border:1px solid var(--edge,#47564c);border-radius:6px;background:var(--button,#303b33);padding:6px 12px;min-height:34px;font-weight:600}button:hover{filter:brightness(1.18)}button:disabled{cursor:wait;opacity:.7}button:focus-visible,select:focus-visible,input:focus-visible{outline:2px solid var(--accent);outline-offset:3px}p,h1,h2,h3,h4{margin:0}[hidden]{display:none!important}svg{display:inline-block;width:20px;height:20px;vertical-align:middle;flex:none}.brand svg{width:24px;height:24px}.viewer{max-width:1390px;margin:auto;padding:28px clamp(14px,4vw,54px) 32px}.mast{display:flex;flex-wrap:wrap;gap:12px 28px;align-items:flex-end;justify-content:space-between}.brand{font-size:14px;font-weight:650;display:flex;align-items:center;gap:8px;color:#ceeed6}.brand small{font-size:12px;color:var(--muted);font-weight:500}.mast h1{font-size:clamp(28px,4vw,43px);font-weight:650;letter-spacing:-.035em;line-height:1.15;margin:8px 0 6px}.mast p{color:var(--muted);max-width:60ch}.toolbar{display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center;margin:22px 0 18px;padding:11px 0;border-block:1px solid var(--line)}.toolbar label{display:flex;gap:9px;align-items:center;color:var(--muted);font-size:13px}.toolbar select{background:#242c26;border:1px solid var(--line);border-radius:6px;min-height:34px;padding:0 7px}.toolbar input{width:clamp(85px,14vw,155px);accent-color:var(--accent)}output{min-width:54px;font-variant-numeric:tabular-nums}.toolbar button{margin-left:auto;background:none}.board{display:flex;gap:24px;align-items:flex-start;flex-wrap:wrap}.win-col{width:min(100%,810px);flex:1 1 610px;max-width:850px;min-width:0}.phone-col{max-width:100%;min-width:0}.caption{font-size:13px;color:#d5e4da;font-weight:650;margin-bottom:8px}.caption span{color:var(--muted);font-weight:400;margin-left:4px}.win,.phone{position:relative;overflow:hidden;background:var(--bg);color:#eaf3f8;--warn:#ffd39b;--danger:#ffb9b0}.win{--bg:#222623;--card:#282e29;--edge:#414b43;--ink2:#b9c7be;--button:#303932;border:1px solid #47604c;border-radius:10px;box-shadow:0 12px 35px #0004;font-size:14px}.winbar{height:40px;padding:0 12px;display:flex;align-items:center;gap:8px;background:#282e29;border-bottom:1px solid var(--edge);font-size:13px}.winbar svg,.phoneapp svg{width:19px;height:19px}.caption-buttons{margin-left:auto;display:flex;gap:22px;color:var(--ink2);font-size:15px}.workarea{display:grid;grid-template-columns:180px minmax(0,1fr);padding:19px;min-height:455px}.side{border-right:1px solid #47604c;padding-right:13px}.side h3{font-size:17px;margin:2px 0 12px}.navrow{display:flex;align-items:center;gap:8px;color:var(--ink2);padding:9px 8px}.navrow.selected{border-radius:6px;background:#35473b;color:#eaf3f8;font-weight:600}.win .inspector{padding-left:18px}.inspector h3{font-size:22px;font-weight:650;margin-bottom:10px}.card{border:1px solid var(--edge);background:var(--card);border-radius:8px;padding:13px}.summary{display:flex;align-items:center;gap:14px;margin-bottom:10px;min-height:78px}.summary svg{width:46px;height:46px;color:var(--accent)}.summary strong{display:block;font-size:17px}.secondary{color:var(--ink2)}.card-top,.list-top{display:flex;align-items:center;justify-content:space-between;gap:8px}.card-top strong{font-size:16px}.icons{display:flex;gap:5px}.icon-button{width:34px;padding:0;display:inline-grid;place-items:center;background:transparent}.icon-button svg{width:17px;height:17px}.list-top{margin-top:12px}.list-top h4{font-size:14px;font-weight:650}.primary{background:var(--accent);color:#172b20;border-color:transparent}.add{white-space:nowrap}.add svg{width:15px;height:15px;margin-right:3px}.routes{list-style:none;margin:6px 0 0;padding:0}.route{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:7px;align-items:center;border-top:1px solid var(--edge);min-height:65px;padding:8px 0}.route code{font:600 15px/1.3 'Cascadia Mono',Consolas,monospace;white-space:nowrap}.route small{display:block;font-size:12px;color:var(--ink2);margin-top:2px}.route .status{color:var(--warn);font-size:12px;font-weight:600;line-height:1.25}.route .verified{color:var(--accent)}.route .route-actions{display:flex;gap:4px}.route .icon-button{border-color:transparent}.empty{border-block:1px solid var(--edge);padding:13px 0;color:var(--ink2)}.helper{color:var(--ink2);font-size:12px;margin-top:8px}.inline-result,.ping-result{color:var(--ink2);margin-top:8px;font-size:13px}.ping-result{border-top:1px solid var(--edge);padding-top:8px}.phone-viewport{width:var(--phone-w);height:var(--phone-h);max-width:100%;overflow:auto;position:relative}.phone{position:absolute;inset:0 auto auto 0;transform:scale(var(--scale));transform-origin:top left;width:390px;height:866.6667px;border:4px solid #0d1317;border-radius:36px;--bg:#202c35;--card:#293943;--edge:#40505b;--ink2:#b2c4d0;--button:#344653;--accent:#a8dfc5;font:16px/1.45 Roboto,'Segoe UI',sans-serif}.phone-content{height:100%;display:flex;flex-direction:column;min-height:0}.systembar{display:flex;justify-content:space-between;align-items:center;padding:14px 21px 3px;font-size:14px}.systembar .camera{position:absolute;top:11px;left:50%;translate:-50% 0;width:12px;height:12px;background:#0d1317;border-radius:50%}.phoneapp{display:flex;gap:8px;align-items:center;padding:8px 19px;border-bottom:1px solid var(--edge);font-weight:600}.phone .inspector{overflow:auto;flex:1;padding:9px 18px 16px}.backlabel{display:flex;gap:8px;align-items:center;color:var(--ink2);min-height:38px;font-size:15px}.phone h3{font-size:26px;margin:2px 0 11px}.phone .card{padding:12px 13px;border-radius:10px}.phone .summary{min-height:102px;margin-bottom:12px}.phone .summary svg{width:54px;height:54px}.phone .icon-button{width:44px;min-height:44px}.phone .list-top{margin-top:5px}.phone .list-top h4{font-size:16px}.phone .add{min-height:44px;font-size:14px;padding-inline:9px}.phone .route{grid-template-columns:minmax(0,1fr) auto;gap:0 4px;padding:10px 0;min-height:79px}.phone .route code{font-size:17px}.phone .route small,.phone .helper{font-size:14px}.phone .route .status{grid-column:1;font-size:14px;margin-top:3px}.phone .route-actions{grid-column:2;grid-row:1 / 3}.phone .route-actions svg{width:19px;height:19px}.phone .inline-result,.phone .ping-result{font-size:14px}.gesture{height:27px;display:grid;place-items:center;flex:none}.gesture:after{content:'';width:105px;height:4px;border-radius:4px;background:#dde7ed}.overlay{position:absolute;inset:0;background:#080b09b5;display:grid;place-items:center;padding:14px;z-index:1}.dialog{width:min(100%,414px);max-height:100%;overflow:auto;border:1px solid var(--edge);border-radius:10px;background:var(--card);box-shadow:0 10px 30px #0006;padding:18px}.dialog h4{font-size:20px;font-weight:650;margin-bottom:7px}.dialog p{color:var(--ink2)}.dialog label{display:block;font-weight:600;margin-top:14px}.dialog input{width:100%;background:var(--bg);border:1px solid #677b70;border-radius:6px;padding:7px 10px;margin:5px 0;min-height:36px}.dialog .error{color:var(--danger);margin-top:8px}.dialog footer{display:flex;justify-content:flex-end;gap:7px;margin-top:15px}.danger{color:var(--danger)}.phone .overlay{place-items:end stretch;padding:0}.phone .dialog{width:100%;border-radius:24px 24px 0 0;padding:20px 16px 27px;font-size:16px}.phone .dialog input,.phone .dialog button{min-height:44px}.phone .dialog h4{font-size:22px}.viewer-example{margin-top:17px;color:var(--muted);font-size:13px}.viewer-example summary{cursor:pointer;width:fit-content}.viewer-example p{margin:6px 0;max-width:75ch}.viewer-example code{color:#def2e4}.sr{position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden;white-space:nowrap}
+.phone-stage{position:relative;width:var(--phone-w);height:var(--phone-h);overflow:clip}
+@media(max-width:620px){.workarea{padding:12px;grid-template-columns:1fr;min-height:420px}.side{display:none}.win .inspector{padding:0}.toolbar button{margin-left:0}}@media(max-width:385px){.win .route{grid-template-columns:1fr auto}.win .route .status{grid-row:2;grid-column:1}.win .route .route-actions{grid-column:2;grid-row:1 / 3}.caption-buttons{gap:10px}}
+</style>
+</head>
+<body>
+<svg aria-hidden="true" style="position:absolute;width:0;height:0"><defs>
+<symbol id="i-clover" viewBox="0 0 64 64"><path d="M32 33C31 42 33 51 27 57" fill="none" stroke="#B3E4B5" stroke-width="3.6" stroke-linecap="round"/><g transform="translate(32 33)" fill="#B3E4B5"><path id="i-leaf" d="M0 0C-3-5-14-9-14-17C-14-25-5-28 0-22C5-28 14-25 14-17C14-9 3-5 0 0Z"/><use href="#i-leaf" transform="rotate(112)"/><use href="#i-leaf" transform="rotate(-112)"/></g></symbol>
+<symbol id="i-phone" viewBox="0 0 24 24"><rect x="7" y="2" width="10" height="20" rx="2"/><path d="M11 18.5h2"/></symbol>
+<symbol id="i-laptop" viewBox="0 0 24 24"><path d="M5 4h14v12H5zM5 16l-3 4h20l-3-4"/></symbol>
+<symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+<symbol id="i-edit" viewBox="0 0 24 24"><path d="m4 16-1 5 5-1L20 8l-4-4ZM14 6l4 4"/></symbol>
+<symbol id="i-remove" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 10v7m4-7v7"/></symbol>
+<symbol id="i-retry" viewBox="0 0 24 24"><path d="M20 4v6h-6m6 0a8 8 0 1 0 .4 4"/></symbol>
+<symbol id="i-ping" viewBox="0 0 24 24"><path d="M2 12h5l3-6 4 12 3-6h5"/></symbol>
+<symbol id="i-back" viewBox="0 0 24 24"><path d="m11 5-7 7 7 7m-7-7h16"/></symbol>
+</defs></svg>
+<main class="viewer">
+<header class="mast"><div><div class="brand"><svg aria-hidden="true"><use href="#i-clover"/></svg>Clover <small>· Interactive mockup</small></div><h1>Device IP addresses</h1><p>Repair a connection from the paired device’s Network card, without pairing again.</p></div></header>
+<div class="toolbar"><label>View <select id="view"><option value="both">Desktop + phone</option><option value="desktop">Desktop only</option><option value="phone">Phone only</option></select></label><label id="calibration">Phone size <input type="range" min="25" max="200" step="0.1" value="50" id="scale"><output id="percent" for="scale">50%</output></label><button id="reset" type="button">Reset demo</button></div>
+<div class="board">
+<section class="win-col" id="desktop-view" aria-labelledby="windows-caption"><h2 class="caption" id="windows-caption">Windows <span>· On Framework</span></h2>
+<div class="win surface" data-platform="win"><div class="app-content"><div class="winbar"><svg aria-hidden="true"><use href="#i-clover"/></svg> Clover Service <span class="caption-buttons" aria-hidden="true">─ <span>□</span> ×</span></div>
+<div class="workarea"><aside class="side"><h3>Devices</h3><div class="navrow"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><use href="#i-laptop"/></svg>This Device</div><div class="navrow selected"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><use href="#i-phone"/></svg>Pixel</div></aside>
+<div class="inspector"><h3>Pixel</h3><div class="card summary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><use href="#i-phone"/></svg><div><strong>Pixel</strong><p class="secondary">Android · Paired</p><p class="secondary hardware">Couldn’t retrieve hardware details.</p></div></div>
+<section class="card network" aria-labelledby="win-network"><div class="card-top"><strong id="win-network">Network</strong><div class="icons"><button type="button" class="icon-button" data-action="add" title="Add IP address" aria-label="Add IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" class="icon-button" data-action="ping" title="Ping" aria-label="Ping Pixel" hidden><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-ping"/></svg></button><button type="button" class="icon-button" data-action="retry" title="Retry routes" aria-label="Retry routes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-retry"/></svg></button></div></div>
+<div class="list-top"><h4 tabindex="-1">IP addresses</h4></div>
+<ul class="routes" aria-label="IP addresses for Pixel"><li class="route"><div><code>192.168.1.24</code><small>Automatic</small></div><span class="status">Connection lost</span><span class="route-actions"><button type="button" class="icon-button" data-action="edit" data-id="1" aria-label="Edit 192.168.1.24" title="Edit IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-edit"/></svg></button><button type="button" class="icon-button" data-action="remove" data-id="1" aria-label="Remove 192.168.1.24" title="Remove IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-remove"/></svg></button></span></li></ul>
+<p class="helper">Clover finds addresses automatically. Changes here apply only on Framework.</p><p class="inline-result" role="status" hidden></p><p class="ping-result" role="status" hidden></p></section></div></div></div><div class="overlay" hidden></div><div class="sr announce" role="status"></div></div></section>
+<section class="phone-col" id="phone-view" aria-labelledby="android-caption"><h2 class="caption" id="android-caption">Android <span>· On Pixel</span></h2><div class="phone-viewport"><div class="phone-stage">
+<div class="phone surface" data-platform="android"><div class="app-content phone-content"><div class="systembar" aria-hidden="true"><span>9:41</span><span class="camera"></span><span>◢ ▰</span></div><div class="phoneapp"><svg aria-hidden="true"><use href="#i-clover"/></svg>Clover Service</div>
+<div class="inspector"><div class="backlabel"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-back"/></svg>Devices</div><h3>Framework</h3><div class="card summary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><use href="#i-laptop"/></svg><div><strong>Framework Laptop</strong><p class="secondary">Windows · Paired</p><p class="secondary hardware">Hardware details read just now.</p></div></div>
+<section class="card network" aria-labelledby="android-network"><div class="card-top"><strong id="android-network">Network</strong><div class="icons"><button type="button" class="icon-button" data-action="add" title="Add IP address" aria-label="Add IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-plus"/></svg></button><button type="button" class="icon-button" data-action="ping" title="Ping" aria-label="Ping Framework"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-ping"/></svg></button><button type="button" class="icon-button" data-action="retry" title="Retry routes" aria-label="Retry routes"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-retry"/></svg></button></div></div>
+<div class="list-top"><h4 tabindex="-1">IP addresses</h4></div>
+<ul class="routes" aria-label="IP addresses for Framework"><li class="route"><div><code>192.168.1.42</code><small>Automatic</small></div><span class="status verified">Verified</span><span class="route-actions"><button type="button" class="icon-button" data-action="edit" data-id="1" aria-label="Edit 192.168.1.42" title="Edit IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-edit"/></svg></button><button type="button" class="icon-button" data-action="remove" data-id="1" aria-label="Remove 192.168.1.42" title="Remove IP address"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-remove"/></svg></button></span></li></ul>
+<p class="helper">Clover finds addresses automatically. Changes here apply only on Pixel.</p><p class="inline-result" role="status" hidden></p><p class="ping-result" role="status" hidden></p></section></div><div class="gesture" aria-hidden="true"></div></div><div class="overlay" hidden></div><div class="sr announce" role="status"></div></div></div></div></section>
+</div>
+<details class="viewer-example" id="example"><summary>Example addresses for the demo</summary><p>Windows: edit the old Pixel address to <code>192.168.1.86</code>, or add it alongside the old one. Android: try <code>192.168.1.43</code> as another address for Framework. On either screen, <code>192.168.1.99</code> simulates a different device and any other unlisted valid IP simulates no reply. No devices are contacted.</p></details>
+<noscript><p class="viewer-example">The opening screens are shown. Open in Brave with JavaScript enabled to try the controls.</p></noscript>
+</main>
+<script>
+'use strict';
+const $=(sel,root=document)=>root.querySelector(sel);
+const icon=name=>`<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><use href="#i-${name}"/></svg>`;
+const config={win:{local:'Framework',peer:'Pixel',original:'192.168.1.24',example:'192.168.1.86',originalWorks:false},android:{local:'Pixel',peer:'Framework',original:'192.168.1.42',example:'192.168.1.43',originalWorks:true}};
+const views={};
+for(const surface of document.querySelectorAll('.surface')){
+  const settings=config[surface.dataset.platform];
+  views[surface.dataset.platform]={...settings,surface,content:$('.app-content',surface),overlay:$('.overlay',surface),routes:$('.routes',surface),notice:$('.inline-result',surface),ping:$('.ping-result',surface),announce:$('.announce',surface)};
+}
+const show=(el,text)=>{el.textContent=text;el.hidden=!text;};
+const works=(view,ip)=>ip===view.example||(view.originalWorks&&ip===view.original);
+const valid=ip=>ip.split('.').length===4&&ip.split('.').every(part=>/^(0|[1-9][0-9]{0,2})$/.test(part)&&Number(part)<=255);
+const rowButton=(action,row)=>`<button type="button" class="icon-button" data-action="${action}" data-id="${row.id}" aria-label="${action==='edit'?'Edit':'Remove'} ${row.ip}" title="${action==='edit'?'Edit':'Remove'} IP address">${icon(action)}</button>`;
+function render(view){
+  view.routes.innerHTML=view.rows.length?view.rows.map(row=>`<li class="route"><div><code>${row.ip}</code><small>${row.source}</small></div><span class="status${row.verified?' verified':''}">${row.verified?'Verified':'Connection lost'}</span><span class="route-actions">${rowButton('edit',row)}${rowButton('remove',row)}</span></li>`).join(''):'<li class="empty">No saved IP addresses.</li>';
+  const reachable=view.rows.some(row=>row.verified);
+  $('[data-action="ping"]',view.surface).hidden=!reachable;
+  $('.hardware',view.surface).textContent=reachable?'Hardware details read just now.':'Couldn’t retrieve hardware details.';
+}
+function close(view,restore=true){
+  if(!view.modal)return;
+  clearTimeout(view.check);
+  const trigger=view.modal.trigger;
+  view.modal=null;
+  view.overlay.hidden=true;
+  view.overlay.replaceChildren();
+  view.content.inert=false;
+  if(restore)(trigger.isConnected?trigger:$('.list-top h4',view.surface)).focus();
+}
+function open(view,action,trigger){
+  for(const other of Object.values(views))if(other!==view)close(other,false);
+  clearTimeout(view.retry);
+  $('[data-action="retry"]',view.surface).disabled=false;
+  show(view.notice,'');
+  const row=view.rows.find(item=>item.id===Number(trigger.dataset.id));
+  const removal=action==='remove';
+  const title=removal?'Remove IP address?':action==='edit'?'Edit IP address':'Add IP address';
+  const key=view.surface.dataset.platform;
+  const body=removal?`<p id="${key}-help">${view.local} will stop trying <strong>${row.ip}</strong> for ${view.peer}, even if Clover finds it again. The devices stay paired.</p>`:`<p id="${key}-help">Enter ${view.peer}’s local IPv4 address. Clover will verify it’s ${view.peer} before saving.${row?' The old address stays if the check fails.':''}</p><label for="${key}-ip">IP address</label><input type="text" id="${key}-ip" name="ip" inputmode="decimal" autocomplete="off" spellcheck="false" maxlength="15" aria-describedby="${key}-help ${key}-error" value="${row?row.ip:''}" placeholder="${view.example}"><p id="${key}-error" class="error" role="status" hidden></p>`;
+  view.overlay.innerHTML=`<form class="dialog" role="dialog" aria-modal="true" aria-labelledby="${key}-title" aria-describedby="${key}-help" novalidate><h4 id="${key}-title">${title}</h4>${body}<footer><button type="button" data-action="cancel">Cancel</button><button class="${removal?'danger':'primary'}" type="submit">${removal?'Remove':'Verify &amp; save'}</button></footer></form>`;
+  view.modal={trigger,removal,row,action};
+  view.content.inert=true;
+  view.overlay.hidden=false;
+  const input=$('input',view.overlay);
+  (input||$('[data-action="cancel"]',view.overlay)).focus();
+  input?.select();
+  input?.addEventListener('input',()=>{input.removeAttribute('aria-invalid');show($('.error',view.overlay),'');});
+}
+function commit(view,event){
+  event.preventDefault();
+  const {removal,row,action}=view.modal;
+  const submit=$('[type="submit"]',view.overlay);
+  if(submit.disabled)return;
+  if(removal){
+    view.rows=view.rows.filter(item=>item!==row);
+    view.excluded.add(row.ip);
+    close(view,false);render(view);$('.list-top h4',view.surface).focus();
+    show(view.ping,'');view.announce.textContent=`Removed ${row.ip}. ${view.peer} is still paired.`;
+    return;
+  }
+  const input=$('input',view.overlay), error=$('.error',view.overlay), ip=input.value.trim();
+  function fail(text,invalid=false){input.toggleAttribute('aria-invalid',invalid);if(invalid)input.setAttribute('aria-invalid','true');show(error,text);input.focus();}
+  if(!valid(ip)){fail('Enter a local IPv4 address, like '+view.example+'.',true);return;}
+  if(row?.ip===ip){fail('Enter a different IP address.',true);return;}
+  if(view.rows.some(item=>item.ip===ip)){fail('This IP address is already saved.',true);return;}
+  submit.disabled=true;input.readOnly=true;submit.textContent='Verifying…';show(error,'');
+  view.check=setTimeout(()=>{
+    submit.disabled=false;input.readOnly=false;submit.textContent='Verify & save';
+    if(!works(view,ip)){
+      fail(ip==='192.168.1.99'?`This address didn’t match ${view.peer}. Nothing was saved.`:`No reply from ${view.peer}. Check the address and make sure both devices are on the same local network.`);return;
+    }
+    const saved={id:row?.id??view.nextId++,ip,source:'Manual',verified:true};
+    if(action==='edit'){view.rows=view.rows.map(item=>item===row?saved:item);view.excluded.add(row.ip);}else view.rows.push(saved);
+    view.excluded.delete(ip);
+    close(view,false);render(view);show(view.ping,'');
+    (action==='edit'?$(`[data-action="edit"][data-id="${saved.id}"]`,view.surface):$('[data-action="add"]',view.surface)).focus();
+    view.announce.textContent=`${ip} verified and saved.`;
+  },320);
+}
+function retry(view,trigger){
+  trigger.disabled=true;show(view.notice,'Checking connection…');
+  view.retry=setTimeout(()=>{
+    trigger.disabled=false;
+    for(const row of view.rows)row.verified=works(view,row.ip);
+    if(view.originalWorks&&!view.excluded.has(view.original)&&!view.rows.some(row=>row.ip===view.original))view.rows.push({id:view.nextId++,ip:view.original,source:'Automatic',verified:true});
+    render(view);
+    const reachable=view.rows.some(row=>row.verified);
+    show(view.notice,reachable?'':`No verified address for ${view.peer}. Try adding its current IP address.`);
+    if(reachable)view.announce.textContent=`Verified a connection to ${view.peer}.`;
+  },320);
+}
+function reset(view){
+  clearTimeout(view.retry);close(view,false);
+  view.rows=[{id:1,ip:view.original,source:'Automatic',verified:view.originalWorks}];view.nextId=2;view.excluded=new Set();
+  $('[data-action="retry"]',view.surface).disabled=false;
+  show(view.notice,'');show(view.ping,'');view.announce.textContent='';render(view);
+  $('.inspector',view.surface).scrollTop=0;
+}
+for(const view of Object.values(views)){
+  reset(view);
+  view.surface.addEventListener('click',event=>{
+    const button=event.target.closest('button[data-action]');if(!button)return;
+    const action=button.dataset.action;
+    if(action==='cancel')close(view);
+    else if(action==='retry')retry(view,button);
+    else if(action==='ping'){
+      const route=view.rows.find(row=>row.verified);
+      show(view.ping,view.ping.hidden?`Simulated ping via ${route.ip} · 4 ms`:'');
+    }else open(view,action,button);
+  });
+  view.overlay.addEventListener('submit',event=>commit(view,event));
+  view.overlay.addEventListener('keydown',event=>{
+    if(event.key==='Escape'){event.preventDefault();close(view);}
+    if(event.key==='Tab'){
+      const targets=[...view.overlay.querySelectorAll('input,button:not(:disabled)')];
+      const first=targets[0],last=targets.at(-1);
+      if(event.shiftKey&&document.activeElement===first){event.preventDefault();last.focus();}
+      if(!event.shiftKey&&document.activeElement===last){event.preventDefault();first.focus();}
+    }
+  });
+}
+const pref={view:'both',scale:'50'};
+for(const key of Object.keys(pref))try{pref[key]=localStorage.getItem('clover-ip-'+key)||pref[key];}catch{}
+const viewSelect=$('#view'),slider=$('#scale');
+viewSelect.value=['both','desktop','phone'].includes(pref.view)?pref.view:'both';
+slider.value=pref.scale;
+function setViewer(){
+  const mode=viewSelect.value,scale=Number(slider.value)/100;
+  $('#desktop-view').hidden=mode==='phone';$('#phone-view').hidden=mode==='desktop';$('#calibration').hidden=mode==='desktop';
+  if(mode==='desktop')close(views.android,false);if(mode==='phone')close(views.win,false);
+  const css=document.documentElement.style;
+  css.setProperty('--scale',scale);css.setProperty('--phone-w',390*scale+'px');css.setProperty('--phone-h',866.6667*scale+'px');
+  $('#percent').value=`${Number(slider.value)}%`;
+  try{localStorage.setItem('clover-ip-view',mode);localStorage.setItem('clover-ip-scale',slider.value);}catch{}
+}
+viewSelect.addEventListener('change',setViewer);slider.addEventListener('input',setViewer);
+$('#reset').addEventListener('click',()=>{for(const view of Object.values(views))reset(view);$('#example').open=false;});
+setViewer();
+</script>
+</body>
+</html>

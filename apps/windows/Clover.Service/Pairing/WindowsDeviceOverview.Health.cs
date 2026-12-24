@@ -149,7 +149,11 @@ internal sealed partial class WindowsDeviceOverview
                     {
                         var endpoint = candidates.First(e => e.Scope == localScope);
                         attemptedPath = new(route, endpoint, address);
-                    }).ConfigureAwait(false);
+                    }, allowConnect: () => WithEnrollment(peer, (_, enrollment) =>
+                    {
+                        if (enrollment != check.Enrollment || !listRoutes(peer).Routes.Contains(route)) throw new RetiredHealthPathException();
+                        return true;
+                    })).ConfigureAwait(false);
                     if (socket.Client.LocalEndPoint is not IPEndPoint local || socket.Client.RemoteEndPoint is not IPEndPoint remote ||
                         remote.Port != DeviceOverviewWire.Port) throw Rejected();
                     if (attemptedPath is not { } path || !path.Endpoint.Scope.Address.Equals(local.Address) || !path.Remote.Equals(remote.Address))

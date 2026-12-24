@@ -72,6 +72,7 @@ import com.everyonesoftware.clover.service.pairing.PairingCancellation
 import com.everyonesoftware.clover.service.pairing.PairingChallenge
 import com.everyonesoftware.clover.service.pairing.PairingDeclined
 import com.everyonesoftware.clover.service.pairing.PairingDevices
+import com.everyonesoftware.clover.service.pairing.PairingEnrollment
 import com.everyonesoftware.clover.service.pairing.PairingMode
 import com.everyonesoftware.clover.service.pairing.PairingPeer
 import com.everyonesoftware.clover.service.pairing.PairingTarget
@@ -80,6 +81,10 @@ import com.everyonesoftware.clover.service.pairing.PairingUncertain
 import com.everyonesoftware.clover.service.pairing.PingProgress
 import com.everyonesoftware.clover.service.pairing.PingStatus
 import com.everyonesoftware.clover.service.pairing.PeerCandidate
+import com.everyonesoftware.clover.service.pairing.PeerIpEditError
+import com.everyonesoftware.clover.service.pairing.PeerIpProblem
+import com.everyonesoftware.clover.service.pairing.PeerIpRow
+import com.everyonesoftware.clover.service.pairing.PeerIpSnapshot
 import com.everyonesoftware.clover.service.pairing.PeerLanSession
 import com.everyonesoftware.clover.service.pairing.LanDiscoveryMethod
 import com.everyonesoftware.clover.service.pairing.SavedConnection
@@ -88,6 +93,7 @@ import com.everyonesoftware.clover.service.pairing.ui.AddDeviceView
 import com.everyonesoftware.clover.service.pairing.ui.LocalDeviceSpecs
 import com.everyonesoftware.clover.service.pairing.ui.PairingActivity
 import com.everyonesoftware.clover.service.pairing.ui.PairingBackend
+import com.everyonesoftware.clover.service.pairing.ui.PeerIpActions
 import com.everyonesoftware.clover.service.pairing.ui.PairingQrDecoder
 import com.everyonesoftware.clover.service.pairing.ui.ThisDeviceView
 import com.google.zxing.BarcodeFormat
@@ -503,7 +509,18 @@ class PairingActivityTest {
     @Test fun pingOpensFromNetworkWithoutReplacingRouteRetry() {
         val started = java.util.concurrent.atomic.AtomicInteger()
         val retired = LinkedBlockingQueue<Int>()
-        fixture(PairingBackend(list = { listOf(peer) }, managedHealth = true, ping = { selected, _, cancel, report ->
+        val enrollment = PairingEnrollment(peer, "BC".repeat(32), UUID(0, 7))
+        val ips = AtomicReference(emptyList<PeerIpRow>())
+        val actions = PeerIpActions({ selected -> assertEquals(peer, selected); PeerIpSnapshot(enrollment, ips.get()) },
+            { selected, old, new, scope, cancel ->
+                assertEquals(enrollment, selected)
+                assertTrue(scope.isOpen)
+                cancel.check()
+                if (new == "192.168.1.43") throw PeerIpEditError(PeerIpProblem.REJECTED)
+                ips.updateAndGet { list -> list.filterNot { it.host == old } + listOfNotNull(new?.let { PeerIpRow(it, true) }) }
+                PeerIpSnapshot(enrollment, ips.get())
+            })
+        fixture(PairingBackend(list = { listOf(peer) }, managedHealth = true, peerIps = actions, ping = { selected, _, cancel, report ->
             assertEquals(peer, selected)
             val run = started.incrementAndGet()
             if (run == 1) report(PingProgress(emptyList(), PingStatus.NO_ROUTE)) else {
@@ -535,6 +552,11 @@ class PairingActivityTest {
                 val root = activity.window.decorView
                 val retry = root.views<Button>().single { it.contentDescription == "Retry routes" }
                 val pulse = root.views<Button>().singleOrNull { it.contentDescription == "Ping ${peer.name}" }
+                val add = root.views<Button>().singleOrNull { it.contentDescription == "Add IP address" }
+                assertNotNull("An offline paired peer must have Add IP address", add)
+                val toolbar = checkNotNull(add).parent as LinearLayout
+                assertTrue(toolbar.indexOfChild(add) < toolbar.indexOfChild(pulse))
+                assertTrue(toolbar.indexOfChild(pulse) < toolbar.indexOfChild(retry))
                 assertNotNull("A paired device needs a Ping shortcut in Network", pulse)
                 checkNotNull(pulse)
                 val edge = (48 * pulse.resources.displayMetrics.density + .5f).toInt()
@@ -542,7 +564,7 @@ class PairingActivityTest {
                 assertEquals(edge, pulse.height)
                 assertEquals(pulse.contentDescription, pulse.tooltipText)
                 assertTrue((pulse.parent as View).hasText("Network"))
-                assertTrue((retry.parent as View).hasText("Routes to this device"))
+                assertTrue((retry.parent as View).hasText("Network"))
                 pulse.performClick()
             }
             waitFor { popupNode("Start") != null && popupTextContains("Ping ${peer.name}") && popupTextContains("Direct LAN") }
@@ -577,6 +599,39 @@ class PairingActivityTest {
             assertEquals(4, retired.poll(5, TimeUnit.SECONDS))
             scenario.moveToState(Lifecycle.State.RESUMED)
             waitFor { !popupTextContains("Latest round trip") }
+            scenario.awaitText("No saved IP addresses")
+            scenario.click("Add IP address")
+            fun input(value: String) = waitFor {
+                automation.rootInActiveWindow?.findNodes()?.firstOrNull { it.isEditable }?.performAction(
+                    AccessibilityNodeInfo.ACTION_SET_TEXT, android.os.Bundle().apply {
+                        putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, value)
+                    }) == true
+            }
+            input("192.168.1.42:48556")
+            clickPopup("Verify and save")
+            waitFor { popupTextContains("without a hostname or port") }
+            capture("clover-ip-editor-inline-error.png")
+            assertTrue(ips.get().isEmpty())
+            input("192.168.1.42")
+            clickPopup("Verify and save")
+            scenario.awaitText("192.168.1.42")
+            scenario.awaitText("Manual")
+            scenario.click("Edit 192.168.1.42")
+            input("192.168.1.43")
+            clickPopup("Verify and save")
+            waitFor { popupTextContains("belongs to the paired device") }
+            assertEquals(listOf(PeerIpRow("192.168.1.42", true)), ips.get())
+            input("192.168.1.44")
+            clickPopup("Verify and save")
+            scenario.awaitText("192.168.1.44")
+            scenario.click("Remove 192.168.1.44")
+            waitFor { popupTextContains("stays paired") }
+            clickPopup("Cancel")
+            assertEquals(listOf(PeerIpRow("192.168.1.44", true)), ips.get())
+            scenario.click("Remove 192.168.1.44")
+            clickPopup("Remove")
+            scenario.awaitText("No saved IP addresses")
+            assertTrue(ips.get().isEmpty())
         }
     }
 
@@ -1345,6 +1400,7 @@ class PairingActivityTest {
     }
 
     @Test fun connectionActionsStayOnTheSavedCoordinator() {
+        legacyHostnameWithIpEditor()
         val saved = AtomicReference<List<SavedConnection>>(emptyList())
         val reject = AtomicReference(true)
         fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() },
@@ -1378,16 +1434,70 @@ class PairingActivityTest {
             scenario.click("Test")
             scenario.awaitText("Verified via Local network (LAN) · 192.168.20.8:48888.")
             scenario.onActivity { assertFalse(it.window.decorView.hasText("Remove LAN connection")) }
-            scenario.click("Local network (LAN) connection options")
+            scenario.openLanRouteOptions()
             clickPopup("Remove LAN connection")
             clickPopup("Cancel")
             assertEquals("192.168.20.8", saved.get().single().host)
-            scenario.click("Local network (LAN) connection options")
+            scenario.openLanRouteOptions()
             clickPopup("Remove LAN connection")
             clickPopup("Remove connection")
             scenario.awaitText("No saved connections.")
             scenario.awaitText("Fixture PC")
             assertTrue(saved.get().isEmpty())
+        }
+    }
+
+    private fun ActivityScenario<Activity>.openLanRouteOptions() {
+        val options = "Local network (LAN) connection options"
+        onActivity { activity ->
+            val anchor = activity.window.decorView.descendants().single { it.contentDescription == options }
+            anchor.requestRectangleOnScreen(android.graphics.Rect(0, 0, anchor.width, anchor.height), true)
+        }
+        tap(options)
+    }
+
+    private fun legacyHostnameWithIpEditor() {
+        val hostname = SavedConnection(PairingMode.LAN, "fixture-pc.local", 48888)
+        val literal = SavedConnection(PairingMode.LAN, "192.168.20.8", 48555)
+        val saved = AtomicReference(listOf(hostname, literal))
+        val enrollment = PairingEnrollment(peer, "BC".repeat(32), UUID(0, 7))
+        val ipActions = PeerIpActions({ selected ->
+            assertEquals(peer, selected)
+            PeerIpSnapshot(enrollment, listOf(PeerIpRow(literal.host, false)))
+        }, { _, _, _, _, _ -> error("A legacy hostname must not reach the IP editor backend") })
+        val removed = LinkedBlockingQueue<SavedConnection>()
+        fixture(PairingBackend(list = { listOf(peer) }, routes = { saved.get() }, peerIps = ipActions,
+            remove = { selected, route ->
+                assertEquals(peer, selected)
+                saved.updateAndGet { it - route }
+                removed.add(route)
+            }))
+        val endpoint = "${hostname.host}:${hostname.port}"
+        launch().use { scenario ->
+            scenario.click(peer.name)
+            scenario.awaitText(literal.host)
+            scenario.onActivity { assertFalse(it.window.decorView.hasText(endpoint)) }
+            scenario.click("Connection tools")
+            try {
+                scenario.awaitText(endpoint)
+            } catch (failure: AssertionError) {
+                throw AssertionError("Connection tools must show the saved legacy endpoint $endpoint", failure)
+            }
+            scenario.onActivity { assertFalse(it.window.decorView.hasText("${literal.host}:${literal.port}")) }
+            scenario.openLanRouteOptions()
+            clickPopup("Remove LAN connection")
+            clickPopup("Cancel")
+            assertNull(removed.poll())
+            assertEquals(listOf(hostname, literal), saved.get())
+            scenario.openLanRouteOptions()
+            clickPopup("Remove LAN connection")
+            clickPopup("Remove connection")
+            assertEquals(hostname, removed.poll(10, TimeUnit.SECONDS))
+            scenario.awaitText(peer.name)
+            scenario.awaitText(literal.host)
+            scenario.click("Connection tools")
+            scenario.onActivity { assertFalse(it.window.decorView.hasText(endpoint)) }
+            assertEquals(listOf(literal), saved.get())
         }
     }
 

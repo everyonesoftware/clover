@@ -98,6 +98,24 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
         }
     }
 
+    @Synchronized fun addressesChanged(pin: String, retiredHost: String?) {
+        if (!live()) return
+        entries[pin]?.let { entry ->
+            entry.selection++
+            if (retiredHost != null) {
+                entry.evidence = entry.evidence.filterNot { it.route.host == retiredHost }
+                if (entry.route?.host == retiredHost || entry.path?.remote?.hostAddress == retiredHost) {
+                    entry.route = null
+                    entry.path = null
+                    entry.returned = null
+                }
+            }
+            entry.force = true
+            entry.cancel?.cancel()
+            if (entry.cancel == null) queue(entry, 0)
+        }
+    }
+
     /** Wait for the current peer job to drain; do not occupy a periodic worker during a manual run. */
     @Synchronized fun holdForPing(pin: String, cancel: PairingCancellation): PingLease? {
         if (!live() || pin in diagnostics) return null
@@ -223,7 +241,7 @@ internal class RouteHealth(private val open: () -> Boolean, private val clock: (
 
             }
         }
-        val delay = if (entry.pendingOverview && visible) 0L
+        val delay = if (entry.force || (entry.pendingOverview && visible)) 0L
             else RouteHealthSchedule.delay(entry.failures, visible, jitter())
         queue(entry, delay)
         emit(entry, checking = entry.failures == 1,

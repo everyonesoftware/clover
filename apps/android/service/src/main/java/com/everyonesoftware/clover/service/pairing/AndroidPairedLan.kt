@@ -186,8 +186,9 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                 val hints = if (enrollment != null) discover(pin, previous, scan, cohort) else emptyList()
                 if (enrollment != null) scan = false
                 val candidates = (hints + current.statements[pin]?.addresses.orEmpty() +
-                    previous.mapNotNull { canonicalIpv4Literal(it.host) }).distinct().take(8)
-                val proof = probe(identity, pin, candidates)
+                    previous.mapNotNull { canonicalIpv4Literal(it.host) }).distinct()
+                    .filter { enrollment == null || savedAddressAllowed(enrollment, it) }.take(8)
+                val proof = probe(identity, pin, candidates, enrollment)
                 if (enrollment == null && proof != null) verified[pin] = proof else verified.remove(pin)
                 render(state(identity))
             }
@@ -200,10 +201,13 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
 
     private fun savedLan(enrollment: PairingEnrollment): List<SavedConnection> {
         if (enrollment.generation == null) return emptyList()
-        return (runCatching { connections.readRecovery(enrollment) }.getOrDefault(emptyList()) +
-            runCatching { connections.readPeer(enrollment) }.getOrDefault(emptyList()))
+        return runCatching { connections.readOverviewRoutes(enrollment) }.getOrDefault(emptyList())
             .filter { it.mode == PairingMode.LAN }
     }
+
+    private fun savedAddressAllowed(enrollment: PairingEnrollment, address: InetAddress) = runCatching {
+        connections.overviewRouteAllowed(enrollment, checkNotNull(address.hostAddress))
+    }.getOrDefault(false)
 
     private fun discover(pin: String, previous: List<SavedConnection>, scan: Boolean, cohort: Set<String>): List<InetAddress> = try {
         cancellation.withChild { attempt ->
@@ -233,7 +237,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
         }
     }
 
-    private fun probe(identity: DeviceIdentity, pin: String, addresses: List<InetAddress>): Proof? {
+    private fun probe(identity: DeviceIdentity, pin: String, addresses: List<InetAddress>, enrollment: PairingEnrollment?): Proof? {
         val end = SystemClock.elapsedRealtime() + PairedLanProtocol.DEADLINE
         for (remote in addresses) {
             val selected = scope(remote) ?: continue
@@ -247,6 +251,7 @@ internal class AndroidPairedLan(context: Context, private val overview: () -> Fo
                         lan.bind(remote, raw, attempt, ConnectionVerification(), expected = selected) { source, path ->
                             fun scoped() {
                                 requireOpen()
+                                if (enrollment != null && !savedAddressAllowed(enrollment, remote)) throw ConnectionRejected()
                                 path()
                                 if (selected.network in blocked || !physical(selected.device, selected.index) ||
                                     (connected && (raw.isClosed || raw.localAddress != source || raw.inetAddress != remote))) throw ConnectionRejected()

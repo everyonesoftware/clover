@@ -11,6 +11,7 @@ internal static class DeviceOverviewWindowTests
         var manager = new PairingManager { Devices = [a, b] };
         var tail = new ConnectionRoute(PairingMode.Lan, "192.168.75.20", 48556);
         manager.Routes.Add(tail);
+        manager.Routes.Add(tail with { Port = 48555 });
         using var queue = new BlockingCollection<Action>();
         int uiThread = Environment.CurrentManagedThreadId;
         var surface = new Surface { RequireBackgroundHealth = () =>
@@ -27,6 +28,7 @@ internal static class DeviceOverviewWindowTests
         view.Select(TestPairingView.PeersName, 1);
         Need(view.HasText("Reading hardware"), "Selecting a peer must immediately show hardware loading.");
         Need(view.IsEnabled("Ping A"), "A directly paired peer needs a Ping action beside route retry.");
+        Need(view.IsEnabled("Add IP address"), "Add IP address must be usable before any peer reply.");
         Need(!view.HasText("Routes from ") && !view.HasText("Saved routes don’t indicate"),
             "The route card must not repeat obsolete directional or reachability disclaimers.");
         Need(NoSharingControls(), "The paired overview must not show a local hardware sharing control.");
@@ -81,6 +83,8 @@ internal static class DeviceOverviewWindowTests
         second.Reply.SetResult(new(DeviceOverviewStatus.SharingOff, RouteUsed: tail));
         Until(() => view.HasText("Hardware sharing is off on this device."));
         Until(() => view.RouteRows.Any(row => row.Status == "Legacy reply · Hardware sharing off"));
+        Need(view.RouteRows.Count(row => row.Address == tail.Host) == 1,
+            "The Network card must show one IP row even when two distinct routes use that address.");
         Need(!view.HasText("STALE A"), "Retired snapshot must not render.");
         view.Click("Retry routes");
         Need(surface.LastRetry == b && !surface.HasRequest, "Retry must schedule owner health, not poll hardware.");

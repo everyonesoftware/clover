@@ -77,6 +77,7 @@ import com.everyonesoftware.clover.service.pairing.PeerQr
 import com.everyonesoftware.clover.service.pairing.SavedConnection
 import com.everyonesoftware.clover.service.pairing.TrustedConnection
 import com.everyonesoftware.clover.service.pairing.emptyNetwork
+import com.everyonesoftware.clover.service.pairing.overviewIpAddress
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
 import java.io.IOException
@@ -113,6 +114,7 @@ class PairingActivity : ComponentActivity() {
     private var overview: ThisDeviceView? = null
     private var closeOverview: (() -> Unit)? = null
     private var pingSheet: PeerPingSheet? = null
+    private var peerIps: PeerIpPanel? = null
     private var selectedPeer: PairingPeer? = null
     @Volatile private var foregroundOverview: ForegroundOverview? = null
     private var pairedLan: PairedLanSurface? = null
@@ -288,6 +290,7 @@ class PairingActivity : ComponentActivity() {
         }
         startServingOverview()
         startPairedLan()
+        peerIps?.reload()
         resumeHardware?.invoke()
         openNotificationRequest()
     }
@@ -295,6 +298,7 @@ class PairingActivity : ComponentActivity() {
     override fun onPause() {
         resumed = false
         dismissPing()
+        peerIps?.dismiss()
         stopPairedLan()
         stopServingOverview()
         cancelHardwareRequest()
@@ -451,13 +455,14 @@ class PairingActivity : ComponentActivity() {
         openOverview(row, view, notice, moveFocus) { devices(notice, restorePeerFocus = peer) }
         selectedPeer = peer
         resumeHardware = { requestHardware(peer, view) }
-        if ((backend.managedHealth || backend.recoverOverview != null) && Build.VERSION.SDK_INT >= 29) {
-            view.addRecoveryCard {
-                if (backend.managedHealth) foregroundOverview?.routeHealth?.retry(peer.fingerprint)
-                else requestHardware(peer, view)
-            }
+        val ipActions = backend.peerIps.takeIf { canReadRoutes && Build.VERSION.SDK_INT >= 29 }
+        fun refreshHealth() {
+            if (backend.managedHealth) foregroundOverview?.routeHealth?.retry(peer.fingerprint)
+            else requestHardware(peer, view)
         }
-        requestHardware(peer, view)
+        if (ipActions == null && (backend.managedHealth || backend.recoverOverview != null) && Build.VERSION.SDK_INT >= 29) {
+            view.addRecoveryCard(::refreshHealth)
+        }
 
         if (!wide && canRemove) {
             val options = LinearLayout(this).apply { gravity = Gravity.END }
@@ -478,6 +483,19 @@ class PairingActivity : ComponentActivity() {
         val ping: ((View) -> Unit)? = if (canReadRoutes && Build.VERSION.SDK_INT >= 29) {
             { anchor -> showPing(peer, view, anchor) }
         } else null
+        if (ipActions != null) {
+            val network = view.pairedNetwork(ping, add = { anchor -> peerIps?.takeIf { overview === view }?.add(anchor) },
+                refresh = { peerIps?.reload(); refreshHealth() })
+            val panel = PeerIpPanel(this, network, peer, ipActions, { foregroundOverview },
+                { resumed && !isFinishing && !isDestroyed && overview === view }, checkNotNull(view.addIpButton))
+            peerIps = panel
+            view.ipEvidence = panel::updateEvidence
+            panel.reload()
+            if (canManageRoutes) showConnectionTools(peer, network, legacyActions = true) { overview === view }
+            requestHardware(peer, view)
+            return
+        }
+        requestHardware(peer, view)
         val network = view.pairedNetwork(ping)
         showPeerRoutes(network, peer, if (canReadRoutes) null else emptyList(), loading = canReadRoutes)
         if (!canReadRoutes) return
@@ -534,6 +552,7 @@ class PairingActivity : ComponentActivity() {
             row.isSelected = true
             closeOverview = {
                 dismissPing()
+                closePeerIps()
                 cancelHardwareRequest()
                 resumeHardware = null
                 closeOverview = null
@@ -1198,23 +1217,60 @@ class PairingActivity : ComponentActivity() {
         } else {
             if (routes.isEmpty()) status(R.string.connection_none, container).setTextColor(getColor(R.color.service_muted))
             for (route in routes.sortedBy { it.mode.ordinal }) {
-                val row = compactRow(R.drawable.ic_pairing_route, getString(routeMode(route)),
-                    getString(R.string.connection_endpoint, route.host, route.port), endpoint = true, container = container)
-                val label = R.string.connection_remove_lan
-                iconAction(row, R.drawable.ic_pairing_more, label = getString(R.string.connection_options, getString(routeMode(route)))) { anchor ->
-                    menu(anchor, label) { if (current()) confirmRemoveRoute(peer, route, label) }
-                }
-                divider(container = container)
+                showRemovableRoute(peer, route, container, current)
             }
         }
-        if (backend.reopen != null || backend.refresh != null) {
+        showConnectionTools(peer, container, current = current)
+    }
+
+    private fun showRemovableRoute(peer: PairingPeer, route: SavedConnection, container: LinearLayout,
+        current: () -> Boolean) {
+        val mode = getString(routeMode(route))
+        val row = compactRow(R.drawable.ic_pairing_route, mode,
+            getString(R.string.connection_endpoint, route.host, route.port), endpoint = true, container = container)
+        val label = R.string.connection_remove_lan
+        iconAction(row, R.drawable.ic_pairing_more, label = getString(R.string.connection_options, mode)) { anchor ->
+            menu(anchor, label) { if (current()) confirmRemoveRoute(peer, route, label) }
+        }
+        divider(container = container)
+    }
+
+    private fun showLegacyRouteRows(peer: PairingPeer, container: LinearLayout, current: () -> Boolean): View {
+        val rows = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        container.addView(rows)
+        val showing = { !isFinishing && !isDestroyed && current() && rows.parent === container }
+        io.execute {
+            // The IP editor owns editable literals; keep other saved endpoints in the legacy tools.
+            val saved = try { backend.routes(peer).filter { overviewIpAddress(it.host) == null } }
+            catch (_: Exception) { null }
+            runOnUiThread {
+                if (!showing()) return@runOnUiThread
+                if (saved == null) status(R.string.connection_list_failed, rows)
+                else saved.forEach { showRemovableRoute(peer, it, rows, showing) }
+            }
+        }
+        return rows
+    }
+
+    private fun showConnectionTools(peer: PairingPeer, container: LinearLayout, legacyActions: Boolean = false,
+        current: () -> Boolean) {
+        if (legacyActions || backend.reopen != null || backend.refresh != null) {
             divider(top = 8, container = container)
             val tools = deviceAction(R.string.connection_tools, R.drawable.ic_pairing_lan, disclosure = true, container = container) {}
             ViewCompat.setStateDescription(tools, getString(R.string.connection_tools_collapsed))
-            val actions = mutableListOf<Button>()
+            val actions = mutableListOf<View>()
             tools.setOnClickListener {
                 if (!current()) return@setOnClickListener
                 if (actions.isEmpty()) {
+                    if (legacyActions) {
+                        actions += showLegacyRouteRows(peer, container, current)
+                        actions += deviceAction(R.string.connection_add, container = container) { if (current()) manual(peer) }
+                        actions += deviceAction(R.string.connection_test, container = container) {
+                            if (current()) connectionWork(peer, R.string.connection_testing) { cancel ->
+                                getString(R.string.connection_verified, routeLabel(backend.check(peer, cancel)))
+                            }
+                        }
+                    }
                     if (backend.refresh != null) actions += deviceAction(R.string.connection_refresh, container = container) {
                         if (current()) manual(peer, refreshing = true)
                     }
@@ -1477,6 +1533,7 @@ class PairingActivity : ComponentActivity() {
 
     private fun layout(next: Page, title: Int, addDevice: Boolean = false) {
         dismissPing()
+        closePeerIps()
         updateView = null
         addDeviceView?.close()
         addDeviceView = null
@@ -1724,6 +1781,11 @@ class PairingActivity : ComponentActivity() {
         content.addView(this, LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
     }
 
+    private fun closePeerIps() {
+        peerIps?.close()
+        peerIps = null
+    }
+
     private fun dp(value: Int) = (value * resources.displayMetrics.density + .5f).toInt()
 
     private class NearbyAttempt {
@@ -1763,6 +1825,7 @@ class PairingActivity : ComponentActivity() {
                 listDevices = pairing::listDevices,
                 showPeerQr = pairing::showPeerQr, scanPeerQr = pairing::scanPeerQr,
                 managedHealth = true, ping = pairing::ping,
+                peerIps = PeerIpActions(pairing::peerIps, pairing::changePeerIp),
                 watchOverviewNetworks = pairing::watchOverviewNetworks,
                 startPairedLan = { overview, changed, approval ->
                     if (Build.VERSION.SDK_INT >= 29) AndroidPairedLan(context.applicationContext, overview, changed, approval) else null
@@ -1802,6 +1865,7 @@ internal class PairingBackend(
     val watchOverviewNetworks: (() -> Unit) -> AutoCloseable = { AutoCloseable {} },
     val startPairedLan: ((() -> ForegroundOverview?, (List<LearnedPairedDevice>) -> Unit, IntroducedApproval) -> PairedLanSurface?)? = null,
     val startBackgroundAvailability: (() -> Unit)? = null,
+    val peerIps: PeerIpActions? = null,
 )
 
 internal fun renderPairingQr(invitation: String): Bitmap {

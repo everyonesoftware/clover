@@ -23,11 +23,13 @@ internal object ConnectionRecord {
     const val RECOVERY_LIMIT_PER_MODE = 4
     private const val RECOVERY_MAGIC = 0x53524f01 // SRO v1, only TCP 48556 proof
 
-    private fun recoveryHeader(enrollment: PairingEnrollment) = ByteBuffer.allocate(100)
-        .putInt(RECOVERY_MAGIC).put(enrollment.localPin.unhex()).put(enrollment.peer.fingerprint.unhex())
+    fun boundHeader(enrollment: PairingEnrollment, magic: Int) = ByteBuffer.allocate(100)
+        .putInt(magic).put(enrollment.localPin.unhex()).put(enrollment.peer.fingerprint.unhex())
         .putLong(enrollment.peer.networkId.mostSignificantBits).putLong(enrollment.peer.networkId.leastSignificantBits)
         .putLong(enrollment.generation?.mostSignificantBits ?: 0).putLong(enrollment.generation?.leastSignificantBits ?: 0)
         .array()
+
+    private fun recoveryHeader(enrollment: PairingEnrollment) = boundHeader(enrollment, RECOVERY_MAGIC)
 
     fun writeRecovery(output: OutputStream, enrollment: PairingEnrollment, routes: List<SavedConnection>,
         reserved: List<ByteArray> = emptyList()) {
@@ -183,12 +185,94 @@ internal class ConnectionStore(context: Context,
     // which can delete a sibling named .new. Keep our manually synced staging file separate.
     private fun recoveryStage(base: File) = File("$base.stage")
 
+    private fun preferencesFile(enrollment: PairingEnrollment) = File(root,
+        "clover-overview-ip-preferences-${enrollment.localPin}-${enrollment.peer.fingerprint}-${enrollment.generation ?: "legacy"}")
+
+    private fun preferences(enrollment: PairingEnrollment): Map<String, IpPreference> =
+        readFile(preferencesFile(enrollment)) { IpPreferenceRecord.read(it, enrollment) }.orEmpty()
+
+    fun overviewRouteAllowed(enrollment: PairingEnrollment, host: String): Boolean = synchronized(lock) {
+        preferences(enrollment)[host] != IpPreference.SUPPRESSED
+    }
+
+    private fun overviewRoutes(enrollment: PairingEnrollment, preferred: Map<String, IpPreference>): List<SavedConnection> {
+        val bootstrap = if (enrollment.peer.isRoleFree) readPeer(enrollment) else read(enrollment)
+        val recovered = try { readRecovery(enrollment) } catch (_: IOException) { emptyList() }
+        val manual = preferred.filterValues { it == IpPreference.MANUAL }.keys.map(::overviewIpRoute)
+        return (manual + recovered + bootstrap).filter { preferred[it.host] != IpPreference.SUPPRESSED }.distinctBy { it.host }
+    }
+
+    fun readOverviewRoutes(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
+        overviewRoutes(enrollment, preferences(enrollment))
+    }
+
+    fun readTrustedRoutes(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
+        val preferred = preferences(enrollment)
+        read(enrollment).filter { preferred[it.host] != IpPreference.SUPPRESSED }
+    }
+
+    private fun ipRows(routes: List<SavedConnection>, preferred: Map<String, IpPreference>) = routes.mapNotNull { route ->
+        if (overviewIpAddress(route.host) == null) null else PeerIpRow(route.host, preferred[route.host] == IpPreference.MANUAL)
+    }
+
+    fun readOverviewIps(enrollment: PairingEnrollment): PeerIpSnapshot = synchronized(lock) {
+        val preferred = preferences(enrollment)
+        PeerIpSnapshot(enrollment, ipRows(overviewRoutes(enrollment, preferred), preferred))
+    }
+
+    private fun planIpChange(rows: List<PeerIpRow>, preferred: Map<String, IpPreference>, old: String?, new: String?): Map<String, IpPreference> {
+        require(old != null || new != null)
+        if (old != null && rows.none { it.host == old }) throw PeerIpEditError(PeerIpProblem.CHANGED)
+        if (new != null && overviewIpAddress(new) == null) throw PeerIpEditError(PeerIpProblem.INVALID)
+        if (new != null && new != old && rows.any { it.host == new }) throw PeerIpEditError(PeerIpProblem.DUPLICATE)
+        return preferred.toMutableMap().apply {
+            if (old != null && old != new) this[old] = IpPreference.SUPPRESSED
+            if (new != null) this[new] = IpPreference.MANUAL
+            if (size > IpPreferenceRecord.LIMIT || values.count { it == IpPreference.MANUAL } > IpPreferenceRecord.MANUAL_LIMIT) {
+                throw PeerIpEditError(PeerIpProblem.LIMIT)
+            }
+        }
+    }
+
+    fun checkOverviewIpChange(enrollment: PairingEnrollment, old: String?, new: String?) = synchronized(lock) {
+        val preferred = preferences(enrollment)
+        planIpChange(ipRows(overviewRoutes(enrollment, preferred), preferred), preferred, old, new)
+        Unit
+    }
+
+    // The service verifies the exact address first. Replacement and suppression share one atomic record.
+    fun changeOverviewIp(enrollment: PairingEnrollment, old: String?, new: String?, cancel: PairingCancellation,
+        publish: (() -> Unit) -> Unit): PeerIpSnapshot = synchronized(lock) {
+        val base = preferencesFile(enrollment)
+        val preferred = preferences(enrollment)
+        val updated = planIpChange(ipRows(overviewRoutes(enrollment, preferred), preferred), preferred, old, new)
+        val result = PeerIpSnapshot(enrollment, ipRows(overviewRoutes(enrollment, updated), updated))
+        val staged = recoveryStage(base)
+        cancel.check()
+        try {
+            FileOutputStream(staged).use {
+                IpPreferenceRecord.write(it, enrollment, updated)
+                it.fd.sync()
+            }
+            cancel.publish {
+                publish { cancel.renameWhileSocketLive { Files.move(staged.toPath(), base.toPath(), ATOMIC_MOVE, REPLACE_EXISTING) } }
+            }
+        } finally { staged.delete() }
+        if (preferences(enrollment) != updated) throw IOException("Could not save IP address preferences.")
+        result
+    }
+
     fun readRecovery(enrollment: PairingEnrollment): List<SavedConnection> = synchronized(lock) {
         readFile(recoveryFile(enrollment)) { ConnectionRecord.readRecovery(it, enrollment) }.orEmpty()
     }
 
     fun recover(enrollment: PairingEnrollment, route: SavedConnection, cancel: PairingCancellation,
         publish: (() -> Unit) -> Unit) = synchronized(lock) {
+        fun recheck() {
+            if (!overviewRouteAllowed(enrollment, route.host)) throw ConnectionRejected()
+            cancel.checkNetwork()
+        }
+        recheck()
         val base = recoveryFile(enrollment)
         val reserved = mutableListOf<ByteArray>()
         val old = readFile(base) { ConnectionRecord.readRecovery(it, enrollment) { raw -> reserved.add(raw) } }.orEmpty()
@@ -196,7 +280,7 @@ internal class ConnectionStore(context: Context,
         val ordered = PairingMode.entries.flatMap { mode ->
             updated.filter { it.mode == mode }.take(ConnectionRecord.RECOVERY_LIMIT_PER_MODE)
         }
-        if (old == ordered) publish { cancel.check(); cancel.checkNetwork() } else {
+        if (old == ordered) publish { cancel.check(); recheck() } else {
             // Finish all slow staging I/O before the final foreground and path gates. AtomicFile.finishWrite
             // would sync again between the final scope check and the rename.
             val staged = recoveryStage(base)
@@ -208,7 +292,7 @@ internal class ConnectionStore(context: Context,
                 }
                 cancel.publish {
                     publish {
-                        cancel.checkNetwork()
+                        recheck()
                         Files.move(staged.toPath(), base.toPath(), ATOMIC_MOVE, REPLACE_EXISTING)
                     }
                 }
@@ -242,6 +326,9 @@ internal class ConnectionStore(context: Context,
         val base = recoveryFile(enrollment)
         AtomicFile(base).delete()
         recoveryStage(base).delete()
+        val preferred = preferencesFile(enrollment)
+        AtomicFile(preferred).delete()
+        recoveryStage(preferred).delete()
     }
 
     fun read(coordinator: PairingPeer): List<SavedConnection> = synchronized(lock) {
@@ -256,7 +343,7 @@ internal class ConnectionStore(context: Context,
     private fun readFile(base: File, coordinator: PairingPeer): List<SavedConnection>? =
         readFile(base) { ConnectionRecord.read(it, coordinator) }
 
-    private fun readFile(base: File, decode: (InputStream) -> List<SavedConnection>): List<SavedConnection>? {
+    private fun <T> readFile(base: File, decode: (InputStream) -> T): T? {
         val stream = try { AtomicFile(base).openRead() } catch (e: FileNotFoundException) {
             if (base.exists() || File("$base.bak").exists()) throw IOException("Could not read saved connections.", e)
             return null

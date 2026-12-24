@@ -147,8 +147,8 @@ internal static class AutomaticRouteSetup
                     bestEffort: !publishAfterDone), ct).ConfigureAwait(false);
             if (publishAfterDone)
             {
-                routes.PublishVerified(verified, identity, peer, generation, ct, requireScope);
-                saved = verified.Count;
+                saved = routes.PublishVerified(verified, identity, peer, generation, ct, requireScope);
+                if (saved == 0 && lan == RouteVerification.Verified) lan = RouteVerification.Unavailable;
             }
             completed = true;
         }
@@ -172,7 +172,7 @@ internal static class AutomaticRouteSetup
                 }
                 status = RouteVerification.Verified;
             }
-            catch (Exception error) when (error is ConnectionUnavailableException or SocketException or TimeoutException or NetworkInformationException)
+            catch (Exception error) when (error is OverviewIpException or ConnectionUnavailableException or SocketException or TimeoutException or NetworkInformationException)
             { status = RouteVerification.Unavailable; }
             catch (Exception error) when (error is AuthenticationException or InvalidDataException)
             { status = RouteVerification.AuthenticationRejected; }
