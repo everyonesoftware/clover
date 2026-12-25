@@ -58,7 +58,10 @@ internal class AndroidPairing(context: Context) {
 
     fun list(): List<PairingPeer> = listDevices().peers
 
-    fun listDevices(): PairingDevices = peerTrust.devices(trust.read(::currentIdentity)?.peer) { currentIdentity().fingerprint }
+    fun listDevices(): PairingDevices = listDevices(::currentIdentity)
+
+    private fun listDevices(identity: () -> DeviceIdentity): PairingDevices =
+        peerTrust.devices(trust.read(identity)?.peer) { identity().fingerprint }
 
     private fun currentPin() = currentIdentity().fingerprint
 
@@ -368,12 +371,38 @@ internal class AndroidPairing(context: Context) {
         val monitor: (() -> Unit) -> AutoCloseable)
 
     @TargetApi(29)
-    fun serveOverviews(session: ForegroundOverview, open: OpenOverviewListener = ScopedRouteListener::openOverview,
+    fun serveOverviews(session: ForegroundOverview, open: OpenOverviewListener = { mode, local, device, admits, live, respond ->
+        ScopedRouteListener.openOverview(mode, local, device, admits, live, respond, logStartup = session.maintainRoutes)
+    },
         recover: ((PairingEnrollment, PairingCancellation) -> Unit)? = null, collect: () -> DeviceHardware?) {
         if (Build.VERSION.SDK_INT < 29 || !session.isOpen) return
-        val peers = listDevices().peers
-        if (peers.isEmpty() || !session.isOpen) { session.lanRecovery.complete(null); session.routeHealth.ready(); return }
-        val identity = currentIdentity()
+        fun skipped(reason: String) {
+            if (session.maintainRoutes) OverviewStartupLog.skipped(reason)
+        }
+        var identityUnavailable = false
+        fun loadIdentity(): DeviceIdentity = try { currentIdentity() } catch (e: IOException) {
+            identityUnavailable = true
+            throw e
+        }
+        val devices = try { listDevices(::loadIdentity) } catch (e: Exception) {
+            skipped(if (identityUnavailable) "identity_unavailable" else "trust_unavailable")
+            throw e
+        }
+        val peers = devices.peers
+        if (peers.isEmpty() || !session.isOpen) {
+            if (session.isOpen) skipped(when {
+                identityUnavailable -> "identity_unavailable"
+                devices.peerStoreUnavailable -> "trust_unavailable"
+                else -> "no_peers"
+            })
+            session.lanRecovery.complete(null)
+            session.routeHealth.ready()
+            return
+        }
+        val identity = try { currentIdentity() } catch (e: IOException) {
+            skipped("identity_unavailable")
+            throw e
+        }
         val enrolled = peers.mapNotNull { peer ->
             if (!session.isOpen) return
             runCatching {
@@ -386,7 +415,10 @@ internal class AndroidPairing(context: Context) {
         // Older role-free pairings without route generations can use LAN address hints for the
         // paired statement protocol, not the overview protocol or its route/hardware permissions.
         val hintOnly = peers.filter { it.isRoleFree && it.fingerprint !in enrolled }.mapTo(hashSetOf()) { it.fingerprint }
-        if (enrolled.isEmpty() && hintOnly.isEmpty()) { session.lanRecovery.complete(null); session.routeHealth.ready(); return }
+        if (enrolled.isEmpty()) {
+            skipped("no_overview_enrollments")
+            if (hintOnly.isEmpty()) { session.lanRecovery.complete(null); session.routeHealth.ready(); return }
+        }
         val key = identity.keyManager(serveChecks = true)
         fun knownHint(pin: String): Boolean = pin in hintOnly && runCatching {
             peerTrust.enrollment(peers.single { it.fingerprint == pin }) { requireSessionIdentity(identity).fingerprint }.generation == null
@@ -433,7 +465,12 @@ internal class AndroidPairing(context: Context) {
             }
             return listener
         }
-        for (binding in automaticLan.bindings().take(6)) {
+        val bindings = automaticLan.bindings()
+        if (session.maintainRoutes && enrolled.isNotEmpty()) {
+            OverviewStartupLog.eligible(bindings.size)
+            if (bindings.isEmpty()) skipped("no_bindings")
+        }
+        for (binding in bindings.take(6)) {
             val listener = if (enrolled.isEmpty()) null else listen(PairingMode.LAN, binding.local, binding.device,
                 { binding.network !in overviewBlocked && binding in automaticLan.bindings() }) { remote ->
                 val scope = automaticLan.select(remote)?.takeIf(binding::matches) ?: return@listen null

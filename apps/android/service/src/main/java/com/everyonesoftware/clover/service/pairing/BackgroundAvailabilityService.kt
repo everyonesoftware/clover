@@ -185,7 +185,12 @@ internal class BackgroundAvailabilityService : Service() {
         val next = ForegroundOverview(maintainRoutes = true)
         overview = next
         ForegroundOverview.servingIo.execute {
-            if (next.isOpen) try { backend.serveOverview(next) } catch (_: Exception) { next.retire()() }
+            if (next.isOpen) try {
+                backend.serveOverview(next)
+            } catch (_: Exception) {
+                OverviewStartupLog.failed("startup", "aborted")
+                next.retire()()
+            }
         }
         observer?.availabilityChanged(this)
     }

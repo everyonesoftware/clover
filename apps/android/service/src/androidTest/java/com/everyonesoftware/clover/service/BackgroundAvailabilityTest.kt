@@ -39,6 +39,9 @@ class BackgroundAvailabilityTest {
         try {
             ActivityScenario.launch(PairingActivity::class.java).use { scenario ->
                 waitFor("Clover did not start from the visible Activity") { ongoing() != null }
+                waitFor("Unpaired background startup did not report why TCP 48556 was skipped") {
+                    overviewStartupLog().lineSequence().any { it == "port=48556 skipped reason=no_peers" }
+                }
                 scenario.onActivity { activity ->
                     find(activity.window.decorView) { it.contentDescription == "Settings" }
                         .also { assertNotNull("Clover Settings", it) }!!.performClick()
@@ -66,6 +69,13 @@ class BackgroundAvailabilityTest {
             preferences.edit().remove("backgroundHardware").commit()
         }
         waitFor("Notification survived service stop") { ongoing() == null }
+    }
+
+    private fun overviewStartupLog(): String {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val descriptor = instrumentation.uiAutomation.executeShellCommand(
+            "logcat -d --pid=${android.os.Process.myPid()} -v raw -s CloverOverview:I")
+        return android.os.ParcelFileDescriptor.AutoCloseInputStream(descriptor).bufferedReader().use { it.readText() }
     }
 
     private fun find(view: View, matches: (View) -> Boolean): View? {

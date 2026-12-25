@@ -146,27 +146,47 @@ internal class ScopedRouteListener private constructor(
                 openScoped(mode, local, device, { it == remote }, port, live, monitor, workers.getValue(control).getValue(mode), respond)
 
         fun openOverview(mode: PairingMode, local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean,
-            live: () -> Boolean, respond: (Socket, (() -> Unit) -> Unit) -> Unit): OverviewListener? =
-            openScoped(mode, local, device, admitsRemote, DeviceOverview.PORT, live, null, overviewWorkers, respond)
+            live: () -> Boolean, respond: (Socket, (() -> Unit) -> Unit) -> Unit, logStartup: Boolean = false): OverviewListener? =
+            openScoped(mode, local, device, admitsRemote, DeviceOverview.PORT, live, null, overviewWorkers, respond,
+                logStartup = logStartup)
                 ?.let { OverviewListener(it.finished, it::close) }
 
         private fun openScoped(mode: PairingMode, local: InetAddress, device: String, admitsRemote: (InetAddress) -> Boolean, port: Int,
             live: () -> Boolean, monitor: ((() -> Unit) -> AutoCloseable)?, executor: ThreadPoolExecutor,
-            respond: (Socket, (() -> Unit) -> Unit) -> Unit, requests: ThreadPoolExecutor? = null): ScopedRouteListener? {
-            if (local.address.size != 4 || local.isAnyLocalAddress || port !in 1..65535) return null
+            respond: (Socket, (() -> Unit) -> Unit) -> Unit, requests: ThreadPoolExecutor? = null,
+            logStartup: Boolean = false): ScopedRouteListener? {
+            var stage = "endpoint"
+            fun unavailable(reason: String, errno: Int? = null): ScopedRouteListener? {
+                if (logStartup) OverviewStartupLog.failed(stage, reason, errno)
+                return null
+            }
+            if (local.address.size != 4 || local.isAnyLocalAddress || port !in 1..65535) return unavailable("invalid_endpoint")
             var fd: FileDescriptor? = null
             var opening: ScopedRouteListener? = null
             try {
-                if (!live()) return null
+                stage = "scope_check"
+                if (!live()) return unavailable("scope_inactive")
+                stage = "socket"
                 val listener = Os.socket(AF_INET, SOCK_STREAM or SOCK_CLOEXEC or SOCK_NONBLOCK, IPPROTO_TCP)
                 fd = listener
-                ParcelFileDescriptor.dup(listener).use {
-                    if (DescriptorIo.bindIngressInterface(it.fd, device) != 0) return null
+                stage = "descriptor_dup"
+                val scopeErrno = ParcelFileDescriptor.dup(listener).use {
+                    stage = "ingress_scope"
+                    DescriptorIo.bindIngressInterface(it.fd, device).also { stage = "descriptor_close" }
                 }
+                if (scopeErrno != 0) {
+                    stage = "ingress_scope"
+                    return unavailable("native_errno", scopeErrno)
+                }
+                stage = "reuse_address"
                 Os.setsockoptInt(listener, SOL_SOCKET, SO_REUSEADDR, 1)
+                stage = "bind"
                 Os.bind(listener, local, port)
-                if (!live()) return null
+                stage = "scope_after_bind"
+                if (!live()) return unavailable("scope_inactive")
+                stage = "listen"
                 Os.listen(listener, 2)
+                stage = "listener_setup"
                 val route = SavedConnection(mode, checkNotNull(local.hostAddress), port)
                 val endpoint = ScopedRouteListener(listener, local, { it.address.size == 4 && !it.isAnyLocalAddress && admitsRemote(it) },
                     route, live, respond, requests)
@@ -176,18 +196,23 @@ internal class ScopedRouteListener private constructor(
                 synchronized(endpoint.gate) {
                     if (endpoint.closed.get()) {
                         subscription?.close()
-                        return null
+                        return unavailable("retired")
                     }
                     endpoint.watch = subscription
                 }
-                if (endpoint.readyRoute() == null) return null
+                stage = "scope_before_dispatch"
+                if (endpoint.readyRoute() == null) return unavailable("scope_inactive")
+                stage = "worker_dispatch"
                 executor.execute(endpoint::serve)
                 opening = null
+                if (logStartup) OverviewStartupLog.ready()
                 return endpoint
+            } catch (e: ErrnoException) {
+                return unavailable("os_errno", e.errno)
             } catch (_: Exception) {
-                return null
+                return unavailable("exception")
             } catch (_: LinkageError) {
-                return null
+                return unavailable("linkage_error")
             } finally {
                 opening?.close()
                 fd?.let { runCatching { Os.close(it) } }

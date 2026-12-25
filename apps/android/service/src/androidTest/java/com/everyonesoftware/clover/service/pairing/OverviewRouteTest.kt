@@ -275,8 +275,9 @@ class OverviewRouteTest {
         val peer = PairingPeer("Peer", "AB".repeat(32), emptyNetwork)
         PeerTrust(context).save(pin, peer, null)
         val (_, scope) = onLinkGateway(context)
-        val session = ForegroundOverview()
+        val session = ForegroundOverview(maintainRoutes = true)
         var attempted = false
+        var expectedErrno = 0
         try {
             AndroidPairing(context).serveOverviews(session, open = { mode, local, device, admits, live, respond ->
                 if (mode != PairingMode.LAN || local != scope.local || device != scope.device) null else {
@@ -288,6 +289,7 @@ class OverviewRouteTest {
                         ParcelFileDescriptor.dup(fd).use {
                             val errno = DescriptorIo.bindIngressInterface(it.fd, ingress)
                             assertTrue("Expected native interface bind/readback to reject ingress", errno != 0)
+                            expectedErrno = errno
                             if (useActualDevice) {
                                 InstrumentationRegistry.getInstrumentation().addResults(android.os.Bundle().apply {
                                     putInt("overviewIngressBindErrno", errno)
@@ -295,7 +297,7 @@ class OverviewRouteTest {
                             }
                         }
                     } finally { Os.close(fd) }
-                    val listener = ScopedRouteListener.openOverview(mode, local, ingress, admits, live, respond)
+                    val listener = ScopedRouteListener.openOverview(mode, local, ingress, admits, live, respond, logStartup = true)
                     listener?.close()
                     assertNull("Kernel ingress rejection must not leave an unscoped listener", listener)
                     listener
@@ -303,6 +305,12 @@ class OverviewRouteTest {
             }) { error("A rejected listener cannot collect hardware") }
             assertTrue(attempted)
             assertTrue("A denied listener must not generate an endpoint offer", session.ownedOffers().isEmpty())
+            val log = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(
+                "logcat -d --pid=${android.os.Process.myPid()} -v raw -s CloverOverview:I")
+            val lines = ParcelFileDescriptor.AutoCloseInputStream(log).bufferedReader().use { it.readLines() }
+            assertTrue("Startup should report the eligible LAN binding count", lines.any { it.matches(Regex("port=48556 eligible=[1-9][0-9]*")) })
+            assertTrue("Startup should report only the native scope error and its numeric errno",
+                "port=48556 failed stage=ingress_scope reason=native_errno errno=$expectedErrno" in lines)
         } finally { session.retire()() }
     }
 
