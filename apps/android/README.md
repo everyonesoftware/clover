@@ -39,7 +39,7 @@ instrumentation logs. Use only an explicitly owned emulator or test device, with
 no active VPN for the ordinary pairing suite. The wrapper installs two test APKs
 (the debug Service and its instrumentation APK), and requires exact individual
 passing statuses: installer **4**, updater Settings **1**, updater restart **5**, pairing UI and socket
-fixtures **42**, empty mesh join UI **1**, paired LAN **2**, overview routes and health **10**,
+fixtures **42**, empty mesh join UI **1**, paired LAN **2**, overview routes and health **11**,
 background availability **1**, and background introduced pairing **2**, plus scoped
 mDNS **1** on API 34 and later. It never approves an installation prompt. Native hardware and two-device
 pairing still require separate device tests.
@@ -125,7 +125,9 @@ unreachable. Reopen Clover after Android stops it; Clover does not start at boot
 To diagnose background TCP 48556 startup, capture `adb -s <serial> logcat -v threadtime -s CloverOverview:I`
 while starting Clover or refreshing its background bindings. This tag is separate from Add Device diagnostics.
 It reports the eligible binding count when checked, a skip reason or the scoped open result (including
-numeric errno when available). `ready` means startup succeeded, not that a peer can reach the phone.
+numeric errno when available). An `ingress_scope` failure distinguishes `setsockopt`, `getsockopt`,
+`readback_mismatch` and `invalid_input`. A mismatch reports the existing `ENODEV` result, not a syscall errno.
+`ready` means startup succeeded, not that a peer can reach the phone.
 The tag contains no addresses, interface or device names, credentials, exception text, or per-request activity.
 
 Pairing requires Android 10 or later. Open **Clover** on Android and open Clover from the system tray on Windows.

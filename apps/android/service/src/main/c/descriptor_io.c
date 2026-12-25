@@ -9,29 +9,58 @@
 #include <string.h>
 #include <sys/socket.h>
 
+/* Keep diagnostic stage codes in sync with LanRouteListener.kt. */
+enum ingress_stage {
+    INGRESS_OK = 0,
+    INGRESS_SET = 1,
+    INGRESS_GET = 2,
+    INGRESS_MISMATCH = 3,
+    INGRESS_INVALID = 4,
+    INGRESS_STRING = 5,
+};
+
+struct ingress_result {
+    enum ingress_stage stage;
+    int error;
+};
 
 /* Exact destination address alone does not scope ingress. If the OS denies this
  * device binding, the caller must omit the endpoint. */
+static struct ingress_result bind_ingress_interface(JNIEnv *env, jint fd, jstring interface_name) {
+    const char *name = (*env)->GetStringUTFChars(env, interface_name, NULL);
+    if (!name) return (struct ingress_result){ INGRESS_STRING, ENOMEM };
+    size_t length = strlen(name);
+    struct ingress_result result = { INGRESS_OK, 0 };
+    if (length == 0 || length >= IFNAMSIZ) {
+        result = (struct ingress_result){ INGRESS_INVALID, EINVAL };
+    } else if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, length + 1) == -1) {
+        result = (struct ingress_result){ INGRESS_SET, errno };
+    } else {
+        char bound[IFNAMSIZ] = {0};
+        socklen_t size = sizeof(bound);
+        if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bound, &size) == -1) {
+            result = (struct ingress_result){ INGRESS_GET, errno };
+        } else if (size != length + 1 || memcmp(bound, name, length + 1) != 0) {
+            result = (struct ingress_result){ INGRESS_MISMATCH, ENODEV };
+        }
+    }
+    (*env)->ReleaseStringUTFChars(env, interface_name, name);
+    return result;
+}
+
 JNIEXPORT jint JNICALL
 Java_com_everyonesoftware_clover_service_DescriptorIo_bindIngressInterface(
     JNIEnv *env, jclass klass, jint fd, jstring interface_name) {
     (void)klass;
-    const char *name = (*env)->GetStringUTFChars(env, interface_name, NULL);
-    if (!name) return ENOMEM;
-    size_t length = strlen(name);
-    int status = 0;
-    if (length == 0 || length >= IFNAMSIZ) {
-        status = EINVAL;
-    } else if (setsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, name, length + 1) == -1) {
-        status = errno;
-    } else {
-        char bound[IFNAMSIZ] = {0};
-        socklen_t size = sizeof(bound);
-        if (getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, bound, &size) == -1) status = errno;
-        else if (size != length + 1 || memcmp(bound, name, length + 1) != 0) status = ENODEV;
-    }
-    (*env)->ReleaseStringUTFChars(env, interface_name, name);
-    return status;
+    return bind_ingress_interface(env, fd, interface_name).error;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_everyonesoftware_clover_service_DescriptorIo_bindIngressInterfaceDiagnostic(
+    JNIEnv *env, jclass klass, jint fd, jstring interface_name) {
+    (void)klass;
+    struct ingress_result result = bind_ingress_interface(env, fd, interface_name);
+    return ((jlong)result.stage << 32) | (uint32_t)result.error;
 }
 
 /* Classic socket filters can scope UDP ingress, but cannot substitute for

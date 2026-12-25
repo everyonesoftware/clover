@@ -309,9 +309,31 @@ class OverviewRouteTest {
                 "logcat -d --pid=${android.os.Process.myPid()} -v raw -s CloverOverview:I")
             val lines = ParcelFileDescriptor.AutoCloseInputStream(log).bufferedReader().use { it.readLines() }
             assertTrue("Startup should report the eligible LAN binding count", lines.any { it.matches(Regex("port=48556 eligible=[1-9][0-9]*")) })
-            assertTrue("Startup should report only the native scope error and its numeric errno",
-                "port=48556 failed stage=ingress_scope reason=native_errno errno=$expectedErrno" in lines)
+            assertTrue("Startup should report the failed SO_BINDTODEVICE set and its numeric errno",
+                "port=48556 failed stage=ingress_scope reason=setsockopt errno=$expectedErrno" in lines)
         } finally { session.retire()() }
+    }
+
+    @Test fun invalidIngressInputIsReportedOnlyForBackgroundStartup() {
+        fun open(logStartup: Boolean) = ScopedRouteListener.openOverview(PairingMode.LAN,
+            InetAddress.getByName("127.0.0.1"), "", { true }, { true },
+            { _, _ -> error("Invalid ingress cannot serve a request") }, logStartup)
+        fun failures(): List<String> {
+            val log = InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(
+                "logcat -d --pid=${android.os.Process.myPid()} -v raw -s CloverOverview:I")
+            return ParcelFileDescriptor.AutoCloseInputStream(log).bufferedReader().use { reader ->
+                reader.readLines().filter { it.startsWith("port=48556 failed stage=ingress_scope ") }
+            }
+        }
+        val before = failures()
+        val quiet = open(logStartup = false)
+        quiet?.close()
+        assertNull(quiet)
+        assertEquals(before, failures())
+        val background = open(logStartup = true)
+        background?.close()
+        assertNull(background)
+        assertEquals(before + "port=48556 failed stage=ingress_scope reason=invalid_input errno=${OsConstants.EINVAL}", failures())
     }
 
     @Test fun recoveredRoutesAreDurableDirectionalAndRetiredWritesLeavePriorRoutesIntact() = withFixture { context ->

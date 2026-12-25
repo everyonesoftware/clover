@@ -170,13 +170,25 @@ internal class ScopedRouteListener private constructor(
                 val listener = Os.socket(AF_INET, SOCK_STREAM or SOCK_CLOEXEC or SOCK_NONBLOCK, IPPROTO_TCP)
                 fd = listener
                 stage = "descriptor_dup"
-                val scopeErrno = ParcelFileDescriptor.dup(listener).use {
+                val scopeResult = ParcelFileDescriptor.dup(listener).use {
                     stage = "ingress_scope"
-                    DescriptorIo.bindIngressInterface(it.fd, device).also { stage = "descriptor_close" }
+                    val result = if (logStartup) DescriptorIo.bindIngressInterfaceDiagnostic(it.fd, device)
+                        else DescriptorIo.bindIngressInterface(it.fd, device).toLong()
+                    stage = "descriptor_close"
+                    result
                 }
-                if (scopeErrno != 0) {
+                if (scopeResult != 0L) {
                     stage = "ingress_scope"
-                    return unavailable("native_errno", scopeErrno)
+                    // Diagnostic stage codes from descriptor_io.c; other callers still return plain errno.
+                    val reason = when (scopeResult ushr 32) {
+                        1L -> "setsockopt"
+                        2L -> "getsockopt"
+                        3L -> "readback_mismatch"
+                        4L -> "invalid_input"
+                        5L -> "jni_string"
+                        else -> "native_errno"
+                    }
+                    return unavailable(reason, scopeResult.toInt())
                 }
                 stage = "reuse_address"
                 Os.setsockoptInt(listener, SOL_SOCKET, SO_REUSEADDR, 1)
